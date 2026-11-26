@@ -37,8 +37,9 @@ async function writeClient(name: string, blueprint: string): Promise<string> {
       contentRules: [],
       advertisingRules: [],
       operationalRules: [],
-      capabilities: { landingPageBuild: false, metaPixelRead: false, metaCampaignCreatePaused: false },
+      capabilities: { landingPageBuild: true, metaPixelRead: false, metaCampaignCreatePaused: false },
     },
+    landing: { workspacePath: dir, designStandardPath: "design.md", qaScriptPath: "qa.mjs" },
   }), "utf8");
   return profilePath;
 }

@@ -334,3 +334,78 @@ jobs to exit and signal only test-owned child handles. Real tests clean up by
 unique job label and require the explicit `CAMPAIGN_BOARD_REAL_LAUNCHD=1`
 opt-in in Job M on the public beta repo. Job M also starts and waits for a real
 selftest from a board copy and state directory with spaces and Hebrew names.
+
+## Mac tool installation steps
+
+The foreground Bash 3.2 entry points under `install/steps/` run after the worker
+sources the saved account environment. Each appends tool output to a mode 600
+`logs/<step>.log`, prints one catalog message followed by one final protocol
+line, and returns 0 for success or a skip, or 20 for failure.
+
+| Step | Success | Already ready | Failure |
+| --- | --- | --- | --- |
+| `node` | `NODE_OK` | `NODE_PRESENT` | `DOWNLOAD_HASH`, `DOWNLOAD_FAILED` |
+| `python` | `PYTHON_OK` | `PYTHON_PRESENT` | `PYTHON_FAILED`, `DOWNLOAD_HASH`, `DOWNLOAD_FAILED` |
+| `claude-install` | `CLAUDE_INSTALLED` | `CLAUDE_PRESENT` | `CLAUDE_INSTALL_FAILED` |
+| `deps` | `DEPS_OK` | `DEPS_PRESENT` | `DEPS_FAILED`, `NODE_MISSING` |
+| `browser` | `BROWSER_OK` | `BROWSER_PRESENT` | `BROWSER_FAILED`, `NODE_MISSING`, `DEPS_MISSING` |
+
+Native tool selection can also fail with `PLATFORM_UNSUPPORTED`. `UV_OK` is
+an internal Python log milestone; it does not emit a second protocol result.
+Node and uv versions and SHA-256 digests come from `tools.lock.json`. The
+library returns 3 for a download hash mismatch and 2 for other download or
+archive errors. Downloads use HTTPS and the endpoint allowlist, including
+redirects, with `CURL_CA_BUNDLE` when exported or Apple's system trust otherwise.
+Downloads have per-asset byte caps in the lock and a 60-second stall limit
+below 1024 bytes per second. Extraction folds case and rejects case aliases,
+traversal, outside links, link chains, members underneath
+links, special files and ambiguous names before extracting into a staging
+directory next to the final tool. Only completed extraction is renamed into
+place. These archives require ordinary ASCII member names without spaces;
+the board, state and account paths may contain spaces and Hebrew.
+
+There are two exceptions to our own pinned artifact hash checks:
+
+- The official Claude installer URL in `tools.lock.json` changes in place.
+  After prior buyer consent, `claude-install` downloads it with the same HTTPS,
+  endpoint and private-file rules. It requires a shell shebang and a size below
+  the lock's byte limit (currently 1 MB), records its SHA-256 in the private step log, runs it with `/bin/bash`,
+  checks the resulting CLI against `rules.json`'s `claude.minVersion`, and runs
+  `/usr/bin/codesign --verify --strict` on every candidate, including before a
+  skip. Unsigned candidates are passed over. It refuses root. Only a fake
+  script installed through the test curl under `CAMPAIGN_BOARD_TEST=1` skips
+  the signature check. Installer output stays in the private step log.
+- Chromium and its companion artifacts use the pinned Playwright package's
+  own downloader and built-in HTTPS hosts. Download-host, browser-cache and
+  skip-download and platform overrides, including `npm_package_config_playwright_*`
+  aliases, are removed. We do not pin Chromium
+  hashes separately or apply our curl redirect allowlist to that downloader.
+
+Python builds are verified by uv's built-in hashes, wheels by
+`--require-hashes`, and npm packages by `package-lock.json` integrity.
+Inherited `UV_*`, `PIP_*` and npm configuration variables (any case) are
+cleared, except for `npm_config_cafile` in any case. `NODE_TLS_REJECT_UNAUTHORIZED`
+is removed; CA settings and proxy variables are preserved.
+
+Python is installed by the pinned uv into `tools/python`, with a managed venv
+at the account database home plus `/.campaign-council-venv`. Its success marker
+contains the requirements lock digest and Python version, and a skip also
+requires a passing import probe. Dependencies use the package-lock digest and
+Node version, and a skip also requires `node_modules/.package-lock.json` and
+executable Playwright and Next entry points. Chromium uses the locked Playwright
+version; a skip also requires all dry-run install locations and their expected
+executables. A complete cache repairs a missing or stale marker without a
+download. Missing cache files trigger an ordinary install, then a forced install
+only if the cache remains incomplete. Both latter markers
+live in `node_modules`, so a dependency reinstall invalidates the browser marker.
+uv downloads Python through the GitHub python-build-standalone mirror listed in
+the lock and uses `--no-bin` with `UV_PYTHON_INSTALL_BIN=0`, leaving the account's
+`~/.local/bin` untouched. Every command runs in the foreground and is waited for.
+
+Only `CAMPAIGN_BOARD_TEST=1` enables absolute-path overrides for
+`CAMPAIGN_BOARD_CURL`, `CAMPAIGN_BOARD_SYSCTL`, `CAMPAIGN_BOARD_TOOLS_LOCK`, and
+`CAMPAIGN_BOARD_VENV`. In that mode the account home for these steps is the
+protocol state root. `CAMPAIGN_BOARD_STATE_DIR` follows the shared protocol
+rules even outside test mode. Real Node and uv download, extraction and version
+tests are opt-in via
+`CAMPAIGN_BOARD_REAL_DOWNLOADS=1` on macOS.

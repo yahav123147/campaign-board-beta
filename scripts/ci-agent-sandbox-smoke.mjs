@@ -18,6 +18,8 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
+import { resolveClaudeBin } from "../orchestrator/claudeBin.mjs";
+import { loadRelevantEnvironment } from "./doctor.mjs";
 
 export const ASSIGN_RESULT = "assign-probe.result";
 export const UNIX_RESULT = "unix-probe.result";
@@ -60,6 +62,7 @@ export function smokeVerdict(run) {
 }
 
 async function main() {
+  const effectiveEnv = await loadRelevantEnvironment(process.cwd());
   const [assetsDir, landingWorkspace] = process.argv.slice(2);
   if (!assetsDir || !landingWorkspace) {
     console.error("usage: ci-agent-sandbox-smoke.mjs <assetsDir> <landingWorkspace>");
@@ -129,7 +132,7 @@ async function main() {
   await fs.rm(path.join(assetsDir, UNIX_RESULT), { force: true });
   await fs.writeFile(path.join(assetsDir, UNIX_PROBE), UNIX_PROBE_SOURCE);
   const started = Date.now();
-  const child = spawn("claude", args, { env, cwd: assetsDir, stdio: ["pipe", "pipe", "pipe"] });
+  const child = spawn(resolveClaudeBin(effectiveEnv), args, { env, cwd: assetsDir, stdio: ["pipe", "pipe", "pipe"] });
   let stdout = "";
   let stderr = "";
   child.stdout.on("data", (chunk) => { stdout += chunk; });

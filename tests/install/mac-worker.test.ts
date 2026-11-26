@@ -90,7 +90,8 @@ afterEach(async () => {
   await fs.rm(state, { recursive: true, force: true });
 }, 60000);
 
-describe("Mac worker source contract", () => {
+// The source contract runs bash and Mac tools; Git Bash on a Windows host is not a target.
+describe.skipIf(process.platform === "win32")("Mac worker source contract", () => {
   it("uses Bash 3.2, absolute tools, no environment dumps or production detachment", async () => {
     for (const file of ["board.sh", "install/mac/launch.sh", "install/mac/worker.sh", "install/steps/selftest.sh"]) {
       const source = await fs.readFile(path.join(repo, file), "utf8");

@@ -4,7 +4,8 @@ import { createNewRunDir, saveBrief } from "@/lib/runStore";
 import { createRun, listRunSummaries, updateRun, flushPersistence } from "@/orchestrator/runRegistry";
 import { startDiscussionExecution } from "@/orchestrator/runDiscussion";
 import { isAssetType, isPipeline, type AssetType, type Pipeline, type Run } from "@/types";
-import { loadClientProfile } from "@/config/clientProfile";
+import { getClientFeatureReadiness, loadClientProfile } from "@/config/clientProfile";
+import { stageRegistryFor } from "@/orchestrator/stageRegistry";
 import { resolvePageTypesDir, readPageTypeBlueprint } from "@/orchestrator/pageTypeBlueprint";
 import { initializeStages } from "@/orchestrator/initializeStages";
 import { startStageExecution } from "@/orchestrator/runStage";
@@ -79,6 +80,14 @@ export async function POST(req: NextRequest) {
         );
       }
     }
+  }
+
+  const needsStage5 = stageRegistryFor(assetType, pipeline).some((stage) => stage.number === 5);
+  if (needsStage5 && !getClientFeatureReadiness(clientProfile).stage5.enabled) {
+    return NextResponse.json({
+      code: "STAGE5_NOT_READY",
+      error: "בניית הדפים לא הופעלה בהתקנה הזאת. צריך להפעיל אותה מחדש בעזרת Claude Code ולנסות שוב.",
+    }, { status: 409 });
   }
 
   let id = "";

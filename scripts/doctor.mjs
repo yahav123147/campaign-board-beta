@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 
+import { resolveClaudeBinDetailed } from "../orchestrator/claudeBin.mjs";
+
 /**
  * Campaign Council local-readiness doctor.
  *
@@ -506,28 +508,22 @@ function minimalClaudeEnvironment() {
 export async function claudeChecks(effectiveEnv = {}, deps = {}) {
   const root = deps.root ?? DEFAULT_ROOT;
   const run = deps.runCommand ?? runCommand;
-  const configuredBinary = effectiveEnv.CAMPAIGN_COUNCIL_CLAUDE_BIN;
-  const override = configuredBinary?.trim() ? configuredBinary : undefined;
-  const binary = override ?? "claude";
-  let invalidOverride = false;
-  if (override !== undefined) {
-    try {
-      if (!path.isAbsolute(override) || !(await fs.stat(override)).isFile()) throw new Error("Invalid executable");
-      await fs.access(override, fsConstants.X_OK);
-    } catch {
-      invalidOverride = true;
-    }
-  }
-  const versionResponse = invalidOverride ? { ok: false }
-    : await run(binary, ["--version"], { env: minimalClaudeEnvironment() });
+  const { bin: binary, reason } = resolveClaudeBinDetailed(effectiveEnv);
+  const overrideChecks = reason ? [doctorCheck({
+    id: "claude-cli-override", title: "Configured Claude CLI", status: "warn",
+    summary: `CAMPAIGN_COUNCIL_CLAUDE_BIN was ignored: ${reason}; falling back to claude on PATH.`,
+    action: "Set CAMPAIGN_COUNCIL_CLAUDE_BIN to an absolute path to an existing regular executable file, or remove it to use PATH.",
+  })] : [];
+  const versionResponse = await run(binary, ["--version"], { env: minimalClaudeEnvironment() });
   if (!versionResponse.ok) {
     return [
+      ...overrideChecks,
       doctorCheck({
         id: "claude-cli", title: "Claude CLI", status: "fail",
-        summary: override !== undefined
+        summary: binary !== "claude"
           ? "The configured Claude CLI executable is invalid or could not run."
           : "The claude command is not available on PATH.",
-        action: override !== undefined
+        action: binary !== "claude"
           ? "Set CAMPAIGN_COUNCIL_CLAUDE_BIN to an absolute path to an existing regular executable file."
           : "Install Claude Code, reopen the terminal, and run claude auth login.",
       }),
@@ -564,7 +560,7 @@ export async function claudeChecks(effectiveEnv = {}, deps = {}) {
   } else {
     oauth = { status: "pass", summary: "First-party subscription OAuth is active." };
   }
-  return [cliResult, doctorCheck({ id: "claude-oauth", title: "Claude subscription OAuth", ...oauth }), subscription];
+  return [...overrideChecks, cliResult, doctorCheck({ id: "claude-oauth", title: "Claude subscription OAuth", ...oauth }), subscription];
 }
 
 function installFileFailure(id, title, file) {

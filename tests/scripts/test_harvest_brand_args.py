@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import importlib.util
 import ssl
+import os
+import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -59,6 +62,30 @@ class SslContextTests(unittest.TestCase):
 
         self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
         self.assertTrue(ctx.check_hostname)
+
+    def test_extra_ca_is_loaded_in_addition_to_certifi(self) -> None:
+        with tempfile.NamedTemporaryFile() as ca, \
+                mock.patch.dict(os.environ, {"SSL_CERT_FILE": ca.name}), \
+                mock.patch.object(self.module, "certifi") as certifi:
+            certifi.where.return_value = ssl.get_default_verify_paths().openssl_cafile
+            # Keep a real verifying context; observe the two load requests.
+            with mock.patch.object(ssl.SSLContext, "load_verify_locations") as load:
+                ctx = self.module.ssl_context()
+            self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+            self.assertTrue(ctx.check_hostname)
+            self.assertEqual(load.call_count, 2)
+            self.assertEqual(load.call_args_list[-1], mock.call(cafile=ca.name))
+            self.assertEqual(load.call_args_list[0].args[0], certifi.where.return_value)
+
+    def test_missing_or_unreadable_extra_ca_is_ignored(self) -> None:
+        for extra in ("", "/nonexistent/extra-ca.pem", str(ROOT)):
+            with self.subTest(extra=extra), mock.patch.dict(os.environ, {"SSL_CERT_FILE": extra}):
+                ctx = self.module.ssl_context()
+                self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+        with tempfile.NamedTemporaryFile() as ca, \
+                mock.patch.dict(os.environ, {"SSL_CERT_FILE": ca.name}), \
+                mock.patch.object(os, "access", return_value=False):
+            self.assertEqual(self.module.ssl_context().verify_mode, ssl.CERT_REQUIRED)
 
 
 class SummarizeOutcomeTests(unittest.TestCase):

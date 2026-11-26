@@ -25,6 +25,7 @@ async function fakeClaude(source: string): Promise<string> {
 }
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
   await Promise.all(
     temporaryDirectories.splice(0).map((directory) =>
       fs.rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {}),
@@ -73,6 +74,13 @@ describe("sanitizeEnv", () => {
 });
 
 describe("spawnAgent process lifecycle", () => {
+  it("uses the validated environment binary by default and preserves an explicit command", async () => {
+    const installed = await fakeClaude('process.stdin.resume(); process.stdin.on("end", () => process.stdout.write("installed"));');
+    const explicit = await fakeClaude('process.stdin.resume(); process.stdin.on("end", () => process.stdout.write("explicit"));');
+    vi.stubEnv("CAMPAIGN_COUNCIL_CLAUDE_BIN", installed);
+    expect((await spawnAgent({ prompt: "test", onToken: () => {}, timeoutMs: 20_000 })).fullText).toBe("installed");
+    expect((await spawnAgent({ prompt: "test", command: explicit, onToken: () => {}, timeoutMs: 20_000 })).fullText).toBe("explicit");
+  });
   it("sends the prompt over stdin instead of exposing it in argv", async () => {
     const command = await fakeClaude(`
 let input = "";

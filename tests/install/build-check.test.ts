@@ -97,6 +97,12 @@ describe("standalone check generator", () => {
     const used = new Set([...templates.join("\n").matchAll(/(?:\bemit |\bmessage |\bEmit '|\$Messages\[')((?:mark|check|mac|win|memory|disk|claude|tier|net|verdict)\.[a-z_]+(?:\.[a-z_]+)?)/g)].map(match => match[1]));
     const configure = await fs.readFile("scripts/configure-client.mjs", "utf8");
     for (const match of configure.matchAll(/\["(configure\.[a-z_]+)"/g)) used.add(match[1]);
+    const receiver = await fs.readFile("install/wsl/receive.sh", "utf8");
+    for (const match of receiver.matchAll(/(?:\bfinish |\bRefused\("|\bcode = ")(HOME_INVALID|RECEIVE_[A-Z_]+)\b/g)) used.add(match[1]);
+    const native = await fs.readFile("install/windows/lib/native.ps1", "utf8");
+    for (const match of native.matchAll(/\$result\.Code = '(NATIVE_UNAVAILABLE)'/g)) used.add(match[1]);
+    const tools = await fs.readFile("install/lib/tools.sh", "utf8");
+    for (const match of tools.matchAll(/cb_key=(install\.[a-z_]+\.[a-z_]+)/g)) used.add(match[1]);
     const protocol = await fs.readFile("install/PROTOCOL.md", "utf8");
     for (const match of protocol.matchAll(/`(worker\.[a-z_]+)`/g)) used.add(match[1]);
     expect([...used].sort()).toEqual(Object.keys(messages).sort());

@@ -22,6 +22,8 @@ async function fixture() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "doctor-install-")));
   temporary.push(root);
   await fs.mkdir(path.join(root, "install"));
+  await fs.mkdir(path.join(root, "orchestrator"));
+  await fs.copyFile(path.join(repo, "orchestrator/claudeBin.mjs"), path.join(root, "orchestrator/claudeBin.mjs"));
   for (const name of ["rules.json", "endpoints.txt", "mozilla-roots.txt"]) {
     await fs.copyFile(path.join(repo, "install", name), path.join(root, "install", name));
   }
@@ -89,16 +91,16 @@ describe("doctor install subscription and CLI", () => {
     expect(formatDoctorReport(checks) + formatDoctorJson(checks)).not.toMatch(/private-/);
   });
 
-  it("rejects relative, missing, directory and non-executable overrides without calling Claude", async () => {
+  it("falls back to PATH for relative, missing, directory and non-executable overrides", async () => {
     const root = await fixture();
     const file = path.join(root, "not executable");
     await fs.writeFile(file, "no", { mode: 0o600 });
     for (const value of ["relative", path.join(root, "missing"), root, file]) {
-      const runCommand = vi.fn();
+      const runCommand = vi.fn(async () => ({ ok: false, stdout: "", stderr: "", code: 1 }));
       const checks = await claudeChecks({ CAMPAIGN_COUNCIL_CLAUDE_BIN: value }, { root, runCommand });
-      expect(checks.find(check => check.id === "claude-cli")).toMatchObject({ status: "fail", action: expect.stringMatching(/absolute.*executable/i) });
+      expect(checks.find(check => check.id === "claude-cli")).toMatchObject({ status: "fail", summary: expect.stringMatching(/PATH/) });
       expect(checks.find(check => check.id === "claude-max-subscription")?.status).toBe("warn");
-      expect(runCommand).not.toHaveBeenCalled();
+      expect(runCommand).toHaveBeenCalledExactlyOnceWith("claude", ["--version"], expect.any(Object));
     }
   });
 
@@ -109,6 +111,24 @@ describe("doctor install subscription and CLI", () => {
     expect((await loadRelevantEnvironment(root)).CAMPAIGN_COUNCIL_CLAUDE_BIN).toBe("/path with spaces/claude");
     vi.stubEnv("CAMPAIGN_COUNCIL_CLAUDE_BIN", "/shell/claude");
     expect((await loadRelevantEnvironment(root)).CAMPAIGN_COUNCIL_CLAUDE_BIN).toBe("/shell/claude");
+  });
+
+  it("reports an ignored saved path even when PATH Claude is healthy and logging was deduplicated", async () => {
+    const root = await fixture();
+    const env = { CAMPAIGN_COUNCIL_CLAUDE_BIN: path.join(root, "missing-claude") };
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const runCommand = vi.fn(async (_file, args) => args[0] === "--version"
+      ? { ok: true, stdout: "2.1.328", stderr: "", code: 0 } : auth({ subscriptionType: "max" }));
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const checks = await claudeChecks(env, { root, runCommand });
+      expect(checks.find(check => check.id === "claude-cli-override")).toMatchObject({
+        status: "warn", summary: expect.stringContaining("cannot resolve an existing regular file"), action: expect.any(String),
+      });
+      expect(checks.filter(check => check.id !== "claude-cli-override").map(check => check.status)).toEqual(["pass", "pass", "pass"]);
+      expect(formatDoctorReport(checks)).toContain("WARN");
+      expect(JSON.parse(formatDoctorJson(checks)).checks).toContainEqual(expect.objectContaining({ id: "claude-cli-override", status: "warn" }));
+    }
+    expect(warning).toHaveBeenCalledTimes(1);
   });
 
   it("has no Claude credential-store reader", async () => {

@@ -15,6 +15,7 @@ export function previewOrigin(): string {
 }
 
 const nextConfig: NextConfig = {
+  agentRules: false,
   // Next מתיר כברירת מחדל רק localhost; 127.0.0.1 מותר דרך `next dev -H 127.0.0.1`
   // (כמו בסקריפט dev) או דרך הרשימה הזו. השורה קיימת כדי שגם הרצה ידנית של
   // `npx next dev --port 4321` בלי הדגל לא תשאיר את הדפדפן ב-127.0.0.1 בלי

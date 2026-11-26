@@ -20,6 +20,7 @@ vi.mock("@/config/clientProfile", async (importOriginal) => {
     policies: { contentRules: [], advertisingRules: [], operationalRules: [],
       capabilities: { landingPageBuild: true, metaPixelRead: false, metaCampaignCreatePaused: false } },
     copy: { pageTypesDir: process.env.TEST_PAGE_TYPES_DIR },
+    landing: { workspacePath: "/safe/landing", designStandardPath: "design.md", qaScriptPath: "qa.mjs" },
   })) };
 });
 

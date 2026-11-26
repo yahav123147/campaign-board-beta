@@ -1,6 +1,7 @@
 import path from "node:path";
 import fs from "node:fs/promises";
 import os from "node:os";
+import { installerSandboxReads } from "./installerSandboxReads";
 import { createHash, randomUUID } from "node:crypto";
 import { resolvedAgentTimeoutMs, spawnAgent } from "./spawnAgent";
 import { loadAgents } from "./loadAgents";
@@ -200,6 +201,7 @@ export function buildAssetSandboxSettings(args: {
     ...(args.referenceDir ? [path.resolve(args.referenceDir)] : []),
     ...(args.extraReadDirs ?? []).map((dir) => path.resolve(dir)),
     ...(args.pythonRoot ? [path.resolve(args.pythonRoot)] : []),
+    ...installerSandboxReads(args.pythonRoot),
     ...(process.platform === "darwin" ? [browserCache] : []),
   ];
 

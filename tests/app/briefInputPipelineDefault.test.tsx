@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: vi.fn() }) }));
 
@@ -23,6 +23,19 @@ afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 const pipelineButton = (label: string) => screen.getByRole("button", { name: new RegExp(label) });
 
 describe("BriefInput pipeline default", () => {
+  it("displays the stage 5 readiness message returned by run creation", async () => {
+    const error = "בניית הדפים לא הופעלה בהתקנה הזאת. צריך להפעיל אותה מחדש בעזרת Claude Code ולנסות שוב.";
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => ({
+      ok: url !== "/api/runs",
+      status: url === "/api/runs" ? 409 : 200,
+      json: async () => url === "/api/runs" ? { error, code: "STAGE5_NOT_READY" } : { pipelineDefault: "council" },
+    })));
+    render(<BriefInput />);
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "בריף ארוך מספיק לבדיקת ההודעה" } });
+    fireEvent.click(screen.getByRole("button", { name: "התחל דיון" }));
+    expect(await screen.findByText(error)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "התחל דיון" }).hasAttribute("disabled")).toBe(false);
+  });
   it("seeds the selection from GET /api/config", async () => {
     render(<BriefInput />);
 

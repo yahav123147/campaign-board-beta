@@ -32,10 +32,16 @@ def ssl_context():
     source of truth for every claim, so an unverified certificate would let
     anything author it. Some interpreters (notably python.org's macOS build)
     ship with no CA bundle at all, so we point at certifi's when it is
-    installed; otherwise we fall back to the interpreter's own default store."""
+    installed; otherwise we fall back to the interpreter's own default store.
+    The installer's readable SSL_CERT_FILE adds trusted roots to that store."""
     if certifi is not None:
-        return ssl.create_default_context(cafile=certifi.where())
-    return ssl.create_default_context()
+        context = ssl.create_default_context(cafile=certifi.where())
+    else:
+        context = ssl.create_default_context()
+    extra_ca = os.environ.get('SSL_CERT_FILE')
+    if extra_ca and os.path.isfile(extra_ca) and os.access(extra_ca, os.R_OK):
+        context.load_verify_locations(cafile=extra_ca)
+    return context
 
 
 def summarize_outcome(fetched_count, first_error):

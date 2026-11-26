@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { resolveClaudeBin } from "./claudeBin.mjs";
 import { StringDecoder } from "node:string_decoder";
 import {
   signalTrackedChildProcess,
@@ -167,7 +168,7 @@ export async function spawnAgent(opts: SpawnAgentOptions): Promise<SpawnAgentRes
   }
 
   return new Promise((resolve, reject) => {
-    const launch = supervisedProcessTreeLaunch(opts.command ?? "claude", args);
+    const launch = supervisedProcessTreeLaunch(opts.command ?? resolveClaudeBin(), args);
     const proc = spawn(launch.command, [...launch.args], {
       env,
       cwd: cwd ?? process.cwd(),
