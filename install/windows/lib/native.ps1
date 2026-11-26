@@ -318,17 +318,35 @@ function Stop-NativeTree {
     param($Process, [switch]$ProcessGroup)
     # Only used by the managed process path off Windows.
     $ok = $true
-    try { $Process.Kill($true) }
+    # Walk descendants while the leader is still alive, including descendants
+    # that moved to another group. Then reap any surviving original group.
+    try { if (!$Process.HasExited) { $Process.Kill($true) } }
     catch {
         try { if (!$Process.HasExited) { $ok = $false } } catch { $ok = $false }
     }
     if ($ProcessGroup) {
-        # setsid gives Linux calls a private process group. Kill orphaned pipe
-        # holders too, after Kill(true) handles the live tree.
+        # Linux setsid preserves our child's PID as both PGID and session ID.
+        # Check surviving members before signalling, even if the leader exited.
+        # macOS has no setsid utility and ps sess is not a numeric session ID;
+        # its managed fallback honestly reports unclosed descendant pipes.
         try {
-            $killed = Invoke-Native -File '/bin/kill' -Arguments @('-KILL', '--', ('-' + $Process.Id)) -TimeoutMs 2000 -Cleanup
-            if ($killed.TimedOut -or $killed.ExitCode -notin @(0, 1)) { $ok = $false }
-            # Exit 1 means the group is already gone; EOF is checked below.
+            $snapshot = Invoke-Native -File '/bin/ps' -Arguments @('-axo', 'pgid=,sess=') -TimeoutMs 2000 -Cleanup
+            if ($snapshot.TimedOut -or $snapshot.ExitCode -ne 0) { throw 'NATIVE_GROUP_UNVERIFIED' }
+            $members = 0
+            foreach ($line in ($snapshot.Stdout -split '\r?\n')) {
+                if (!$line.Trim()) { continue }
+                if ($line -notmatch '\A\s*([0-9]+)\s+([0-9]+)\s*\z') { throw 'NATIVE_GROUP_UNVERIFIED' }
+                if ([long]$Matches[1] -eq $Process.Id) {
+                    if ([long]$Matches[2] -ne $Process.Id) { throw 'NATIVE_GROUP_UNVERIFIED' }
+                    $members++
+                }
+            }
+            if ($members -gt 0) {
+                $killed = Invoke-Native -File '/bin/kill' -Arguments @('-KILL', '--', ('-' + $Process.Id)) -TimeoutMs 2000 -Cleanup
+                # Exit 1 can mean the verified group exited before the signal.
+                # The caller also checks parent exit and EOF on both pipes.
+                $ok = $ok -and !$killed.TimedOut -and $killed.ExitCode -in @(0, 1)
+            }
         } catch { $ok = $false }
     }
     return $ok
@@ -354,6 +372,21 @@ function Invoke-Native {
     $managed = $false; $processGroup = $false
     $result = [pscustomobject]@{ ExitCode = $null; Stdout = ''; Stderr = ''; TimedOut = $false; Code = $null }
     try {
+        if ($env:OS -ne 'Windows_NT') {
+            # A wrapper starting successfully does not mean File can execute.
+            # test -x respects effective access (including ACLs) and emits no
+            # output. Refuse before setsid can turn launch failure into exit 127.
+            if (![IO.File]::Exists($File)) { throw 'NATIVE_FILE_UNAVAILABLE' }
+            $exitCodeVariable = Get-Variable LASTEXITCODE -Scope Global -ErrorAction SilentlyContinue
+            $savedExitCode = if ($null -ne $exitCodeVariable) { $exitCodeVariable.Value } else { $null }
+            try {
+                & /bin/test -x $File
+                if ($LASTEXITCODE -ne 0) { throw 'NATIVE_FILE_UNAVAILABLE' }
+            } finally {
+                if ($null -ne $exitCodeVariable) { $global:LASTEXITCODE = $savedExitCode }
+                else { Remove-Variable LASTEXITCODE -Scope Global -ErrorAction SilentlyContinue }
+            }
+        }
         if ($env:OS -eq 'Windows_NT') {
             if (!(Get-Variable BoardNativeTypeUnavailableV2 -Scope Script -ErrorAction SilentlyContinue)) { $script:BoardNativeTypeUnavailableV2 = $false }
             if (!$script:BoardNativeTypeUnavailableV2) {

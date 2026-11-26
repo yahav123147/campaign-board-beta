@@ -1,9 +1,9 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { powershells } from "./shells";
 import messages from "../../install/messages-he.json";
 
@@ -19,10 +19,16 @@ if (args.includes('grandchild')) {
   fs.writeFileSync(process.env.GRANDCHILD_PID, String(process.pid));
   setInterval(() => {}, 1000);
 } else if (mode === 'tree' || mode === 'pipe-holder') {
-  spawn(process.execPath, [__filename, 'grandchild'], { stdio: 'inherit' });
-  fs.writeFileSync(process.env.CHILD_PID, String(process.pid));
-  if (mode === 'pipe-holder') process.exit(0);
-  setInterval(() => {}, 1000);
+  // Windows must bypass libuv's own kill-on-close Job to exercise the board Job.
+  const child = spawn(process.execPath, [__filename, 'grandchild'], { stdio: 'inherit', detached: process.platform === 'win32' });
+  child.on('error', error => { throw error; });
+  const ready = setInterval(() => {
+    if (!fs.existsSync(process.env.GRANDCHILD_PID)) return;
+    clearInterval(ready);
+    fs.writeFileSync(process.env.CHILD_PID, String(process.pid));
+    if (mode === 'pipe-holder') process.exit(0);
+    setInterval(() => {}, 1000);
+  }, 10);
 } else if (mode === 'unread-input') {
   process.exit(7);
 } else if (mode === 'blocked-input') {
@@ -44,28 +50,85 @@ async function fixture() {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "board-native-"));
   temporary.push(dir);
   await fs.writeFile(path.join(dir, "fake.cjs"), fake);
-  return { dir, env: { ...process.env, CAMPAIGN_BOARD_TEST: "1", CAMPAIGN_BOARD_WSL_EXE: process.execPath,
+  const workerEnv = { CAMPAIGN_BOARD_TEST: "1", CAMPAIGN_BOARD_WSL_EXE: process.execPath,
     CAMPAIGN_BOARD_WSL_PREFIX: "fake.cjs", NATIVE_LIBRARY: library, NODE_EXE: process.execPath,
     RESULT: path.join(dir, "result.json"), RECORD: path.join(dir, "record.jsonl"),
     CHILD_PID: path.join(dir, "child.pid"), GRANDCHILD_PID: path.join(dir, "grandchild.pid"),
-    PAYLOAD: Buffer.from(hebrew).toString("base64"), FIXTURE_DIR: dir, WSLENV: "INHERITED/p" } };
+    PAYLOAD: Buffer.from(hebrew).toString("base64"), FIXTURE_DIR: dir, WSLENV: "INHERITED/p" };
+  return { dir, workerEnv, env: { ...process.env, ...workerEnv } };
 }
 type Fixture = Awaited<ReturnType<typeof fixture>>;
+// The launcher bounds the wait and owns cleanup through its retained handle.
+async function detachedResult(launched: Promise<{ error: unknown }>, dir: string) {
+  const launch = await launched;
+  const result = await fs.readFile(path.join(dir, "result.json"), "utf8").catch(() => null);
+  const errorText = await fs.readFile(path.join(dir, "worker-error.txt"), "utf8").catch(() => null);
+  if (result !== null) return JSON.parse(result);
+  const pid = await fs.readFile(path.join(dir, "worker.pid"), "utf8").catch(() => "PID unavailable");
+  const exitCode = await fs.readFile(path.join(dir, "worker-exit.txt"), "utf8").catch(() => "unavailable");
+  throw new Error(`Detached worker ${pid}: exit code ${exitCode}\n${errorText ?? launch.error ?? "No worker error file."}`);
+}
 async function run(shell: string, f: Fixture, body: string, extra = {}, detached = false) {
   const script = path.join(f.dir, "harness.ps1");
-  await fs.writeFile(script, `$ErrorActionPreference = 'Stop'\nSet-StrictMode -Version 2\n${detached ? '' : '[Console]::InputEncoding = [Text.Encoding]::UTF8'}\n. $env:NATIVE_LIBRARY\n$value = & {\n${body}\n}\n[IO.File]::WriteAllText($env:RESULT, (ConvertTo-Json -InputObject $value -Depth 20 -Compress), (New-Object Text.UTF8Encoding $false))\n`);
+  const bootstrap = detached ? `$config = ConvertFrom-Json ([IO.File]::ReadAllText($args[0], [Text.Encoding]::UTF8))
+foreach ($entry in $config.Environment.PSObject.Properties) { [Environment]::SetEnvironmentVariable($entry.Name, [string]$entry.Value, 'Process') }
+[Environment]::CurrentDirectory = $config.WorkingDirectory
+Set-Location -LiteralPath $config.WorkingDirectory` : '[Console]::InputEncoding = [Text.Encoding]::UTF8';
+  const workerBody = `. $env:NATIVE_LIBRARY
+$value = & {
+${body}
+}
+[IO.File]::WriteAllText($env:RESULT, (ConvertTo-Json -InputObject $value -Depth 20 -Compress), (New-Object Text.UTF8Encoding $false))`;
+  const guardedBody = detached ? `try {
+${bootstrap}
+${workerBody}
+} catch {
+    [IO.File]::WriteAllText($config.ErrorFile, ($_ | Out-String), (New-Object Text.UTF8Encoding $false))
+    exit 1
+}
+exit 0` : `${bootstrap}\n${workerBody}`;
+  await fs.writeFile(script, `$ErrorActionPreference = 'Stop'\nSet-StrictMode -Version 2\n${guardedBody}\n`);
   const args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script];
   const options = { cwd: f.dir, env: { ...f.env, ...extra } };
   if (detached) {
-    // libuv uses DETACHED_PROCESS on Windows, so the harness has no console.
-    const child = spawn(shell, args, { ...options, detached: true, stdio: "ignore" });
-    const timer = setTimeout(() => child.kill(), 25000);
+    // Win32_Process.Create uses the user's default environment, not the caller's.
+    // The real board worker must also load its settings explicitly. The only
+    // worker argument is an ASCII config path; all test data travels as JSON.
+    const config = path.join(f.dir, "worker.json");
+    expect(config).toMatch(/^[\x00-\x7f]+$/);
+    const errorFile = path.join(f.dir, "worker-error.txt");
+    const pidFile = path.join(f.dir, "worker.pid");
+    const exitFile = path.join(f.dir, "worker-exit.txt");
+    await fs.writeFile(config, JSON.stringify({ ErrorFile: errorFile, Environment: { ...f.workerEnv, ...extra }, WorkingDirectory: f.dir }));
+    const launcher = path.join(f.dir, "launch.ps1");
+    await fs.writeFile(launcher, `$ErrorActionPreference = 'Stop'
+. $env:NATIVE_LIBRARY
+$startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ CreateFlags = [uint32]8 }
+$command = (@((Get-Process -Id $PID).Path, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $env:WORKER_SCRIPT, $env:WORKER_CONFIG) | ForEach-Object { ConvertTo-WindowsArgument $_ }) -join ' '
+$created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $command; CurrentDirectory = $env:FIXTURE_DIR; ProcessStartupInformation = $startup }
+if ($created.ReturnValue -ne 0) { throw ('Worker creation failed: ' + $created.ReturnValue) }
+$worker = $null
+try {
+    $worker = [Diagnostics.Process]::GetProcessById([int]$created.ProcessId)
+    # Open the handle while the worker is alive so ExitCode survives its exit.
+    $null = $worker.Handle
+} catch {}
+[IO.File]::WriteAllText($env:WORKER_PID_FILE, [string]$created.ProcessId)
+if ($null -ne $worker) {
     try {
-      const status = await new Promise<number | null>((resolve, reject) => {
-        child.on("error", reject); child.on("exit", resolve);
-      });
-      expect(status).toBe(0);
-    } finally { clearTimeout(timer); }
+        if (!$worker.WaitForExit(30000)) {
+            # Use the retained handle, never a PID that could have been reused.
+            if (!$worker.HasExited) { $worker.Kill() }
+            if (!$worker.WaitForExit(5000)) { throw 'Worker did not exit after timeout' }
+        }
+        [IO.File]::WriteAllText($env:WORKER_EXIT_FILE, [string]$worker.ExitCode)
+    } finally { $worker.Dispose() }
+}
+`);
+    const launched = exec(shell, [...args.slice(0, -1), launcher], { ...options, env: { ...options.env, WORKER_SCRIPT: script, WORKER_CONFIG: config, WORKER_PID_FILE: pidFile, WORKER_EXIT_FILE: exitFile }, timeout: 40000 }).then(
+      result => ({ result, error: null }), error => ({ result: null, error }),
+    );
+    return detachedResult(launched, f.dir);
   } else {
     const result = await exec(shell, args, { ...options, timeout: 25000, maxBuffer: 8 * 1024 * 1024 });
     expect(result.stderr).toBe(""); expect(result.stdout).toBe("");
@@ -77,6 +140,39 @@ async function records(f: Fixture) {
 }
 afterEach(async () => {
   await Promise.all(temporary.splice(0).map(dir => fs.rm(dir, { recursive: true, force: true })));
+});
+
+describe("detached worker completion monitor", () => {
+  it.each(["result", "late error", "partial error", "no files"])("reads files after completion: %s", async schedule => {
+    const f = await fixture();
+    const errorFile = path.join(f.dir, "worker-error.txt");
+    if (schedule === "partial error") await fs.writeFile(errorFile, "first line");
+    let complete!: (value: { error: null }) => void;
+    const launched = new Promise<{ error: null }>(resolve => { complete = resolve; });
+    const read = vi.spyOn(fs, "readFile");
+    const kill = vi.spyOn(process, "kill").mockImplementation(() => { throw new Error("Worker already exited; PID reused"); });
+    try {
+      const pending = detachedResult(launched, f.dir);
+      // Attach rejection handling before releasing completion.
+      const outcome = pending.then(value => ({ value, error: null }), error => ({ value: null, error }));
+      await new Promise(resolve => setImmediate(resolve));
+      expect(read).not.toHaveBeenCalled();
+      // Simulate the worker writing and exiting after an earlier absent-file
+      // check, or finishing an error file just before the launcher completes.
+      if (schedule === "result") await fs.writeFile(f.env.RESULT, '{"ok":true}');
+      if (schedule.includes("error")) await fs.writeFile(errorFile, "first line\nlate diagnostic\n");
+      await fs.writeFile(path.join(f.dir, "worker.pid"), "12345");
+      await fs.writeFile(path.join(f.dir, "worker-exit.txt"), schedule === "result" ? "0" : "17");
+      complete({ error: null });
+      const finished = await outcome;
+      if (schedule === "result") expect(finished).toEqual({ value: { ok: true }, error: null });
+      else expect(finished.error.message).toBe(`Detached worker 12345: exit code 17\n${schedule.includes("error") ? "first line\nlate diagnostic\n" : "No worker error file."}`);
+      expect(kill).not.toHaveBeenCalled();
+    } finally {
+      read.mockRestore();
+      kill.mockRestore();
+    }
+  });
 });
 
 describe.skipIf(powershells.length === 0)("native helpers (requires PowerShell)", () => {
@@ -106,7 +202,11 @@ describe.skipIf(powershells.length === 0)("native helpers (requires PowerShell)"
           expect.objectContaining({ ExitCode: 0 }),
         ]);
         expect((await records(f)).map(call => call.bytes)).toEqual([f.env.PAYLOAD, ""]);
-      });
+      }, 45000);
+      it.skipIf(process.platform !== "win32")("reports detached worker errors and exit codes", async () => {
+        const f = await fixture();
+        await expect(run(shell, f, "throw 'DETACHED_WORKER_TEST_FAILURE'", {}, true)).rejects.toThrow(/exit code (?:1|unavailable)[\s\S]*DETACHED_WORKER_TEST_FAILURE/);
+      }, 45000);
       it.skipIf(process.platform !== "win32")("ignores Job failure hooks outside test mode", async () => {
         const f = await fixture();
         expect(await run(shell, f, "Invoke-Native -File $env:NODE_EXE -Arguments @('fake.cjs') -Stdin ([Convert]::FromBase64String($env:PAYLOAD))", { CAMPAIGN_BOARD_TEST: "0", CAMPAIGN_BOARD_NATIVE_NO_JOB: "1" })).toMatchObject({ ExitCode: 0 });
@@ -165,7 +265,7 @@ describe.skipIf(powershells.length === 0)("native helpers (requires PowerShell)"
         await fs.mkdir(work); await fs.writeFile(path.join(work, "fake.cjs"), fake);
         const result = await run(shell, f, "Invoke-Native -File $env:NODE_EXE -Arguments @('fake.cjs') -WorkingDirectory $env:WORK -Environment @{ FAKE_EXIT = '7' }", { WORK: work });
         expect(result).toMatchObject({ ExitCode: 7, TimedOut: false });
-        expect((await records(f))[0].cwd).toBe(work);
+        expect(await fs.realpath((await records(f))[0].cwd)).toBe(await fs.realpath(work));
       });
       it("drains both streams while limiting stored bytes", async () => {
         const f = await fixture();
@@ -217,7 +317,7 @@ describe.skipIf(powershells.length === 0)("native helpers (requires PowerShell)"
       });
       it.skipIf(process.platform !== "win32")("refuses an already loaded helper without Launch", async () => {
         const f = await fixture();
-        expect(await run(shell, f, "Add-Type -TypeDefinition 'public class BoardInstallNativeV2 {}'; Invoke-Native -File $env:NODE_EXE -Arguments @('fake.cjs')")).toMatchObject({ ExitCode: -1, Code: "NATIVE_UNAVAILABLE" });
+        expect(await run(shell, f, "Add-Type -TypeDefinition 'public class BoardInstallNativeV2 { public void Ping() {} }'; Invoke-Native -File $env:NODE_EXE -Arguments @('fake.cjs')")).toMatchObject({ ExitCode: -1, Code: "NATIVE_UNAVAILABLE" });
         await expect(fs.stat(f.env.RECORD)).rejects.toMatchObject({ code: "ENOENT" });
       });
       it.skipIf(process.platform !== "win32")("does not inherit unrelated inheritable handles", async () => {
@@ -251,7 +351,7 @@ try {
         const f = await fixture();
         const pids: number[] = [];
         try {
-          const result = await run(shell, f, "Invoke-Native -File $env:NODE_EXE -Arguments @('fake.cjs') -TimeoutMs 3000", { FAKE_MODE: "tree", CAMPAIGN_BOARD_NATIVE_ASSIGN_DELAY: "250" });
+          const result = await run(shell, f, "Invoke-Native -File $env:NODE_EXE -Arguments @('fake.cjs') -TimeoutMs 8000", { FAKE_MODE: "tree", CAMPAIGN_BOARD_NATIVE_ASSIGN_DELAY: "250" });
           expect(result.TimedOut).toBe(true);
           for (const file of [f.env.CHILD_PID, f.env.GRANDCHILD_PID]) pids.push(Number(await fs.readFile(file, "utf8")));
           await expect.poll(() => pids.every(pid => { try { process.kill(pid, 0); return false; } catch { return true; } }), { timeout: 5000 }).toBe(true);
@@ -265,16 +365,118 @@ try {
         const f = await fixture();
         let grandchild = 0;
         try {
-          const result = await run(shell, f, "Invoke-Native -File $env:NODE_EXE -Arguments @('fake.cjs') -TimeoutMs 3000", { FAKE_MODE: "pipe-holder" });
+          const result = await run(shell, f, "Invoke-Native -File $env:NODE_EXE -Arguments @('fake.cjs') -TimeoutMs 8000", { FAKE_MODE: "pipe-holder" });
           grandchild = Number(await fs.readFile(f.env.GRANDCHILD_PID, "utf8"));
+          const parent = Number(await fs.readFile(f.env.CHILD_PID, "utf8"));
+          expect(() => process.kill(parent, 0)).toThrow();
           expect(result.TimedOut).toBe(true);
-          expect(result.Code).not.toBe("NATIVE_CLEANUP_FAILED");
-          await expect.poll(() => { try { process.kill(grandchild, 0); return false; } catch { return true; } }, { timeout: 5000 }).toBe(true);
+          if (process.platform === "darwin") {
+            // The managed macOS path cannot find descendants after the parent
+            // exits. It has no private setsid group with a verifiable numeric
+            // session ID, so report the failure and reap the survivor below.
+            expect(result.Code).toBe("NATIVE_CLEANUP_FAILED");
+            expect(() => process.kill(grandchild, 0)).not.toThrow();
+          } else {
+            // Windows Jobs and Linux's verified private group must reap it.
+            expect(result.Code).not.toBe("NATIVE_CLEANUP_FAILED");
+            await expect.poll(() => { try { process.kill(grandchild, 0); return false; } catch { return true; } }, { timeout: 5000 }).toBe(true);
+          }
         } finally { if (grandchild) { try { process.kill(grandchild, "SIGKILL"); } catch {} } }
       }, 30000);
+      it.skipIf(process.platform !== "linux")("kills descendants in another process group in the same session", async () => {
+        const f = await fixture();
+        const python = (await exec("python3", ["-c", "import sys; print(sys.executable)"])).stdout.trim();
+        await fs.writeFile(path.join(f.dir, "groups.py"), `import json, os, time
+child = os.fork()
+if child == 0:
+    os.setpgid(0, 0)
+    with open(os.environ["GRANDCHILD_PID"], "w") as output:
+        output.write(str(os.getpid()))
+    with open("groups.json", "w") as output:
+        json.dump(dict(parent=os.getppid(), group=os.getpgrp(), session=os.getsid(0)), output)
+else:
+    with open(os.environ["CHILD_PID"], "w") as output:
+        output.write(str(os.getpid()))
+while True:
+    time.sleep(1)
+`);
+        const pids: number[] = [];
+        try {
+          const result = await run(shell, f, "Invoke-Native -File $env:PYTHON_EXE -Arguments @('groups.py') -TimeoutMs 8000", { PYTHON_EXE: python });
+          const groups = JSON.parse(await fs.readFile(path.join(f.dir, "groups.json"), "utf8"));
+          for (const file of [f.env.CHILD_PID, f.env.GRANDCHILD_PID]) pids.push(Number(await fs.readFile(file, "utf8")));
+          expect(groups).toEqual({ parent: pids[0], group: pids[1], session: pids[0] });
+          expect(groups.group).not.toBe(groups.session);
+          expect(result).toMatchObject({ TimedOut: true, Code: null });
+          await expect.poll(() => pids.every(pid => { try { process.kill(pid, 0); return false; } catch { return true; } }), { timeout: 5000 }).toBe(true);
+        } finally {
+          for (const file of [f.env.CHILD_PID, f.env.GRANDCHILD_PID]) {
+            try { process.kill(Number(await fs.readFile(file, "utf8")), "SIGKILL"); } catch {}
+          }
+        }
+      }, 30000);
+      it.skipIf(process.platform === "win32").each([true, false])("preserves LASTEXITCODE after executable validation (executable=%s)", async executable => {
+        const f = await fixture();
+        const file = path.join(f.dir, "probe");
+        await fs.writeFile(file, "#!/bin/sh\nexit 0\n", { mode: executable ? 0o700 : 0o600 });
+        expect(await run(shell, f, "$global:LASTEXITCODE = 37; $result = Invoke-Native -File $env:PROBE -Arguments @(); @{ Last = $global:LASTEXITCODE; Exit = $result.ExitCode }", { PROBE: file })).toEqual({ Last: 37, Exit: executable ? 0 : -1 });
+      });
+      it.skipIf(process.platform === "win32").each([true, false])("preserves an absent LASTEXITCODE (executable=%s)", async executable => {
+        const f = await fixture();
+        const file = path.join(f.dir, "probe");
+        await fs.writeFile(file, "#!/bin/sh\nexit 0\n", { mode: executable ? 0o700 : 0o600 });
+        expect(await run(shell, f, "Remove-Variable LASTEXITCODE -Scope Global -ErrorAction SilentlyContinue; $result = Invoke-Native -File $env:PROBE -Arguments @(); @{ Present = ($null -ne (Get-Variable LASTEXITCODE -Scope Global -ErrorAction SilentlyContinue)); Exit = $result.ExitCode }", { PROBE: file })).toEqual({ Present: false, Exit: executable ? 0 : -1 });
+      });
       it("returns a failed result when the executable cannot start", async () => {
         const f = await fixture();
         expect(await run(shell, f, "Invoke-Native -File (Join-Path $env:FIXTURE_DIR 'missing.exe') -Arguments @()")).toMatchObject({ ExitCode: -1, Stdout: "", Stderr: "", TimedOut: false });
+      });
+      it.skipIf(process.platform === "win32")("refuses a non-executable file before launching a session wrapper", async () => {
+        const f = await fixture();
+        const file = path.join(f.dir, "not-executable");
+        await fs.writeFile(file, "#!/bin/sh\nexit 0\n", { mode: 0o600 });
+        expect(await run(shell, f, "Invoke-Native -File $env:BAD_EXE -Arguments @()", { BAD_EXE: file })).toMatchObject({ ExitCode: -1, Stdout: "", Stderr: "", TimedOut: false });
+      });
+      it.skipIf(process.platform === "win32").each([
+        { name: "different session", stdout: "42 99", exit: 0, ok: false, signals: 0 },
+        { name: "unreadable session", stdout: "42 unknown", exit: 0, ok: false, signals: 0 },
+        { name: "failed ps", stdout: "42 42", exit: 1, ok: false, signals: 0 },
+        { name: "verified session", stdout: "42 42\n42 42\n99 99", exit: 0, ok: true, signals: 1 },
+      ])("checks group ownership before signalling: $name", async test => {
+        const f = await fixture();
+        expect(await run(shell, f, `
+$script:signals = 0
+function Invoke-Native {
+    param($File, $Arguments, $TimeoutMs, [switch]$Cleanup)
+    if ($File -eq '/bin/ps') { return @{ ExitCode = [int]$env:PS_EXIT; TimedOut = $false; Stdout = $env:PS_OUTPUT } }
+    if ($File -ne '/bin/kill' -or ($Arguments -join ',') -ne '-KILL,--,-42') { throw 'Unexpected cleanup command' }
+    $script:signals++; return @{ ExitCode = 0; TimedOut = $false }
+}
+$child = [pscustomobject]@{ Id = 42; HasExited = $true }
+$child | Add-Member -MemberType ScriptMethod -Name Kill -Value { param($tree) }
+$ok = Stop-NativeTree $child -ProcessGroup
+@{ Ok = $ok; Signals = $script:signals }
+`, { PS_EXIT: String(test.exit), PS_OUTPUT: test.stdout })).toEqual({ Ok: test.ok, Signals: test.signals });
+      });
+      it.skipIf(process.platform === "win32").each([false, true])("combines managed and verified group cleanup (managed failure=%s)", async fail => {
+        const f = await fixture();
+        expect(await run(shell, f, `
+$script:events = @()
+function Invoke-Native {
+    param($File, $Arguments, $TimeoutMs, [switch]$Cleanup)
+    if ($File -eq '/bin/ps') { $script:events += 'verify'; return @{ ExitCode = 0; TimedOut = $false; Stdout = '42 42' } }
+    $script:events += 'signal'; return @{ ExitCode = 0; TimedOut = $false }
+}
+$child = [pscustomobject]@{ Id = 42; HasExited = $false }
+$child | Add-Member -MemberType ScriptMethod -Name Kill -Value {
+    param($tree)
+    if (!$tree) { throw 'Expected tree cleanup' }
+    $script:events += 'tree'
+    if ($env:FAIL_KILL -eq '1') { throw 'Managed cleanup failed' }
+}
+$ok = Stop-NativeTree $child -ProcessGroup
+@{ Ok = $ok; Events = $script:events }
+`, { FAIL_KILL: fail ? "1" : "0" })).toEqual({ Ok: !fail, Events: ["tree", "verify", "signal"] });
       });
       it("atomically creates and replaces UTF-8 without a BOM and removes failed temps", async () => {
         const f = await fixture();

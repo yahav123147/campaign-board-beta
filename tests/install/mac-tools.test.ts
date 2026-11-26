@@ -527,7 +527,7 @@ it("keeps new installer scripts constrained and ASCII", () => {
     expect(code).not.toMatch(/https:\/\/[a-zA-Z0-9]/);
     for (const line of code.split("\n").filter(line => /curl/.test(line))) expect(line).not.toMatch(/(?:^|\s)-[a-zA-Z]*k[a-zA-Z]*(?:\s|$)/);
     for (const line of code.split("\n").filter(line => /\bcd /.test(line))) expect(line).toContain("CDPATH= cd --");
-    expect(spawnSync("/bin/bash", ["-n", path.join(source, "install", name)]).status).toBe(0);
+    if (process.platform !== "win32") expect(spawnSync("/bin/bash", ["-n", path.join(source, "install", name)]).status).toBe(0);
   }
 });
 
