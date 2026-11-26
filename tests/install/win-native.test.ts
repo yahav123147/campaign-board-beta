@@ -58,6 +58,18 @@ async function fixture() {
   return { dir, workerEnv, env: { ...process.env, ...workerEnv } };
 }
 type Fixture = Awaited<ReturnType<typeof fixture>>;
+// Shared by descendant discovery and the fake-candidate regression below.
+const workerChildIdentity = `function Test-WorkerChildIdentity {
+    param($Parent, $Child, $Candidate, [datetime]$ParentStarted)
+    if ($Parent.HasExited) { return $false }
+    $created = if ($Candidate.CreationDate -is [datetime]) {
+        $Candidate.CreationDate
+    } else {
+        [Management.ManagementDateTimeConverter]::ToDateTime([string]$Candidate.CreationDate)
+    }
+    $started = $Child.StartTime
+    return ($started -ge $ParentStarted -and [Math]::Abs(($started.ToUniversalTime() - $created.ToUniversalTime()).TotalSeconds) -le 1)
+}`;
 // The launcher bounds the wait and owns cleanup through its retained handle.
 async function detachedResult(launched: Promise<{ error: unknown }>, dir: string) {
   const launch = await launched;
@@ -74,12 +86,15 @@ async function detachedResult(launched: Promise<{ error: unknown }>, dir: string
   const errors = [errorText, launch.error, timedOut, handleError, cleanupError].filter(value => value != null);
   throw new Error(`Detached worker ${pid}: exit code ${exitCode}\n${errors.length ? errors.join("\n") : "No worker error file."}`);
 }
-const detachedVariants = [
-  { name: "DETACHED_PROCESS", createFlags: 8 },
-  { name: "CREATE_NO_WINDOW", createFlags: 0x08000000 },
-  { name: "ShowWindow=0", createFlags: 0, showWindow: 0 },
+type DetachedVariant = { name: string; createFlags: number; mode: "control" | "command" | "file" | "wscript"; showWindow?: number };
+const detachedVariants: DetachedVariant[] = [
+  { name: "CONTROL: DETACHED_PROCESS cmd.exe", createFlags: 8, mode: "control" },
+  { name: "DETACHED_PROCESS -Command", createFlags: 8, mode: "command" },
+  { name: "CREATE_NEW_CONSOLE -File", createFlags: 16, mode: "file" },
+  { name: "CREATE_NEW_CONSOLE + ShowWindow=0 -File", createFlags: 16, showWindow: 0, mode: "file" },
+  { name: "DETACHED_PROCESS wscript.exe", createFlags: 8, mode: "wscript" },
+  { name: "DETACHED_PROCESS -File", createFlags: 8, mode: "file" },
 ];
-type DetachedVariant = typeof detachedVariants[number];
 async function run(shell: string, f: Fixture, body: string, extra = {}, detached?: { variant: DetachedVariant; minimal?: boolean }) {
   const script = path.join(f.dir, "harness.ps1");
   const bootstrap = detached ? `$config = ConvertFrom-Json ([IO.File]::ReadAllText($args[0], [Text.Encoding]::UTF8))
@@ -110,17 +125,34 @@ exit 0` : `${bootstrap}\n${workerBody}`;
     // The worker receives ASCII config and marker paths; test data travels as JSON.
     const config = path.join(f.dir, "worker.json");
     expect(config).toMatch(/^[\x00-\x7f]+$/);
-    const marker = path.join(f.dir, "worker-started.txt");
+    const marker = path.join(f.dir, detached.variant.mode === "control" ? "worker started.txt" : "worker-started.txt");
+    const waitMs = detached.minimal ? 10000 : 20000;
+    // Include CIM discovery, descendant cleanup and launcher startup overhead.
+    const launcherTimeoutMs = waitMs + 25000;
     expect(marker).toMatch(/^[\x00-\x7f]+$/);
     const errorFile = path.join(f.dir, "worker-error.txt");
     const pidFile = path.join(f.dir, "worker.pid");
     const exitFile = path.join(f.dir, "worker-exit.txt");
     await fs.writeFile(config, JSON.stringify({ ErrorFile: errorFile, Environment: { ...f.workerEnv, ...extra }, WorkingDirectory: f.dir }));
     const launcher = path.join(f.dir, "launch.ps1");
-    await fs.writeFile(launcher, `$ErrorActionPreference = 'Stop'
+    const launcherSource = `$ErrorActionPreference = 'Stop'
 . $env:NATIVE_LIBRARY
-$startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ CreateFlags = [uint32]${detached.variant.createFlags}${detached.variant.showWindow === 0 ? "; ShowWindow = [uint16]0" : ""} }
+$startup = Get-CimClass -ClassName Win32_ProcessStartup | New-CimInstance -ClientOnly -Property @{ CreateFlags = [uint32]${detached.variant.createFlags}${detached.variant.showWindow === 0 ? "; ShowWindow = [uint16]0" : ""} }
 $command = (@((Get-Process -Id $PID).Path, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $env:WORKER_SCRIPT, $env:WORKER_CONFIG, $env:WORKER_MARKER) | ForEach-Object { ConvertTo-WindowsArgument $_ }) -join ' '
+${detached.variant.mode === "command" ? `# Quote PowerShell literals separately from Windows command-line arguments.
+$markerLiteral = "'" + $env:WORKER_MARKER.Replace("'", "''") + "'"
+$scriptLiteral = "'" + $env:WORKER_SCRIPT.Replace("'", "''") + "'"
+$configLiteral = "'" + $env:WORKER_CONFIG.Replace("'", "''") + "'"
+$expression = ${detached.minimal ? `'[IO.File]::WriteAllText(' + $markerLiteral + ",'started')"` : `"& " + $scriptLiteral + ' ' + $configLiteral + ' ' + $markerLiteral`}
+$command = (@((Get-Process -Id $PID).Path, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', $expression) | ForEach-Object { ConvertTo-WindowsArgument $_ }) -join ' '
+` : ""}${detached.variant.mode === "wscript" ? `$vbs = Join-Path $env:FIXTURE_DIR 'launcher.vbs'
+[IO.File]::WriteAllText((Join-Path $env:FIXTURE_DIR 'powershell-command.txt'), $command)
+$vbsSource = 'Option Explicit' + [Environment]::NewLine + 'WScript.Quit CreateObject("WScript.Shell").Run("' + $command.Replace('"', '""') + '", 0, True)' + [Environment]::NewLine
+[IO.File]::WriteAllText($vbs, $vbsSource, [Text.Encoding]::ASCII)
+$command = (ConvertTo-WindowsArgument (Join-Path $env:SystemRoot 'System32\\wscript.exe')) + ' //B //Nologo ' + (ConvertTo-WindowsArgument $vbs)
+` : ""}${detached.variant.mode === "control" ? `# cmd uses its own quoting rules for the redirection target.
+$command = (ConvertTo-WindowsArgument (Join-Path $env:SystemRoot 'System32\\cmd.exe')) + ' /d /c echo started> "worker started.txt"'
+` : ""}[IO.File]::WriteAllText((Join-Path $env:FIXTURE_DIR 'worker-command.txt'), $command)
 $created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $command; CurrentDirectory = $env:FIXTURE_DIR; ProcessStartupInformation = $startup }
 if ($created.ReturnValue -ne 0) { throw ('Worker creation failed: ' + $created.ReturnValue) }
 $worker = $null
@@ -135,15 +167,66 @@ try {
 [IO.File]::WriteAllText($env:WORKER_PID_FILE, [string]$created.ProcessId)
 if ($null -ne $worker) {
     try {
-        if (!$worker.WaitForExit(20000)) {
-            [IO.File]::WriteAllText((Join-Path $env:FIXTURE_DIR 'worker-timedout.txt'), 'Worker exceeded 20 seconds; terminating with retained handle')
-            # Use the retained handle, never a PID that could have been reused.
-            if (!$worker.HasExited) { $worker.Kill() }
+        if (!$worker.WaitForExit(${waitMs})) {
+            [IO.File]::WriteAllText((Join-Path $env:FIXTURE_DIR 'worker-timedout.txt'), 'Worker exceeded ${waitMs / 1000} seconds; terminating with retained handle')
+${detached.variant.mode === "wscript" ? `            # Discover descendants while the wrapper is alive and its handle is held.
+            $descendants = New-Object 'System.Collections.Generic.List[System.Diagnostics.Process]'
+            $cleanupFile = Join-Path $env:FIXTURE_DIR 'worker-cleanup-error.txt'
+${workerChildIdentity}
+            function Add-WorkerChildren {
+                param([Diagnostics.Process]$Parent, [int]$Depth)
+                try {
+                    if ($Parent.HasExited) { return }
+                    $parentStarted = $Parent.StartTime
+                    $children = @(Get-CimInstance Win32_Process -Filter ("ParentProcessId=" + $Parent.Id) -OperationTimeoutSec 3)
+                    foreach ($candidate in $children) {
+                        $child = $null
+                        try {
+                            if ($Parent.HasExited) { break }
+                            $child = [Diagnostics.Process]::GetProcessById([int]$candidate.ProcessId)
+                            $null = $child.Handle
+                            if (!(Test-WorkerChildIdentity $Parent $child $candidate $parentStarted)) { continue }
+                            if ($Depth -gt 1) { Add-WorkerChildren $child ($Depth - 1) }
+                            # Postorder keeps grandchildren ahead of their parents.
+                            $descendants.Add($child)
+                            $child = $null
+                        } catch {
+                            [IO.File]::AppendAllText($cleanupFile, ($_ | Out-String))
+                        } finally {
+                            if ($null -ne $child) {
+                                try { $child.Dispose() } catch { [IO.File]::AppendAllText($cleanupFile, ($_ | Out-String)) }
+                            }
+                        }
+                    }
+                } catch {
+                    [IO.File]::AppendAllText($cleanupFile, ($_ | Out-String))
+                }
+            }
+            Add-WorkerChildren $worker 2
+            foreach ($child in $descendants) {
+                try {
+                    try { $child.Kill() } catch { if (!$child.HasExited) { throw } }
+                } catch { [IO.File]::AppendAllText($cleanupFile, ($_ | Out-String)) }
+            }
+            # All descendants share one five-second wait budget after Kill.
+            $cleanupClock = [Diagnostics.Stopwatch]::StartNew()
+            foreach ($child in $descendants) {
+                try {
+                    $remaining = [int][Math]::Max(0, 5000 - $cleanupClock.ElapsedMilliseconds)
+                    if (!$child.WaitForExit($remaining)) { throw ('Child did not exit after timeout: ' + $child.Id) }
+                } catch {
+                    [IO.File]::AppendAllText($cleanupFile, ($_ | Out-String))
+                } finally {
+                    try { $child.Dispose() } catch { [IO.File]::AppendAllText($cleanupFile, ($_ | Out-String)) }
+                }
+            }
+` : ""}            # Use the retained handle, never a PID that could have been reused.
+            try { $worker.Kill() } catch { if (!$worker.HasExited) { throw } }
             if (!$worker.WaitForExit(5000)) { throw 'Worker did not exit after timeout' }
         }
         [IO.File]::WriteAllText($env:WORKER_EXIT_FILE, [string]$worker.ExitCode)
     } catch {
-        [IO.File]::WriteAllText((Join-Path $env:FIXTURE_DIR 'worker-cleanup-error.txt'), ($_ | Out-String))
+        [IO.File]::AppendAllText((Join-Path $env:FIXTURE_DIR 'worker-cleanup-error.txt'), ($_ | Out-String))
         throw
     } finally {
         try { $worker.Dispose() } catch {
@@ -152,8 +235,10 @@ if ($null -ne $worker) {
         }
     }
 }
-`);
-    const launched = exec(shell, [...args.slice(0, -1), launcher], { ...options, env: { ...options.env, WORKER_SCRIPT: script, WORKER_CONFIG: config, WORKER_MARKER: marker, WORKER_PID_FILE: pidFile, WORKER_EXIT_FILE: exitFile }, timeout: 45000 }).then(
+`;
+    expect(launcherSource).toMatch(/^[\x00-\x7f]*$/);
+    await fs.writeFile(launcher, launcherSource);
+    const launched = exec(shell, [...args.slice(0, -1), launcher], { ...options, env: { ...options.env, WORKER_SCRIPT: script, WORKER_CONFIG: config, WORKER_MARKER: marker, WORKER_PID_FILE: pidFile, WORKER_EXIT_FILE: exitFile }, timeout: launcherTimeoutMs }).then(
       result => ({ result, error: null }), async error => {
         await fs.writeFile(path.join(f.dir, "launcher-error.txt"), error instanceof Error ? error.message : String(error));
         return { result: null, error };
@@ -181,6 +266,9 @@ async function detachedProbe(shell: string, variant: DetachedVariant, minimal: b
   let byteTransferExact = false;
   try {
     const result = await run(shell, f, "Invoke-Native -File $env:NODE_EXE -Arguments @('fake.cjs') -Stdin ([Convert]::FromBase64String($env:PAYLOAD)); Invoke-Native -File $env:NODE_EXE -Arguments @('fake.cjs')", {}, { variant, minimal });
+    if (variant.mode === "control") {
+      expect((await fs.readFile(path.join(f.dir, "worker started.txt"), "utf8")).trim()).toBe("started");
+    }
     if (!minimal) {
       expect(result).toEqual([
         expect.objectContaining({ ExitCode: 0, Stdout: hebrew, Stderr: hebrew }),
@@ -195,14 +283,15 @@ async function detachedProbe(shell: string, variant: DetachedVariant, minimal: b
   const elapsedMs = Date.now() - started;
   // Read only after the launcher's bounded wait, including final error writes.
   const read = (name: string) => fs.readFile(path.join(f.dir, name), "utf8").catch(() => null);
-  const [marker, result, errorText, exitCode, launcherError, timeoutText, handleError, cleanupError] = await Promise.all([
-    read("worker-started.txt"), read("result.json"), read("worker-error.txt"), read("worker-exit.txt"),
+  const [marker, result, errorText, exitCode, launcherError, timeoutText, handleError, cleanupError, commandLine, powershellCommandLine] = await Promise.all([
+    read(variant.mode === "control" ? "worker started.txt" : "worker-started.txt"), read("result.json"), read("worker-error.txt"), read("worker-exit.txt"),
     read("launcher-error.txt"), read("worker-timedout.txt"), read("worker-handle-error.txt"), read("worker-cleanup-error.txt"),
+    read("worker-command.txt"), read("powershell-command.txt"),
   ]);
   return { markerPresent: marker !== null, marker, resultPresent: result !== null,
     errorText, exitCode: exitCode === null ? "unavailable" : Number(exitCode), elapsedMs,
     launcherError, timedOut: timeoutText !== null, handleError, cleanupError,
-    diagnostic, byteTransferExact,
+    diagnostic, byteTransferExact, commandLine, powershellCommandLine,
     working: byteTransferExact && exitCode?.trim() === "0" && errorText === null && launcherError === null &&
       timeoutText === null && handleError === null && cleanupError === null && diagnostic === null };
 }
@@ -210,7 +299,7 @@ async function detachedMatrix(shell: string) {
   const variants = [];
   for (const variant of detachedVariants) {
     const minimal = await detachedProbe(shell, variant, true);
-    const full = await detachedProbe(shell, variant, false);
+    const full = variant.mode === "control" ? null : await detachedProbe(shell, variant, false);
     const row = { variant, minimal, full };
     variants.push(row);
     console.log(JSON.stringify({ shell, ...row }));
@@ -284,6 +373,35 @@ describe("detached worker completion monitor", () => {
 describe.skipIf(powershells.length === 0)("native helpers (requires PowerShell)", () => {
   for (const shell of powershells.length ? powershells : ["powershell"]) {
     describe(shell, { timeout: 30000 }, () => {
+      it("skips reused child PIDs and children whose parent exited after handle acquisition", async () => {
+        const f = await fixture();
+        expect(await run(shell, f, `
+${workerChildIdentity}
+$created = [datetime]'2026-01-01T12:00:00Z'
+$parentStarted = $created.AddSeconds(-10)
+$parent = [pscustomobject]@{ HasExited = $false }
+$candidates = @(
+    [pscustomobject]@{ ProcessId = 41; CreationDate = $created },
+    [pscustomobject]@{ ProcessId = 42; CreationDate = $created },
+    [pscustomobject]@{ ProcessId = 43; CreationDate = $created },
+    [pscustomobject]@{ ProcessId = 44; CreationDate = $created },
+    [pscustomobject]@{ ProcessId = 45; CreationDate = $parentStarted.AddSeconds(-1) }
+)
+# Fake retained handles: PID 42 now belongs to a newer process.
+$handles = @{
+    41 = [pscustomobject]@{ StartTime = $created }
+    42 = [pscustomobject]@{ StartTime = $created.AddSeconds(2) }
+    43 = [pscustomobject]@{ StartTime = $created.AddSeconds(1) }
+    44 = [pscustomobject]@{ StartTime = $created.AddMilliseconds(-1001) }
+    45 = [pscustomobject]@{ StartTime = $parentStarted.AddSeconds(-1) }
+}
+$matched = @(foreach ($candidate in $candidates) {
+    if (Test-WorkerChildIdentity $parent $handles[$candidate.ProcessId] $candidate $parentStarted) { $candidate.ProcessId }
+})
+$parent.HasExited = $true
+@{ Matched = $matched; ExitedParentMatched = (Test-WorkerChildIdentity $parent $handles[41] $candidates[0] $parentStarted) }
+`)).toEqual({ Matched: [41, 43], ExitedParentMatched: false });
+      });
       it("dot-sources without output, state changes or loading native types", async () => {
         const f = await fixture();
         expect(await run(shell, f, "@{ JobLoaded = ($null -ne ('BoardInstallNativeV2' -as [type])); Cache = ($null -ne (Get-Variable BoardMessages -Scope Script -ErrorAction SilentlyContinue)) }")).toEqual({ JobLoaded: false, Cache: false });
@@ -308,11 +426,11 @@ describe.skipIf(powershells.length === 0)("native helpers (requires PowerShell)"
         // Passing on any variant is temporary until the start method is chosen.
         // windows-latest has no Windows Terminal default terminal: a pass proves
         // the script runs, not that no window appears.
-        expect(evidence.variants.some(row => row.full.working), JSON.stringify(evidence)).toBe(true);
-      }, 300000);
+        expect(evidence.variants.some(row => row.full?.working), JSON.stringify(evidence)).toBe(true);
+      }, 500000); // Six minimal probes at 35 s + five full probes at 45 s = 435 s, plus overhead.
       it.skipIf(process.platform !== "win32")("reports detached worker errors and exit codes", async ctx => {
         const evidence = await matrix();
-        const working = evidence.variants.find(row => row.full.working);
+        const working = evidence.variants.find(row => row.full?.working);
         if (!working) {
           const message = "Skipping detached worker error probe: no variant completed the full harness with exact bytes.";
           console.log(message);
@@ -321,7 +439,7 @@ describe.skipIf(powershells.length === 0)("native helpers (requires PowerShell)"
         }
         const f = await fixture();
         await expect(run(shell, f, "throw 'DETACHED_WORKER_TEST_FAILURE'", {}, { variant: working.variant }), JSON.stringify(evidence)).rejects.toThrow(/exit code (?:1|unavailable)[\s\S]*DETACHED_WORKER_TEST_FAILURE/);
-      }, 350000);
+      }, 550000); // Matrix (435 s) + full error probe (45 s), plus overhead.
       it.skipIf(process.platform !== "win32")("ignores Job failure hooks outside test mode", async () => {
         const f = await fixture();
         expect(await run(shell, f, "Invoke-Native -File $env:NODE_EXE -Arguments @('fake.cjs') -Stdin ([Convert]::FromBase64String($env:PAYLOAD))", { CAMPAIGN_BOARD_TEST: "0", CAMPAIGN_BOARD_NATIVE_NO_JOB: "1" })).toMatchObject({ ExitCode: 0 });

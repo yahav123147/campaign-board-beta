@@ -10,7 +10,8 @@ permissions:
 jobs:
   windows:
     runs-on: windows-latest
-    timeout-minutes: 15
+    # Evidence rounds; lower again once the worker start is chosen.
+    timeout-minutes: 30
     env:
       CAMPAIGN_BOARD_REQUIRE_POWERSHELL: "1"
       CAMPAIGN_BOARD_CHECK_NO_NETWORK: "1"
