@@ -4,7 +4,6 @@ import crypto from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import os from "node:os";
 import { execFile, spawn } from "node:child_process";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
@@ -500,33 +499,36 @@ async function git(root, args, options = {}) {
 const GIT_ENV = Object.freeze({
   ...Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toUpperCase() !== "GIT_ATTR_SOURCE")),
 });
-const ISOLATED_GIT_ENV = Object.freeze({
-  ...GIT_ENV,
-  GIT_CONFIG_NOSYSTEM: "1",
-  GIT_CONFIG_GLOBAL: os.devNull,
-  GIT_ATTR_NOSYSTEM: "1",
-});
-const ISOLATED_GIT_CONFIG = Object.freeze([
-  "--no-replace-objects",
-  "-c", "tar.umask=0022",
-  "-c", "attr.tree=HEAD",
-  "-c", `core.attributesFile=${os.devNull}`,
-  "-c", "core.autocrlf=false", "-c", "core.eol=lf",
-]);
+function isolatedGit(emptyFile) {
+  const env = Object.freeze({
+    ...GIT_ENV,
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: emptyFile,
+    GIT_ATTR_NOSYSTEM: "1",
+  });
+  const args = Object.freeze([
+    "--no-replace-objects",
+    "-c", "tar.umask=0022",
+    "-c", "attr.tree=HEAD",
+    "-c", `core.attributesFile=${emptyFile}`,
+    "-c", "core.autocrlf=false", "-c", "core.eol=lf",
+  ]);
+  return { env, args };
+}
 
 /**
  * Paths the committed .gitattributes removes with export-ignore. Machine
  * attribute sources are switched off (and a non-empty info/attributes is
  * refused earlier). attr.tree pins check-attr to HEAD, including directories.
  */
-async function exportIgnoredPaths(root, names) {
+async function exportIgnoredPaths(root, names, isolated) {
   if (!names.length) return new Set();
   const prefixes = (name) => name.split("/").map((_, index, segments) => segments.slice(0, index + 1).join("/"));
   const paths = [...new Set(names.flatMap(prefixes))];
   const run = execFileAsync(
     gitExecutable,
-    [...ISOLATED_GIT_CONFIG, "check-attr", "-z", "--stdin", "export-ignore"],
-    { cwd: root, encoding: "utf8", maxBuffer: MAX_GIT_OUTPUT_BYTES, env: ISOLATED_GIT_ENV },
+    [...isolated.args, "check-attr", "-z", "--stdin", "export-ignore"],
+    { cwd: root, encoding: "utf8", maxBuffer: MAX_GIT_OUTPUT_BYTES, env: isolated.env },
   );
   run.child.stdin.end(paths.join("\0") + "\0");
   const fields = (await run).stdout.split("\0");
@@ -537,12 +539,12 @@ async function exportIgnoredPaths(root, names) {
   return new Set(names.filter((name) => prefixes(name).some((prefix) => ignored.has(prefix))));
 }
 
-async function exportedGitRecords(root, rawTree) {
+async function exportedGitRecords(root, rawTree, isolated) {
   const allRecords = rawTree.split("\0").filter(Boolean).map((record) => {
     const tab = record.indexOf("\t");
     return { name: record.slice(tab + 1), oid: record.slice(0, tab).split(" ")[2] };
   });
-  const ignored = await exportIgnoredPaths(root, allRecords.map(({ name }) => name));
+  const ignored = await exportIgnoredPaths(root, allRecords.map(({ name }) => name), isolated);
   return allRecords.filter(({ name }) => !ignored.has(name));
 }
 
@@ -591,13 +593,13 @@ async function extractedGitPaths(contents, records) {
   return compareGitPaths(actual, records);
 }
 
-async function writeVerifiedZip(root, contents, records, rawTree, destination, commit) {
+async function writeVerifiedZip(root, contents, records, rawTree, destination, commit, isolated) {
   const extracted = await extractedGitPaths(contents, records);
   const objects = new Map(records.map(({ name, oid }) => [name, oid]));
   // Request and consume one object at a time. There is no aggregate stdout
   // buffer and only one blob body is held while writing each ZIP entry.
-  const child = spawn(gitExecutable, [...ISOLATED_GIT_CONFIG, "cat-file", "--batch"], {
-    cwd: root, env: ISOLATED_GIT_ENV, stdio: ["pipe", "pipe", "pipe"],
+  const child = spawn(gitExecutable, [...isolated.args, "cat-file", "--batch"], {
+    cwd: root, env: isolated.env, stdio: ["pipe", "pipe", "pipe"],
   });
   const completed = new Promise((resolve) => {
     child.once("error", (error) => resolve({ error }));
@@ -747,17 +749,20 @@ export async function packageClient(options = {}) {
   const temporaryChecksum = path.join(temporaryDir, `${basename}.sha256`);
 
   try {
+    const emptyFile = path.join(temporaryDir, "empty-git-config");
+    await fs.writeFile(emptyFile, "", { mode: 0o600, flag: "wx" });
+    const isolated = isolatedGit(emptyFile);
     await execFileAsync(
       gitExecutable,
       [
-        ...ISOLATED_GIT_CONFIG,
+        ...isolated.args,
         "archive",
         "--format=tar",
         `--prefix=${ARCHIVE_PREFIX}`,
         `--output=${temporaryTar}`,
         "HEAD",
       ],
-      { cwd: root, encoding: "utf8", maxBuffer: MAX_GIT_OUTPUT_BYTES, env: ISOLATED_GIT_ENV },
+      { cwd: root, encoding: "utf8", maxBuffer: MAX_GIT_OUTPUT_BYTES, env: isolated.env },
     );
     await fs.chmod(temporaryTar, 0o600);
     // tar.gz bytes are reproducible only with the same Node build.
@@ -784,7 +789,7 @@ export async function packageClient(options = {}) {
     const entries = listing.split(/\r?\n/).filter(Boolean);
     validateArchiveEntries(entries);
     normalizedPaths(entries);
-    const records = await exportedGitRecords(root, rawTree);
+    const records = await exportedGitRecords(root, rawTree, isolated);
     validateArchiveEntries(records.map(({ name }) => ARCHIVE_PREFIX + name));
     compareGitPaths(entries.filter((entry) => !entry.endsWith("/")).map(relativeArchivePath), records);
 
@@ -797,7 +802,7 @@ export async function packageClient(options = {}) {
     );
     await validateClientArchiveContents(path.join(extractedDirectory, "campaign-council"));
 
-    await writeVerifiedZip(root, path.join(extractedDirectory, "campaign-council"), records, rawTree, temporaryZip, commit);
+    await writeVerifiedZip(root, path.join(extractedDirectory, "campaign-council"), records, rawTree, temporaryZip, commit, isolated);
     await fs.writeFile(temporaryZipChecksum,
       `${await sha256(temporaryZip)}  ${path.basename(finalZip)}\n`,
       { encoding: "utf8", mode: 0o600, flag: "wx" });

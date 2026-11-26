@@ -663,14 +663,26 @@ function Invoke-Native([string]$File, [string]$Arguments, [int]$Timeout, [switch
         $process.StartInfo = $info
         Test-NativeStage 'start'
         $clock = [Diagnostics.Stopwatch]::StartNew()
-        [void]$process.Start()
+        # Framework creates and flushes the stdin writer during Start, including its preamble.
+        $savedInputEncoding = $null
+        try {
+            try {
+                $savedInputEncoding = [Console]::InputEncoding
+                [Console]::InputEncoding = New-Object Text.UTF8Encoding $false
+            } catch {} # A process without a console may not support changing the encoding.
+            [void]$process.Start()
+        } finally {
+            if ($null -ne $savedInputEncoding) {
+                try { [Console]::InputEncoding = $savedInputEncoding } catch {}
+            }
+        }
         $result.Started = $true
         $result.Stage = 'assign'; Test-NativeStage 'assign'
         if ($null -ne $job) { $job.Assign($process.Handle); $result.JobUsed = $true }
         $stdout = New-NativeRead $process.StandardOutput.BaseStream
         $stderr = New-NativeRead $process.StandardError.BaseStream 4096
         $result.Stage = 'stdin'; Test-NativeStage 'stdin'
-        # Close the raw pipe, not StreamWriter: Framework's writer can emit a BOM.
+        # Close the raw stdin pipe immediately so the child observes EOF.
         $process.StandardInput.BaseStream.Close()
         $result.Stage = 'wait'; Test-NativeStage 'wait'
         # Reserve 200 ms for initial draining and 500 ms for shutdown/final drain.

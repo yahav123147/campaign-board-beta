@@ -14,8 +14,10 @@ import { constants as fsConstants, existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import net from "node:net";
+import tls from "node:tls";
+import { createHash, X509Certificate } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
-import { promisify } from "node:util";
+import { promisify, stripVTControlCharacters } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { mockupBrowserExecutablePath } from "./browser-executable.mjs";
 
@@ -42,6 +44,7 @@ const RELEVANT_ENV_KEYS = new Set([
   "CAMPAIGN_COUNCIL_USE_DEVELOPMENT_PROFILE",
   "CAMPAIGN_COUNCIL_DATA_DIR",
   "CAMPAIGN_COUNCIL_CHROME_PATH",
+  "CAMPAIGN_COUNCIL_CLAUDE_BIN",
   "RUNS_DIR_OVERRIDE",
   "RUNS_LEGACY_DIR_OVERRIDE",
   "LANDING_PAGES_DIR",
@@ -120,7 +123,7 @@ export function formatVersion(version) {
  */
 export function assessClaudeAuth(raw) {
   try {
-    const parsed = JSON.parse(raw);
+    const parsed = JSON.parse(raw, (key, value) => key === "" || ["loggedIn", "authMethod", "apiProvider"].includes(key) ? value : undefined);
     const loggedIn = parsed?.loggedIn === true;
     const method = typeof parsed?.authMethod === "string" ? parsed.authMethod.toLowerCase() : "";
     const provider = typeof parsed?.apiProvider === "string" ? parsed.apiProvider.toLowerCase() : "";
@@ -273,6 +276,17 @@ export function formatDoctorReport(checks) {
   return lines.join("\n");
 }
 
+/** Stable support-bundle schema; deliberately excludes internal check fields. */
+export function formatDoctorJson(checks) {
+  return JSON.stringify({
+    schema: 1,
+    ok: !checks.some((check) => check.status === "fail"),
+    checks: checks.map(({ id, status, summary, action = "" }) => ({
+      id, status, summary: stripVTControlCharacters(summary), action: stripVTControlCharacters(action),
+    })),
+  });
+}
+
 /**
  * @param {string} file
  * @param {string[]} args
@@ -349,7 +363,7 @@ function runCommandDiscardingStdout(file, args, options) {
 }
 
 /** @param {string} root */
-async function loadRelevantEnvironment(root) {
+export async function loadRelevantEnvironment(root) {
   /** @type {Record<string, string>} */
   const fromFiles = {};
   for (const filename of [".env", ".env.local"]) {
@@ -484,161 +498,402 @@ function minimalClaudeEnvironment() {
   return env;
 }
 
-async function claudeChecks() {
-  const versionResponse = await runCommand("claude", ["--version"], {
-    env: minimalClaudeEnvironment(),
-  });
+/**
+ * All Claude probes share the selected executable and one auth-status response.
+ * @param {Record<string, string>} effectiveEnv
+ * @param {{ root?: string, runCommand?: typeof runCommand }} deps
+ */
+export async function claudeChecks(effectiveEnv = {}, deps = {}) {
+  const root = deps.root ?? DEFAULT_ROOT;
+  const run = deps.runCommand ?? runCommand;
+  const configuredBinary = effectiveEnv.CAMPAIGN_COUNCIL_CLAUDE_BIN;
+  const override = configuredBinary?.trim() ? configuredBinary : undefined;
+  const binary = override ?? "claude";
+  let invalidOverride = false;
+  if (override !== undefined) {
+    try {
+      if (!path.isAbsolute(override) || !(await fs.stat(override)).isFile()) throw new Error("Invalid executable");
+      await fs.access(override, fsConstants.X_OK);
+    } catch {
+      invalidOverride = true;
+    }
+  }
+  const versionResponse = invalidOverride ? { ok: false }
+    : await run(binary, ["--version"], { env: minimalClaudeEnvironment() });
   if (!versionResponse.ok) {
     return [
       doctorCheck({
-        id: "claude-cli",
-        title: "Claude CLI",
-        status: "fail",
-        summary: "The claude command is not available on PATH.",
-        action: "Install Claude Code, reopen the terminal, and run claude auth login.",
+        id: "claude-cli", title: "Claude CLI", status: "fail",
+        summary: override !== undefined
+          ? "The configured Claude CLI executable is invalid or could not run."
+          : "The claude command is not available on PATH.",
+        action: override !== undefined
+          ? "Set CAMPAIGN_COUNCIL_CLAUDE_BIN to an absolute path to an existing regular executable file."
+          : "Install Claude Code, reopen the terminal, and run claude auth login.",
       }),
       doctorCheck({
-        id: "claude-oauth",
-        title: "Claude subscription OAuth",
-        status: "fail",
-        summary: "OAuth status cannot be checked until Claude CLI is installed.",
+        id: "claude-oauth", title: "Claude subscription OAuth", status: "fail",
+        summary: "OAuth status cannot be checked until Claude CLI is available.",
         action: "Install Claude Code and authenticate with the supported subscription account.",
       }),
+      await claudeSubscriptionCheck({ root }),
     ];
   }
-
   const version = parseVersion(versionResponse.stdout);
   const cliResult = doctorCheck({
-    id: "claude-cli",
-    title: "Claude CLI",
-    status: "pass",
+    id: "claude-cli", title: "Claude CLI", status: "pass",
     summary: version ? `Version ${formatVersion(version)} is installed.` : "Installed.",
   });
-  const authResponse = await runCommand("claude", ["auth", "status", "--json"], {
-    env: minimalClaudeEnvironment(),
-  });
-  const assessment = assessClaudeAuth(authResponse.stdout.trim() || authResponse.stderr.trim());
-  if (!assessment.valid) {
-    return [
-      cliResult,
-      doctorCheck({
-        id: "claude-oauth",
-        title: "Claude subscription OAuth",
-        status: "fail",
-        summary: "Claude CLI did not return a valid authentication status.",
-        action: "Run claude auth login, choose subscription OAuth, then rerun the doctor.",
-      }),
-    ];
+  const response = await run(binary, ["auth", "status", "--json"], { env: minimalClaudeEnvironment() });
+  const assessment = assessClaudeAuth(response.stdout);
+  const tierResponse = { ok: response.ok, stdout: JSON.stringify(subscriptionFields(response.stdout)) };
+  // Retain only OAuth booleans and the two tier fields before any further I/O.
+  response.stdout = "";
+  response.stderr = "";
+  const subscription = await claudeSubscriptionCheck({ root, authResponse: tierResponse });
+  let oauth;
+  if (!response.ok || !assessment.valid) {
+    oauth = { status: "fail", summary: "Claude CLI did not return a valid authentication status.",
+      action: "Run claude auth login, choose subscription OAuth, then rerun the doctor." };
+  } else if (!assessment.loggedIn) {
+    oauth = { status: "fail", summary: "Claude CLI is not logged in.",
+      action: "Run claude auth login with the Max subscription account, then rerun the doctor." };
+  } else if (!assessment.subscriptionOAuth) {
+    oauth = { status: "fail", summary: "Claude is authenticated with an unsupported provider or method.",
+      action: "Run claude auth logout, then claude auth login and select first-party subscription OAuth." };
+  } else {
+    oauth = { status: "pass", summary: "First-party subscription OAuth is active." };
   }
-  if (!assessment.loggedIn) {
-    return [
-      cliResult,
-      doctorCheck({
-        id: "claude-oauth",
-        title: "Claude subscription OAuth",
-        status: "fail",
-        summary: "Claude CLI is not logged in.",
-        action: "Run claude auth login with the MAX subscription account, then rerun the doctor.",
-      }),
-    ];
-  }
-  if (!assessment.subscriptionOAuth) {
-    return [
-      cliResult,
-      doctorCheck({
-        id: "claude-oauth",
-        title: "Claude subscription OAuth",
-        status: "fail",
-        summary: "Claude is authenticated with an unsupported provider or method.",
-        action: "Run claude auth logout, then claude auth login and select first-party subscription OAuth.",
-      }),
-    ];
-  }
-  return [
-    cliResult,
-    doctorCheck({
-      id: "claude-oauth",
-      title: "Claude subscription OAuth",
-      status: "pass",
-      summary: "First-party subscription OAuth is active.",
-    }),
-  ];
+  return [cliResult, doctorCheck({ id: "claude-oauth", title: "Claude subscription OAuth", ...oauth }), subscription];
 }
 
-/** The tier named in a Claude CLI credential store's JSON, lower-cased, or undefined. */
-function subscriptionTierFrom(raw) {
+function installFileFailure(id, title, file) {
+  return doctorCheck({ id, title, status: "fail",
+    summary: `${file} is missing, unreadable, or invalid.`,
+    action: `Restore ${file} from the released package, then rerun the doctor.` });
+}
+
+async function readInstallRules(root) {
+  const rules = JSON.parse(await fs.readFile(path.join(root, "install/rules.json"), "utf8"));
+  if (rules?.schema !== 1) throw new Error("Invalid install rules schema");
+  return rules;
+}
+
+function subscriptionFields(raw) {
   try {
-    const tier = JSON.parse(raw)?.claudeAiOauth?.subscriptionType;
-    return typeof tier === "string" && tier.trim() ? tier.trim().toLowerCase() : undefined;
-  } catch {
-    return undefined;
-  }
+    return JSON.parse(raw, (key, value) => {
+      if (key === "") return value;
+      return ["subscriptionType", "planTier"].includes(key) && typeof value === "string" ? value : undefined;
+    });
+  } catch { return {}; }
 }
 
 /**
- * The subscription tier of the authenticated Claude account. `claude auth
- * status --json` does not expose it; the CLI's own credential store does
- * (claudeAiOauth.subscriptionType): the credentials file under the config
- * directory on Linux and WSL2, the "Claude Code-credentials" Keychain item
- * on macOS. The store also holds the tokens: they are parsed in memory and
- * never returned, logged or printed. A client on the Pro tier installed the
- * board and only learned at the first agent run that MAX is required.
- *
- * @param {{ platform?: string, env?: NodeJS.ProcessEnv, home?: string, readFile?: (file: string) => Promise<string>, runCommand?: typeof runCommand }} deps
- * @returns {Promise<{ tier?: string, source?: string }>}
+ * Keep only tier strings from auth JSON; account identity is never returned.
+ * @param {{ root?: string, authResponse?: { ok: boolean, stdout: string } }} options
  */
-export async function readClaudeSubscriptionTier(deps = {}) {
-  const platform = deps.platform ?? process.platform;
-  const env = deps.env ?? process.env;
-  const home = deps.home ?? os.homedir();
-  const readFile = deps.readFile ?? ((file) => fs.readFile(file, "utf8"));
-  const run = deps.runCommand ?? runCommand;
-  const configDir = env.CLAUDE_CONFIG_DIR?.trim() || path.join(home, ".claude");
+export async function claudeSubscriptionCheck({ root = DEFAULT_ROOT, authResponse } = {}) {
+  const id = "claude-max-subscription";
+  const title = "Claude Max subscription";
+  let required;
   try {
-    const tier = subscriptionTierFrom(await readFile(path.join(configDir, ".credentials.json")));
-    if (tier) return { tier, source: "the Claude CLI credentials file" };
+    required = (await readInstallRules(root)).claude?.requiredSubscriptionType;
+    if (typeof required !== "string" || !required.trim()) throw new Error("Invalid tier rule");
+    required = required.trim().toLowerCase();
   } catch {
-    // no file, or unreadable: fall through
+    return installFileFailure(id, title, "install/rules.json");
   }
-  if (platform === "darwin") {
-    const result = await run("/usr/bin/security", ["find-generic-password", "-s", "Claude Code-credentials", "-w"], {
-      env: minimalClaudeEnvironment(),
-    });
-    if (result.ok) {
-      const tier = subscriptionTierFrom(result.stdout);
-      if (tier) return { tier, source: "the macOS Keychain" };
-    }
+  let tier;
+  if (authResponse?.ok) {
+    try {
+      const fields = subscriptionFields(authResponse.stdout);
+      if (typeof fields?.subscriptionType === "string" && fields.subscriptionType.trim()) {
+        tier = fields.subscriptionType.trim().toLowerCase();
+      } else if (typeof fields?.planTier === "string" && fields.planTier.trim()) {
+        tier = fields.planTier.trim().toLowerCase();
+        if (tier.startsWith("max")) tier = "max";
+      }
+    } catch { /* Older or unavailable CLI: tier remains unknown. */ }
   }
-  return {};
+  if (!tier) {
+    return doctorCheck({ id, title, status: "warn",
+      summary: "The Claude CLI auth status did not provide a subscription tier, so Max cannot be verified automatically.",
+      action: "Update Claude Code and confirm the authenticated account has an active Max plan before a real run." });
+  }
+  if (tier === required) {
+    return doctorCheck({ id, title, status: "pass", summary: "The authenticated Claude account has the required subscription tier." });
+  }
+  return doctorCheck({ id, title, status: "fail",
+    summary: "The authenticated Claude account does not have the required Max plan.",
+    action: "Choose the Max plan, then sign in with that account using claude auth logout and claude auth login." });
 }
 
-/** @param {Parameters<typeof readClaudeSubscriptionTier>[0]=} deps */
-export async function claudeSubscriptionCheck(deps = {}) {
-  const { tier, source } = await readClaudeSubscriptionTier(deps);
-  if (!tier) {
-    return doctorCheck({
-      id: "claude-max-subscription",
-      title: "Claude MAX subscription",
-      status: "warn",
-      summary: "The subscription tier could not be read from the Claude CLI's credential store, so MAX cannot be verified automatically.",
-      action: "Before a real run, confirm manually that the authenticated Claude account has an active MAX subscription. Do not configure a paid API fallback.",
-    });
+function validCiRules(rules) {
+  const ci = rules.ciRunner;
+  return ci && typeof ci.variable === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(ci.variable)
+    && typeof ci.requiresRunnerEnvironment === "string" && ci.requiresRunnerEnvironment.length > 0
+    && Array.isArray(ci.softens) && ci.softens.every((id) => typeof id === "string");
+}
+
+function softenResourceFailure(check, rules, env) {
+  if (rules.ciRunner.softens.includes(check.id) && check.status === "fail"
+      && env[rules.ciRunner.variable] === "1"
+      && env.RUNNER_ENVIRONMENT === rules.ciRunner.requiresRunnerEnvironment) {
+    return doctorCheck({ ...check, status: "warn", summary: `${check.summary} (CI runner)` });
   }
-  if (tier === "max") {
-    return doctorCheck({
-      id: "claude-max-subscription",
-      title: "Claude MAX subscription",
-      status: "pass",
-      summary: `The authenticated Claude account is on the MAX tier (read from ${source}).`,
-    });
+  return doctorCheck(check);
+}
+
+/** @param {{ root?: string, totalmem?: () => number, env?: Record<string, string | undefined> }} options */
+export async function memoryCheck({ root = DEFAULT_ROOT, totalmem = os.totalmem, env = process.env } = {}) {
+  const id = "memory";
+  const title = "System memory";
+  let rules;
+  try {
+    rules = await readInstallRules(root);
+    const memory = rules.memory;
+    if (!memory || ![memory.minGB, memory.recommendedGB, memory.toleranceGB].every(Number.isFinite)
+        || memory.minGB <= 0 || memory.recommendedGB < memory.minGB
+        || memory.toleranceGB < 0 || memory.toleranceGB >= memory.minGB || !validCiRules(rules)) {
+      throw new Error("Invalid memory rules");
+    }
+  } catch { return installFileFailure(id, title, "install/rules.json"); }
+  const { minGB, recommendedGB, toleranceGB } = rules.memory;
+  let gb;
+  try { gb = totalmem() / 2 ** 30; } catch { gb = NaN; }
+  if (!Number.isFinite(gb) || gb <= 0) return doctorCheck({ id, title, status: "fail",
+    summary: "Total system memory could not be inspected.", action: "Rerun the doctor on the supported host system." });
+  const status = gb < minGB - toleranceGB ? "fail" : gb < recommendedGB - toleranceGB ? "warn" : "pass";
+  return softenResourceFailure({ id, title, status,
+    summary: `${gb.toFixed(1)} GiB total memory; ${minGB} GiB minimum, ${recommendedGB} GiB recommended.`,
+    action: status === "fail" ? `Use a computer with at least ${minGB} GiB of memory.`
+      : status === "warn" ? "Please close other programs during a run." : "",
+  }, rules, env);
+}
+
+/** @param {{ root?: string, platform?: string, home?: string, statfs?: (home: string) => Promise<{ bavail: number | bigint, bsize: number | bigint }>, env?: Record<string, string | undefined> }} options */
+export async function diskCheck({ root = DEFAULT_ROOT, platform = process.platform, home = os.homedir(), statfs = fs.statfs, env = process.env } = {}) {
+  const id = "disk";
+  const title = "Home volume free space";
+  let rules;
+  let minimum;
+  try {
+    rules = await readInstallRules(root);
+    minimum = (platform === "darwin" ? rules.mac : rules.windows)?.minFreeDiskGB;
+    if (!Number.isFinite(minimum) || minimum <= 0 || !validCiRules(rules)) throw new Error("Invalid disk rules");
+  } catch { return installFileFailure(id, title, "install/rules.json"); }
+  let gb;
+  try {
+    const stats = await statfs(home);
+    gb = Number(stats.bavail) * Number(stats.bsize) / 2 ** 30;
+    if (!Number.isFinite(gb) || gb < 0) throw new Error("Invalid disk statistics");
+  } catch {
+    return doctorCheck({ id, title, status: "fail", summary: "Free space on the home folder's volume could not be inspected.",
+      action: "Check access to the home folder and rerun the doctor." });
   }
-  return doctorCheck({
-    id: "claude-max-subscription",
-    title: "Claude MAX subscription",
-    status: "fail",
-    summary: `The authenticated Claude account is on the "${tier}" tier (read from ${source}); the board's agents require MAX.`,
-    action: "Sign in with a MAX account: claude auth logout, then claude auth login. Do not configure a paid API fallback.",
+  return softenResourceFailure({ id, title, status: gb < minimum ? "fail" : "pass",
+    summary: `${gb.toFixed(1)} GiB available on the home volume; ${minimum} GiB required.`,
+    action: gb < minimum ? `Free at least ${minimum} GiB on the home folder's volume.` : "",
+  }, rules, env);
+}
+
+/**
+ * Read a DER TLV without interpreting arbitrary certificate strings. The only
+ * extensions needed here are the issuer and subject key identifiers. Bounds
+ * are checked so incomplete peer certificates cannot abort the report.
+ */
+function derElement(buffer, offset = 0) {
+  const tag = buffer[offset++];
+  let length = buffer[offset++];
+  if (tag === undefined || length === undefined) throw new Error("Truncated DER");
+  if (length & 0x80) {
+    const count = length & 0x7f;
+    if (count === 0 || count > 4 || offset + count > buffer.length) throw new Error("Invalid DER length");
+    length = 0;
+    for (let index = 0; index < count; index += 1) length = length * 256 + buffer[offset++];
+  }
+  const end = offset + length;
+  if (end > buffer.length) throw new Error("Truncated DER value");
+  return { tag, value: buffer.subarray(offset, end), end };
+}
+
+function derChildren(buffer) {
+  const children = [];
+  for (let offset = 0; offset < buffer.length;) {
+    const element = derElement(buffer, offset);
+    children.push(element);
+    offset = element.end;
+  }
+  return children;
+}
+
+function certificateKeyId(raw, authority = true) {
+  try {
+    const certificate = derElement(raw);
+    const tbs = derChildren(certificate.value)[0];
+    const extensions = derChildren(tbs.value).find((element) => element.tag === 0xa3);
+    if (!extensions) return undefined;
+    const oid = authority ? "551d23" : "551d0e";
+    for (const extension of derChildren(derElement(extensions.value).value)) {
+      const fields = derChildren(extension.value);
+      if (fields[0].tag !== 0x06 || fields[0].value.toString("hex") !== oid) continue;
+      const inner = derElement(fields.at(-1).value);
+      const key = authority ? derChildren(inner.value).find((element) => element.tag === 0x80) : inner;
+      return key?.value.toString("hex");
+    }
+  } catch { /* No usable key identifier; fingerprint matching still applies. */ }
+  return undefined;
+}
+
+function chainCertificates(certificate) {
+  const chain = [];
+  const seen = new Set();
+  let current = certificate;
+  while (current?.raw) {
+    const fingerprint = createHash("sha256").update(current.raw).digest("hex");
+    if (seen.has(fingerprint)) break;
+    seen.add(fingerprint);
+    chain.push({ raw: current.raw, fingerprint });
+    current = current.issuerCertificate;
+  }
+  return chain;
+}
+
+/**
+ * Clean when any certificate in the presented chain is a Mozilla root, carries
+ * a Mozilla root's subject key id (a cross-signed copy of that root, as with
+ * GTS Root R4 under GlobalSign), or was issued by a Mozilla root key. Node
+ * stops the chain at the last certificate it holds, so the top alone is not
+ * enough (registry.npmjs.org ends at a cross-signed GTS Root R4).
+ */
+export function matchesRoots(certificate, roots) {
+  const fingerprints = new Set(roots.map((root) => root.fingerprint));
+  const keyIds = new Set(roots.map((root) => root.keyId).filter((keyId) => keyId && keyId !== "-"));
+  return chainCertificates(certificate).some(({ raw, fingerprint }) => {
+    if (fingerprints.has(fingerprint)) return true;
+    const subjectKeyId = certificateKeyId(raw, false);
+    const issuerKeyId = certificateKeyId(raw, true);
+    return Boolean((subjectKeyId && keyIds.has(subjectKeyId)) || (issuerKeyId && keyIds.has(issuerKeyId)));
   });
+}
+
+/**
+ * CA/host/port injection is for local tests. Production leaves ca unset, so
+ * Node uses its default trust, including NODE_EXTRA_CA_CERTS loaded at startup.
+ * The deadline includes DNS, TCP connection and the TLS handshake.
+ */
+export function probeTlsHost(hostname, { host = hostname, port = 443, servername = hostname, ca, timeoutMs = 8000 } = {}) {
+  return new Promise((resolve) => {
+    let socket;
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket?.destroy();
+      resolve(result);
+    };
+    const timer = setTimeout(() => finish({ ok: false, code: "ETIMEDOUT" }), timeoutMs);
+    try {
+      socket = tls.connect({ host, port, servername, rejectUnauthorized: true, ...(ca === undefined ? {} : { ca }) });
+      socket.once("secureConnect", () => {
+        if (!socket.authorized) {
+          finish({ ok: false, code: socket.authorizationError });
+          return;
+        }
+        finish({ ok: true, certificate: socket.getPeerCertificate(true) });
+      });
+      socket.on("error", (error) => finish({ ok: false, code: error.code ?? "CONNECTION_ERROR" }));
+      socket.once("close", () => finish({ ok: false, code: "CONNECTION_CLOSED" }));
+    } catch (error) {
+      finish({ ok: false, code: error.code ?? "CONNECTION_ERROR" });
+    }
+  });
+}
+
+function dataLines(source) {
+  return source.split(/\r?\n/).map((line) => line.trim()).filter((line) => line && !line.startsWith("#"));
+}
+
+function parseTrustRoots(pem) {
+  return (Array.isArray(pem) ? pem : [pem]).flatMap((bundle) => {
+    const certificates = String(bundle).match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g) ?? [];
+    return certificates.map((value) => {
+      const certificate = new X509Certificate(value);
+      return { fingerprint: createHash("sha256").update(certificate.raw).digest("hex"), keyId: certificateKeyId(certificate.raw, false) };
+    });
+  });
+}
+
+async function extraTrustRoots(ca, getCACertificates) {
+  if (ca == null && typeof getCACertificates === "function") {
+    // Default trust includes extra certificates and any system roots Node was
+    // explicitly configured to use. Never enumerate the system store ourselves.
+    let defaults = [];
+    let bundled = [];
+    try { defaults = parseTrustRoots(getCACertificates("default")); } catch {}
+    try { bundled = parseTrustRoots(getCACertificates("bundled")); } catch {}
+    const fingerprints = new Set(bundled.map((root) => root.fingerprint));
+    return defaults.filter((root) => !fingerprints.has(root.fingerprint));
+  }
+  try {
+    // Older Node has no getCACertificates API. Reading the public PEM is only
+    // for classification; it never overrides the TLS socket's default trust.
+    const pem = ca ?? (process.env.NODE_EXTRA_CA_CERTS ? await fs.readFile(process.env.NODE_EXTRA_CA_CERTS, "utf8") : "");
+    return parseTrustRoots(pem);
+  } catch { return []; }
+}
+
+export async function networkInspectionCheck({ root = DEFAULT_ROOT, connection = {}, probe = probeTlsHost, getCACertificates = tls.getCACertificates } = {}) {
+  const id = "network-inspection";
+  const title = "HTTPS inspection";
+  let hosts;
+  let roots;
+  try {
+    const endpoints = dataLines(await fs.readFile(path.join(root, "install/endpoints.txt"), "utf8"));
+    if (!endpoints.length || endpoints.some((line) => !/^[a-z0-9.-]+\s+(both|mac|windows)$/.test(line))) throw new Error("Invalid endpoints");
+    hosts = [...new Set(endpoints.map((line) => line.split(/\s+/)[0]).filter((host) => ["registry.npmjs.org", "github.com"].includes(host)))];
+    if (hosts.length !== 2) throw new Error("Required endpoints missing");
+  } catch { return installFileFailure(id, title, "install/endpoints.txt"); }
+  try {
+    const lines = dataLines(await fs.readFile(path.join(root, "install/mozilla-roots.txt"), "utf8"));
+    if (!lines.length || lines.some((line) => !/^[a-f0-9]{64}\s+(?:[a-f0-9]{40}|-)$/.test(line))) throw new Error("Invalid roots");
+    roots = lines.map((line) => {
+      const [fingerprint, keyId] = line.split(/\s+/);
+      return { fingerprint, keyId };
+    });
+  } catch { return installFileFailure(id, title, "install/mozilla-roots.txt"); }
+  const results = await Promise.all(hosts.map(async (host) => {
+    try { return { host, ...await probe(host, { ...connection, timeoutMs: 8000 }) }; }
+    catch { return { host, ok: false, code: "CONNECTION_ERROR" }; }
+  }));
+  const inspectionErrors = new Set(["SELF_SIGNED_CERT_IN_CHAIN", "UNABLE_TO_GET_ISSUER_CERT_LOCALLY", "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "DEPTH_ZERO_SELF_SIGNED_CERT"]);
+  if (results.some((result) => !result.ok && inspectionErrors.has(result.code))) {
+    return doctorCheck({ id, title, status: "fail",
+      summary: "HTTPS inspection (for example a filter like NetFree) without its certificate configured for Node",
+      action: "Have the installer configure the trusted inspection certificate using NODE_EXTRA_CA_CERTS and SSL_CERT_FILE, then restart Node and rerun the doctor." });
+  }
+  const certificateFailures = results.filter((result) => !result.ok && /CERT|ISSUER|SIGNATURE|SELF_SIGNED/.test(String(result.code)));
+  if (certificateFailures.length) {
+    return doctorCheck({ id, title, status: "fail",
+      summary: `TLS certificate validation failed for ${certificateFailures.map((result) => result.host).join(", ")}.`,
+      action: "Check the system clock and the trusted certificate configuration before retrying." });
+  }
+  const unavailable = results.filter((result) => !result.ok);
+  if (unavailable.length) {
+    return doctorCheck({ id, title, status: "warn",
+      summary: `Could not connect securely to ${unavailable.map((result) => result.host).join(", ")} (connection error or timeout).`,
+      action: "Check the internet connection and whether these hosts are allowed, then rerun the doctor." });
+  }
+  const nonMozilla = results.filter((result) => !matchesRoots(result.certificate, roots));
+  if (!nonMozilla.length) return doctorCheck({ id, title, status: "pass", summary: "Both HTTPS hosts validate against Mozilla roots." });
+  const extra = await extraTrustRoots(connection.ca, getCACertificates);
+  if (nonMozilla.every((result) => matchesRoots(result.certificate, extra))) {
+    return doctorCheck({ id, title, status: "pass", summary: "The trusted root is a configured certificate outside the Mozilla list (likely HTTPS inspection, for example a filter like NetFree)" });
+  }
+  return doctorCheck({ id, title, status: "warn",
+    summary: `HTTPS succeeded, but the trusted root could not be identified for ${nonMozilla.map((result) => result.host).join(", ")}.`,
+    action: "Restore the current install/mozilla-roots.txt and check the Node certificate configuration." });
 }
 
 async function playwrightCheck() {
@@ -1296,7 +1551,7 @@ export async function importTypeScriptModule(root, specifier) {
 
   /**
    * A module's own "./x" and "../x" imports are relative to that module's
-   * directory, not to root — e.g. orchestrator/secretStore.ts importing
+   * directory, not to root - e.g. orchestrator/secretStore.ts importing
    * "./childProcessRegistry" means orchestrator/childProcessRegistry.
    *
    * @param {string} fromSpecifier the importing module's root-relative specifier
@@ -1669,7 +1924,7 @@ export async function stage5SandboxCheck(readiness, platform = process.platform,
  * asks the store to print the secret. When the probe's own command could
  * otherwise print the value (Linux's secret-tool "lookup", reused for its
  * exit code), `probe.discardStdout` tells runCommand to spawn with stdout set
- * to "ignore" — the value never exists as a string inside this process.
+ * to "ignore" - the value never exists as a string inside this process.
  *
  * The module load is guarded: a missing or broken orchestrator/secretStore.ts
  * (e.g. a fresh checkout before `npm install`, or a corrupted working tree)
@@ -1964,14 +2219,17 @@ export async function runDoctor(options = {}) {
     })];
   }
 
-  const [npmResult, claudeResult, playwrightResult, pythonResult, dataResult, portsResult, profileResult] = await Promise.all([
+  const [npmResult, claudeResult, playwrightResult, pythonResult, dataResult, portsResult, profileResult, memoryResult, diskResult, networkResult] = await Promise.all([
     npmCheck(),
-    claudeChecks(),
+    claudeChecks(effectiveEnv, { root }),
     playwrightCheck(),
     pythonChecks(root),
     dataDirectoryChecks(root, effectiveEnv),
     portChecks(effectiveEnv),
     profileChecks(root, effectiveEnv),
+    memoryCheck({ root }),
+    diskCheck({ root }),
+    networkInspectionCheck({ root }),
   ]);
   const [landingResult, stage5SandboxResult, metaKeychainResult, pageTypesResult, mockupBrowserResult] = await Promise.all([
     landingWorkspaceCheck(
@@ -1986,7 +2244,6 @@ export async function runDoctor(options = {}) {
     mockupBrowserCheck(profileResult.readiness, effectiveEnv),
   ]);
 
-  const subscriptionResult = await claudeSubscriptionCheck();
   return [
     nodeCheck(),
     processTreePlatformCheck(),
@@ -1994,7 +2251,9 @@ export async function runDoctor(options = {}) {
     claudeApiEnvironmentCheck(effectiveEnv),
     metaGraphApiVersionCheck(effectiveEnv),
     ...claudeResult,
-    subscriptionResult,
+    memoryResult,
+    diskResult,
+    networkResult,
     playwrightResult,
     mockupBrowserResult,
     ...pythonResult,
@@ -2008,11 +2267,15 @@ export async function runDoctor(options = {}) {
   ];
 }
 
+const DOCTOR_USAGE = "Usage: node scripts/doctor.mjs [--json]";
+
 function printHelp() {
   process.stdout.write([
-    "Usage: node scripts/doctor.mjs",
+    DOCTOR_USAGE,
     "",
     "Runs read-only local installation and safety checks.",
+    "--json prints one JSON object with schema, ok, and all checks (id, status, summary, action).",
+    "With --json, --help returns a single passing doctor check containing the usage line.",
     "Exit code 0 means no blocking failures; warnings may remain for disabled optional features.",
     "Exit code 1 means one or more required checks failed.",
     "",
@@ -2021,24 +2284,36 @@ function printHelp() {
 
 async function main() {
   const args = process.argv.slice(2);
-  if (args.includes("--help") || args.includes("-h")) {
-    printHelp();
-    return;
-  }
-  if (args.length > 0) {
-    process.stderr.write("doctor does not accept positional arguments. Use --help for usage.\n");
+  const json = args.includes("--json");
+  const printStatus = (status, summary) => {
+    if (json) process.stdout.write(`${formatDoctorJson([{ id: "doctor", status, summary, action: "" }])}\n`);
+  };
+  try {
+    if (args.includes("--help") || args.includes("-h")) {
+      if (json) printStatus("pass", DOCTOR_USAGE);
+      else printHelp();
+      return;
+    }
+    if (args.some((arg) => arg !== "--json")) {
+      const summary = "doctor does not accept positional arguments. Use --help for usage.";
+      printStatus("fail", summary);
+      process.stderr.write(`${summary}\n`);
+      process.exitCode = 2;
+      return;
+    }
+    const checks = await runDoctor();
+    process.stdout.write(`${json ? formatDoctorJson(checks) : formatDoctorReport(checks)}\n`);
+    process.exitCode = checks.some((check) => check.status === "fail") ? 1 : 0;
+  } catch {
+    // Never include the exception: its message can contain paths or account data.
+    const summary = "The doctor stopped because of an unexpected internal error. No changes were made.";
+    printStatus("fail", summary);
+    process.stderr.write(`${summary}\n`);
     process.exitCode = 2;
-    return;
   }
-  const checks = await runDoctor();
-  process.stdout.write(`${formatDoctorReport(checks)}\n`);
-  process.exitCode = checks.some((check) => check.status === "fail") ? 1 : 0;
 }
 
 const invokedPath = process.argv[1] ? pathToFileURL(path.resolve(process.argv[1])).href : "";
 if (invokedPath === import.meta.url) {
-  main().catch(() => {
-    process.stderr.write("The doctor stopped because of an unexpected internal error. No changes were made.\n");
-    process.exitCode = 2;
-  });
+  await main();
 }

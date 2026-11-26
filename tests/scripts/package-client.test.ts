@@ -493,6 +493,62 @@ it.each(['MANIFEST.sha256', 'manifest.SHA256/x'])('refuses committed manifest na
   await commitFixture(root);
   await expect(packageClient({root})).rejects.toThrow(/reserved/);
 });
+it('uses one private empty file for isolated Git config and attributes', async () => {
+  const root = await createRepository();
+  const { pathToFileURL } = await import('node:url');
+  const moduleUrl = pathToFileURL(path.resolve('scripts/package-client.mjs')).href;
+  await execFileAsync(process.execPath, ['--input-type=module', '-e', `
+    import assert from 'node:assert/strict';
+    import childProcess from 'node:child_process';
+    import { syncBuiltinESMExports } from 'node:module';
+    import { promisify } from 'node:util';
+    import fs from 'node:fs';
+    import path from 'node:path';
+    const original = promisify(childProcess.execFile);
+    const originalSpawn = childProcess.spawn;
+    const calls = [];
+    const inspect = (file, args, options) => {
+      if (path.basename(file) === 'git') {
+        const values = [...args, ...Object.values(options.env)];
+        for (const value of values) {
+          assert.ok(!value.includes('/dev/null'), value);
+          assert.ok(!value.includes(String.fromCharCode(92, 92, 46, 92) + 'nul'), value);
+        }
+        const attribute = args.find(value => value.startsWith('core.attributesFile='));
+        if (attribute) {
+          const empty = attribute.slice('core.attributesFile='.length);
+          assert.equal(options.env.GIT_CONFIG_GLOBAL, empty);
+          assert.equal(options.env.GIT_CONFIG_NOSYSTEM, '1');
+          assert.equal(fs.readFileSync(empty).length, 0);
+          assert.equal(path.dirname(path.dirname(empty)), path.join(process.argv[1], 'dist'));
+          assert.ok(path.basename(path.dirname(empty)).startsWith('.package-'));
+          if (process.platform !== 'win32') assert.equal(fs.statSync(empty).mode & 0o777, 0o600);
+          calls.push({ empty, args });
+        }
+      }
+    };
+    childProcess.execFile = Object.assign(function () {}, {
+      [promisify.custom]: (file, args, options) => {
+        inspect(file, args, options);
+        return original(file, args, options);
+      }
+    });
+    childProcess.spawn = (file, args, options) => {
+      inspect(file, args, options);
+      return originalSpawn(file, args, options);
+    };
+    syncBuiltinESMExports();
+    const { packageClient } = await import(${JSON.stringify(moduleUrl)});
+    await packageClient({ root: process.argv[1] });
+    assert.equal(calls.length, 3);
+    assert.ok(calls.some(call => call.args.includes('archive')));
+    assert.ok(calls.some(call => call.args.includes('check-attr')));
+    assert.ok(calls.some(call => call.args.includes('cat-file')));
+    assert.equal(new Set(calls.map(call => call.empty)).size, 1);
+    assert.ok(!fs.existsSync(calls[0].empty));
+  `, root]);
+});
+
 it('isolates conflicting archive config and global attributes, rejects info attributes', async () => {
   const root = await createRepository();
   await write(root, 'identity.txt', '$Id$\n');

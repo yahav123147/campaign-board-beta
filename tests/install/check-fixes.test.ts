@@ -211,6 +211,7 @@ Write-Line (ConvertTo-Json -Depth 20 -Compress -InputObject @{
       console.info(diagnostic);
       const result = JSON.parse(r.stdout);
       expect(result.First, diagnostic).toMatchObject({ Started: true, Code: 0, ReadDone: true, Text: "EOF" });
+      expect(result.First.Stderr, diagnostic).not.toContain("STDIN:");
       expect(result.Second.Text, diagnostic).toBe("OUT");
       expect(result.Missing, diagnostic).toMatchObject({ Started: false, StartError: 2 });
     });

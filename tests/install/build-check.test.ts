@@ -142,11 +142,14 @@ describe("standalone check generator", () => {
     const mac = await fs.readFile("install/check/check-mac.sh", "utf8");
     const win = await fs.readFile("install/check/check-windows.ps1", "utf8");
     for (const source of [mac, win]) {
-      for (const forbidden of [".credentials", "find-generic-password", "Keychain", "security ", "[Console]::InputEncoding", "sudo", "\u2013", "\u2014"])
+      for (const forbidden of [".credentials", "find-generic-password", "Keychain", "security ", "sudo", "\u2013", "\u2014"])
         expect(source).not.toContain(forbidden);
     }
     expect(mac).not.toMatch(/declare -A|mapfile|readarray|\$\{[^}]*(?:,,|\^\^)/);
     expect(win).toContain("Set-StrictMode -Version 2");
+    expect(win).toContain("$savedInputEncoding = [Console]::InputEncoding");
+    expect(win).toContain("[Console]::InputEncoding = New-Object Text.UTF8Encoding $false");
+    expect(win).toMatch(/finally\s*\{\s*if \(\$null -ne \$savedInputEncoding\) \{\s*try \{ \[Console\]::InputEncoding = \$savedInputEncoding/);
     expect(win).not.toContain("2>&1");
     if (process.platform !== "win32") execFileSync("/bin/bash", ["-n", "install/check/check-mac.sh"]);
   });
