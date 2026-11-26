@@ -13,6 +13,7 @@ const MAX_STDOUT_BYTES = 10 * 1024 * 1024;
 const MAX_STDERR_BYTES = 1024 * 1024;
 const MAX_PROMPT_BYTES = 2 * 1024 * 1024;
 const MAX_TIMEOUT_MS = 4 * 60 * 60 * 1_000;
+const MAX_FAILURE_STDOUT_CHARS = 500;
 
 const SAFE_ENV_VARS = [
   "PATH",
@@ -108,6 +109,21 @@ export function assertAgentToolPlatform(
   if (platform === "linux" && tools?.includes("Bash") && !linuxAccepted) {
     throw new Error("Linux/WSL Bash agents are awaiting acceptance (config/platform-acceptance.json). Use macOS for landing-page generation.");
   }
+}
+
+/**
+ * Why a turn that exited non-zero failed, bounded. The CLI prints its own
+ * reason (not logged in, an invalid login, a refused connection) on stdout
+ * and usually leaves stderr empty, so stdout's tail is the reason then. When
+ * both carry text and stdout is short, it is a CLI message rather than an
+ * answer, and both are kept: a stray stderr line must not hide it again.
+ */
+export function failureReason(stderr: string, stdout: string): string {
+  const err = stderr.trim();
+  const out = stdout.trim();
+  if (!err) return out.slice(-MAX_FAILURE_STDOUT_CHARS);
+  if (out && out.length <= MAX_FAILURE_STDOUT_CHARS) return `${err.slice(0, 300)} | ${out}`;
+  return err.slice(0, 500);
 }
 
 export async function spawnAgent(opts: SpawnAgentOptions): Promise<SpawnAgentResult> {
@@ -247,7 +263,7 @@ export async function spawnAgent(opts: SpawnAgentOptions): Promise<SpawnAgentRes
       if (code === 0) {
         finish(undefined, { fullText: fullText.trim(), exitCode: 0, durationMs });
       } else {
-        finish(new Error(`claude -p exited ${code}: ${stderr.slice(0, 500)}`));
+        finish(new Error(`claude -p exited ${code}: ${failureReason(stderr, fullText)}`));
       }
     });
   });

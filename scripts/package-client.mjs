@@ -8,29 +8,22 @@ import { execFile, spawn } from "node:child_process";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import { createGzip, constants as zlibConstants } from "node:zlib";
+import { createGzip, gzipSync, inflateRawSync, constants as zlibConstants } from "node:zlib";
 import { verifyCheckFiles } from "./build-check-files.mjs";
 
-import { writeClientZip } from "./client-zip.mjs";
+import { crc32, writeClientZip } from "./client-zip.mjs";
 
 const execFileAsync = promisify(execFile);
 const scriptPath = fileURLToPath(import.meta.url);
 const scriptDir = path.dirname(scriptPath);
 const defaultRoot = path.resolve(scriptDir, "..");
 const gitExecutable = process.platform === "win32" ? "git" : "/usr/bin/git";
-const tarExecutable = process.platform === "win32"
-  ? path.win32.join(process.env.SystemRoot, "System32", "tar.exe") : "/usr/bin/tar";
-// bsdtar and GNU tar escape non-ASCII names in a listing under the C locale
-// (a launchd job or a bare CI shell has no LANG), and the escaped form then
-// fails the path check. The archive bytes come from git and never depend on
-// the locale; only the listing and extraction get a UTF-8 one.
-const TAR_ENV = Object.freeze({
-  ...process.env,
-  LC_ALL: process.platform === "darwin" ? "en_US.UTF-8" : "C.UTF-8",
-});
 
 const ARCHIVE_PREFIX = "campaign-council/";
 const MAX_GIT_OUTPUT_BYTES = 16 * 1024 * 1024;
+const MAX_CLIENT_TAR_BYTES = 512 * 1024 * 1024;
+const MAX_CLIENT_TARGZ_BYTES = 64 * 1024 * 1024;
+const CLIENT_GZIP_HEADER = Buffer.from("1f8b08000000000002ff", "hex");
 const REQUIRED_ARCHIVE_FILES = Object.freeze([
   "install/rules.json",
   "install/messages-he.json",
@@ -54,6 +47,8 @@ const REQUIRED_ARCHIVE_FILES = Object.freeze([
   "config/standards/page-types/squeeze-page.default.md",
   "config/standards/page-types/upsell-page.default.md",
   "setup.sh",
+  "install/PROTOCOL.md",
+  "install/lib/protocol.sh",
   "scripts/configure-client.mjs",
   "scripts/linux-process-sandbox.py",
   "templates/landing/.gitignore",
@@ -256,6 +251,202 @@ function relativeArchivePath(entry) {
   if (entry === ARCHIVE_PREFIX) return "";
   if (!entry.startsWith(ARCHIVE_PREFIX)) return null;
   return entry.slice(ARCHIVE_PREFIX.length).replace(/\/$/, "");
+}
+
+// Deliberately accept only the ustar/PAX subset produced by git archive.
+// Directories retain their trailing slash; metadata headers are not entries.
+export function readClientTarGz(compressed, commit, commitTime) {
+  if (compressed.length > MAX_CLIENT_TARGZ_BYTES) {
+    throw new Error(`Compressed client tar exceeds the ${MAX_CLIENT_TARGZ_BYTES}-byte limit.`);
+  }
+  if (!compressed.subarray(0, 10).equals(CLIENT_GZIP_HEADER)) {
+    throw new Error("Unsupported client gzip header.");
+  }
+  if (compressed.length < 18) throw new Error("Truncated client gzip.");
+  let tar;
+  try {
+    // gunzip accepts concatenated members and ignores some trailing bytes.
+    // Inflate exactly one DEFLATE stream, then check its complete gzip envelope.
+    const result = inflateRawSync(compressed.subarray(10), { maxOutputLength: MAX_CLIENT_TAR_BYTES, info: true });
+    if (10 + result.engine.bytesWritten + 8 !== compressed.length) {
+      throw new Error("Client gzip must contain a single member with no trailing bytes.");
+    }
+    tar = result.buffer;
+    if (compressed.readUInt32LE(compressed.length - 4) !== tar.length) {
+      throw new Error("Invalid client gzip size.");
+    }
+    if (compressed.readUInt32LE(compressed.length - 8) !== crc32(tar)) {
+      throw new Error("Invalid client gzip checksum.");
+    }
+  } catch (error) {
+    if (error?.code === "ERR_BUFFER_TOO_LARGE") {
+      throw new Error(`Client tar exceeds the ${MAX_CLIENT_TAR_BYTES}-byte decompression limit.`, { cause: error });
+    }
+    throw error;
+  }
+  const canonicalGzip = gzipSync(tar, { level: zlibConstants.Z_BEST_COMPRESSION, maxOutputLength: MAX_CLIENT_TARGZ_BYTES });
+  CLIENT_GZIP_HEADER.copy(canonicalGzip);
+  if (!canonicalGzip.equals(compressed)) throw new Error("Noncanonical client gzip bytes.");
+  const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  const entries = [];
+  let paxPath;
+  let paxDataName;
+  let globalSeen = false;
+  let globalMtime;
+  const text = (field) => utf8.decode(field.subarray(0, field.includes(0) ? field.indexOf(0) : field.length));
+  const octal = (field, label) => {
+    const value = field.toString("latin1").replace(/[\0 ]+$/, "").replace(/^ +/, "");
+    const number = /^[0-7]+$/.test(value) ? Number.parseInt(value, 8) : NaN;
+    if (!Number.isSafeInteger(number)) throw new Error(`Invalid tar ${label}.`);
+    return number;
+  };
+  const safePath = (name) => {
+    if (!name || path.posix.isAbsolute(name) || path.win32.isAbsolute(name)
+        || /[:\\\0-\x1f\x7f]/.test(name)
+        || name.replace(/\/$/, "").split("/").some(part => !part || part === "." || part === "..")) {
+      throw new Error(`Unsafe tar path: ${name}`);
+    }
+    return name;
+  };
+  const paxValue = (bytes, key) => {
+    let value;
+    for (let offset = 0; offset < bytes.length;) {
+      const space = bytes.indexOf(32, offset);
+      const digits = bytes.subarray(offset, space < 0 ? offset : space).toString("latin1");
+      const length = /^[1-9][0-9]*$/.test(digits) ? Number(digits) : NaN;
+      const end = offset + length;
+      if (!Number.isSafeInteger(length) || end > bytes.length || end <= space + 1 || bytes[end - 1] !== 10) {
+        throw new Error("Malformed tar PAX record.");
+      }
+      const record = utf8.decode(bytes.subarray(space + 1, end - 1));
+      if (!record.startsWith(`${key}=`) || value !== undefined) {
+        throw new Error("Unsupported or duplicate tar PAX key.");
+      }
+      value = record.slice(key.length + 1);
+      offset = end;
+    }
+    if (!value) throw new Error("Missing tar PAX value.");
+    return value;
+  };
+  if (tar.length % 512 !== 0) throw new Error("Truncated tar archive.");
+  for (let offset = 0; offset + 512 <= tar.length;) {
+    const header = tar.subarray(offset, offset + 512);
+    if (header.every(byte => byte === 0)) {
+      if (tar.length - offset < 1024) throw new Error("Truncated tar terminator.");
+      if (tar.subarray(offset).some(byte => byte !== 0)) throw new Error("Data after tar terminator.");
+      if (paxPath !== undefined) throw new Error("Dangling tar PAX path.");
+      if ((commit !== undefined || commitTime !== undefined) && !globalSeen) throw new Error("Missing tar PAX commit comment.");
+      return entries;
+    }
+    const sum = header.reduce((total, byte, index) => total + (index >= 148 && index < 156 ? 32 : byte), 0);
+    if (sum !== octal(header.subarray(148, 156), "checksum")) throw new Error("Bad tar header checksum.");
+    if (!header.subarray(257, 265).equals(Buffer.from("ustar\0" + "00"))) {
+      throw new Error("Unsupported tar format.");
+    }
+    const type = String.fromCharCode(header[156]);
+    if (!["0", "5", "g", "x"].includes(type)) throw new Error(`Unsupported tar typeflag: ${JSON.stringify(type)}`);
+    if (header.subarray(157, 257).some(byte => byte !== 0)) throw new Error("Unexpected tar link target.");
+    const rebuilt = Buffer.alloc(512);
+    const stringField = (start, length, label, owner = false) => {
+      const field = header.subarray(start, start + length);
+      if (owner && field.some(byte => byte !== 0 && (byte < 0x20 || byte > 0x7e))) {
+        throw new Error(`Invalid tar ${label}.`);
+      }
+      const value = text(field);
+      if (owner && value !== "root") throw new Error(`Invalid tar ${label}.`);
+      rebuilt.write(value, start, length, "utf8");
+      return value;
+    };
+    const numericField = (start, length, label, zero = false) => {
+      const field = header.subarray(start, start + length);
+      const value = octal(field, label);
+      if (zero && value !== 0) throw new Error(`Unsupported tar ${label}.`);
+      if (value.toString(8).length >= length) throw new Error("Noncanonical tar header bytes.");
+      rebuilt.write(value.toString(8).padStart(length - 1, "0") + "\0", start, "ascii");
+      return value;
+    };
+    const headerName = stringField(0, 100, "name");
+    const mode = numericField(100, 8, "mode");
+    if (mode > 0o777) throw new Error("Unsupported tar mode.");
+    numericField(108, 8, "uid", true);
+    numericField(116, 8, "gid", true);
+    const size = numericField(124, 12, "size");
+    const mtime = numericField(136, 12, "mtime");
+    rebuilt.write(type, 156, "ascii");
+    rebuilt.write("ustar\0" + "00", 257, "ascii");
+    stringField(265, 32, "uname", true);
+    stringField(297, 32, "gname", true);
+    numericField(329, 8, "devmajor", true);
+    numericField(337, 8, "devminor", true);
+    const prefix = stringField(345, 155, "prefix");
+    rebuilt.fill(32, 148, 156);
+    const rebuiltSum = rebuilt.reduce((total, byte) => total + byte, 0);
+    rebuilt.write(rebuiltSum.toString(8).padStart(7, "0") + "\0", 148, "ascii");
+    // Rebuilding also checks all string padding, the empty linkname, and
+    // reserved bytes 500-511, including headers whose PAX path replaces the name.
+    if (!rebuilt.equals(header)) throw new Error("Noncanonical tar header bytes.");
+    if (globalMtime !== undefined && mtime !== globalMtime) {
+      throw new Error("Tar mtime differs from the global header commit time.");
+    }
+    const start = offset + 512;
+    const end = start + Math.ceil(size / 512) * 512;
+    if (!Number.isSafeInteger(end) || end > tar.length) throw new Error("Truncated tar body.");
+    if (tar.subarray(start + size, end).some(byte => byte !== 0)) throw new Error("Nonzero tar member padding.");
+    const bytes = tar.subarray(start, start + size);
+    const name = safePath((prefix ? prefix + "/" : "") + headerName);
+    if (type === "g") {
+      if (headerName !== "pax_global_header" || prefix !== "") throw new Error("Invalid tar PAX global header name or prefix.");
+      if (mode !== 0o666) throw new Error("Invalid tar PAX global header mode.");
+      if (globalSeen || offset !== 0) throw new Error("Unsupported tar PAX global header.");
+      const comment = paxValue(bytes, "comment");
+      if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(comment)) {
+        throw new Error("Unsupported tar PAX global header.");
+      }
+      if (commit !== undefined && comment !== commit) throw new Error("Tar PAX comment differs from Git commit.");
+      if (commitTime !== undefined && mtime !== commitTime) throw new Error("Tar global mtime differs from Git commit time.");
+      globalSeen = true;
+      globalMtime = mtime;
+    } else if (type === "x") {
+      if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})\.paxheader$/.test(headerName) || prefix !== "") {
+        throw new Error("Invalid tar PAX extended header name or prefix.");
+      }
+      if (mode !== 0o666) throw new Error("Invalid tar PAX extended header mode.");
+      if (paxPath !== undefined) throw new Error("Stacked tar PAX paths.");
+      paxPath = safePath(paxValue(bytes, "path"));
+      paxDataName = headerName.replace(/\.paxheader$/, ".data");
+    } else {
+      if (paxPath !== undefined && (headerName !== paxDataName || prefix !== "")) {
+        throw new Error("Invalid tar PAX member name or prefix.");
+      }
+      const filename = paxPath ?? name;
+      if (type === "5" ? size !== 0 || !filename.endsWith("/") : filename.endsWith("/")) {
+        throw new Error("Invalid tar file or directory entry.");
+      }
+      entries.push({ path: filename, mode, bytes });
+      paxPath = undefined;
+      paxDataName = undefined;
+    }
+    offset = end;
+  }
+  throw new Error("Truncated tar archive: missing terminator.");
+}
+
+export async function readClientTarGzFile(filename, commit, commitTime) {
+  const file = await fs.open(filename, "r");
+  try {
+    const { size } = await file.stat();
+    if (size > MAX_CLIENT_TARGZ_BYTES) {
+      throw new Error(`Compressed client tar exceeds the ${MAX_CLIENT_TARGZ_BYTES}-byte limit.`);
+    }
+    const compressed = Buffer.alloc(size);
+    const { bytesRead } = await file.read(compressed, 0, size, 0);
+    if (bytesRead !== size || (await file.stat()).size !== size) {
+      throw new Error("Compressed client tar changed size while reading.");
+    }
+    return readClientTarGz(compressed, commit, commitTime);
+  } finally {
+    await file.close();
+  }
 }
 
 /**
@@ -542,14 +733,15 @@ async function exportIgnoredPaths(root, names, isolated) {
 async function exportedGitRecords(root, rawTree, isolated) {
   const allRecords = rawTree.split("\0").filter(Boolean).map((record) => {
     const tab = record.indexOf("\t");
-    return { name: record.slice(tab + 1), oid: record.slice(0, tab).split(" ")[2] };
+    const [mode, , oid] = record.slice(0, tab).split(" ");
+    return { name: record.slice(tab + 1), mode, oid };
   });
   const ignored = await exportIgnoredPaths(root, allRecords.map(({ name }) => name), isolated);
   return allRecords.filter(({ name }) => !ignored.has(name));
 }
 
-// Host tar may spell Git's NFC PAX names in NFD. Map only for comparison,
-// rejecting aliases (including directory prefixes) before accepting any bytes.
+// Reject Unicode aliases, including directory prefixes, before accepting bytes.
+// Archive names must still match Git exactly, without a normalization fallback.
 function normalizedPaths(names) {
   const paths = new Map();
   const prefixes = new Map();
@@ -570,31 +762,34 @@ function normalizedPaths(names) {
   return paths;
 }
 
-function compareGitPaths(names, records) {
-  const actual = normalizedPaths(names);
-  const expected = normalizedPaths(records.map(({ name }) => name));
-  if (actual.size !== expected.size || [...expected.keys()].some((name) => !actual.has(name))) {
-    throw new Error("Extracted file set differs from Git tree.");
+function compareGitEntries(entries, records) {
+  normalizedPaths(entries.map(entry => entry.path));
+  normalizedPaths(records.map(({ name }) => name));
+  const files = new Map(entries.filter(entry => !entry.path.endsWith("/"))
+    .map(entry => [relativeArchivePath(entry.path), entry]));
+  if (files.size !== records.length || records.some(({ name }) => !files.has(name))) {
+    throw new Error("Archive file set differs from Git tree.");
   }
-  return actual;
-}
-
-async function extractedGitPaths(contents, records) {
-  const actual = [];
-  async function walk(directory, prefix = "") {
-    for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
-      const name = prefix + entry.name;
-      if (entry.isDirectory()) await walk(path.join(directory, entry.name), name + "/");
-      else if (entry.isFile()) actual.push(name);
-      else throw new Error(`Extracted file differs from Git tree: ${name}`);
+  const directories = new Set();
+  for (const { name, mode } of records) {
+    if (((files.get(name).mode & 0o111) !== 0) !== (mode === "100755")) {
+      throw new Error(`Archive executable bit differs from Git mode: ${name}`);
+    }
+    const segments = (ARCHIVE_PREFIX + name).split("/");
+    for (let length = 1; length < segments.length; length++) {
+      directories.add(segments.slice(0, length).join("/") + "/");
     }
   }
-  await walk(contents);
-  return compareGitPaths(actual, records);
+  for (const entry of entries) {
+    if (entry.path.endsWith("/") && !directories.has(entry.path)) {
+      throw new Error(`Archive directory is not a prefix in Git tree: ${entry.path}`);
+    }
+  }
 }
 
-async function writeVerifiedZip(root, contents, records, rawTree, destination, commit, isolated) {
-  const extracted = await extractedGitPaths(contents, records);
+async function writeVerifiedZip(root, entries, records, rawTree, destination, commit, isolated) {
+  const files = new Map(entries.filter(entry => !entry.path.endsWith("/"))
+    .map(entry => [relativeArchivePath(entry.path), entry.bytes]));
   const objects = new Map(records.map(({ name, oid }) => [name, oid]));
   // Request and consume one object at a time. There is no aggregate stdout
   // buffer and only one blob body is held while writing each ZIP entry.
@@ -648,9 +843,8 @@ async function writeVerifiedZip(root, contents, records, rawTree, destination, c
     return { size, async read() {
       const data = await readExactly(size);
       if ((await readExactly(1))[0] !== 10) throw new Error("Invalid Git blob batch terminator.");
-      const filename = extracted.get(name.normalize("NFC"));
-      if (!(await fs.readFile(path.join(contents, filename))).equals(data)) {
-        throw new Error(`Extracted bytes differ from Git blob: ${name}`);
+      if (!files.get(name).equals(data)) {
+        throw new Error(`Archive bytes differ from Git blob: ${name}`);
       }
       return data;
     } };
@@ -719,6 +913,11 @@ export async function packageClient(options = {}) {
   if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit)) {
     throw new Error("Could not resolve a valid Git commit for client packaging.");
   }
+  const { stdout: commitTimeOutput } = await git(root, ["show", "-s", "--format=%ct", commit]);
+  const commitTime = Number(commitTimeOutput.trim());
+  if (!/^[0-9]+$/.test(commitTimeOutput.trim()) || !Number.isSafeInteger(commitTime)) {
+    throw new Error("Could not resolve a valid Git commit time for client packaging.");
+  }
 
   const dist = path.join(root, "dist");
   const outputDir = path.resolve(root, options.outputDir ?? "dist");
@@ -774,35 +973,35 @@ export async function packageClient(options = {}) {
     );
     const gzipFile = await fs.open(temporaryArchive, "r+");
     try {
-      await gzipFile.write(Buffer.from("1f8b08000000000002ff", "hex"), 0, 10, 0);
+      await gzipFile.write(CLIENT_GZIP_HEADER, 0, 10, 0);
     } finally {
       await gzipFile.close();
     }
     const tarDigest = await sha256(temporaryTar);
     await fs.unlink(temporaryTar);
 
-    const { stdout: listing } = await execFileAsync(
-      tarExecutable,
-      ["-tzf", temporaryArchive],
-      { cwd: root, encoding: "utf8", maxBuffer: MAX_GIT_OUTPUT_BYTES, env: TAR_ENV },
-    );
-    const entries = listing.split(/\r?\n/).filter(Boolean);
-    validateArchiveEntries(entries);
-    normalizedPaths(entries);
+    const entries = await readClientTarGzFile(temporaryArchive, commit, commitTime);
+    const names = entries.map(entry => entry.path);
+    validateArchiveEntries(names);
     const records = await exportedGitRecords(root, rawTree, isolated);
     validateArchiveEntries(records.map(({ name }) => ARCHIVE_PREFIX + name));
-    compareGitPaths(entries.filter((entry) => !entry.endsWith("/")).map(relativeArchivePath), records);
+    compareGitEntries(entries, records);
 
     const extractedDirectory = path.join(temporaryDir, "contents");
     await fs.mkdir(extractedDirectory, { mode: 0o700 });
-    await execFileAsync(
-      tarExecutable,
-      ["-xzf", temporaryArchive, "-C", extractedDirectory],
-      { cwd: root, encoding: "utf8", maxBuffer: MAX_GIT_OUTPUT_BYTES, env: TAR_ENV },
-    );
+    // Every path and type is checked before any entry reaches the filesystem.
+    // Keep scanner permissions private even for executable Git blobs.
+    for (const entry of entries) {
+      const target = path.join(extractedDirectory, entry.path);
+      if (entry.path.endsWith("/")) await fs.mkdir(target, { recursive: true, mode: 0o700 });
+      else {
+        await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
+        await fs.writeFile(target, entry.bytes, { flag: "wx", mode: 0o600 });
+      }
+    }
     await validateClientArchiveContents(path.join(extractedDirectory, "campaign-council"));
 
-    await writeVerifiedZip(root, path.join(extractedDirectory, "campaign-council"), records, rawTree, temporaryZip, commit, isolated);
+    await writeVerifiedZip(root, entries, records, rawTree, temporaryZip, commit, isolated);
     await fs.writeFile(temporaryZipChecksum,
       `${await sha256(temporaryZip)}  ${path.basename(finalZip)}\n`,
       { encoding: "utf8", mode: 0o600, flag: "wx" });

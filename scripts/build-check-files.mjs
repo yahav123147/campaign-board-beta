@@ -23,7 +23,13 @@ async function generate(root) {
     "install/check/check-mac.template.sh", "install/check/check-windows.template.ps1",
   ].map(file => fs.readFile(path.join(root, file), "utf8")));
   const rules = flatten(JSON.parse(rulesText));
-  const messages = JSON.parse(messagesText);
+  // Only the check's own message families are embedded, so adding installer or
+  // configure lines to messages-he.json does not change the check files' hashes
+  // (each hash is pinned in a sales-page sentence).
+  const CHECK_MESSAGE_PREFIXES = ["mark.", "check.", "mac.", "win.", "memory.", "disk.", "claude.", "tier.", "net.", "verdict."];
+  const allMessages = JSON.parse(messagesText);
+  const messages = Object.fromEntries(Object.entries(allMessages)
+    .filter(([id]) => CHECK_MESSAGE_PREFIXES.some((prefix) => id.startsWith(prefix))));
   for (const [id, value] of Object.entries(messages)) {
     if (!/^[a-z][a-z_.]*$/.test(id) || typeof value !== "string" || /['\\`$\r\n\u2013\u2014]/u.test(value)) {
       throw new Error(`Unsafe message: ${id}`);

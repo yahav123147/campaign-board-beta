@@ -89,6 +89,8 @@ async function createRepository() {
     "config/standards/page-types/squeeze-page.default.md",
     "config/standards/page-types/upsell-page.default.md",
     "setup.sh",
+    "install/PROTOCOL.md",
+    "install/lib/protocol.sh",
     "scripts/configure-client.mjs",
     "scripts/linux-process-sandbox.py",
     "templates/landing/.gitignore",
@@ -288,6 +290,12 @@ describe("packageClient", () => {
 
     const { stdout: listing } = await execFileAsync("tar", ["-tzf", result.archive]);
     expect(listing).toContain("campaign-council/app/api/runs/route.ts");
+    expect(listing).toContain("campaign-council/install/PROTOCOL.md");
+    expect(listing).toContain("campaign-council/install/lib/protocol.sh");
+    for (const required of ["install/PROTOCOL.md", "install/lib/protocol.sh"]) {
+      const entries = listing.trim().split("\n").filter((entry) => entry !== `campaign-council/${required}`);
+      expect(() => validateArchiveEntries(entries)).toThrow(`missing required file: ${required}`);
+    }
     const checksum = await fs.readFile(result.checksum, "utf8");
     expect(checksum).toMatch(new RegExp(`^[0-9a-f]{64}  ${path.basename(result.archive)}\\n$`));
     expect(await fs.readFile(result.checksum.replace(/\.sha256$/, '.info'), 'utf8'))
@@ -467,9 +475,9 @@ it("golden-hash fixture is portable across native platforms", async () => {
   const result = await packageClient({ root });
   const { gunzipSync } = await import("node:zlib");
   const digest = (data: Buffer) => createHash("sha256").update(data).digest("hex");
-  expect(digest(await fs.readFile(result.zip))).toBe("11f668e7643b62847af131ffcfb562ee32332c6d4dde37ffbaa49a8e1d18b674");
+  expect(digest(await fs.readFile(result.zip))).toBe("e5820cb9f10db4a6331240d53a15036fca0958d2146abc625bd3d6a798b9ed08");
   const tarHash = digest(gunzipSync(await fs.readFile(result.archive)));
-  expect(tarHash).toBe("201c3656a0469bc173847555f0a0cadf395aece0d90bb6dd7f3e022c384427b9");
+  expect(tarHash).toBe("cb2816ab16eb8f6c53ffe386fc2d1424d2e5da21754fb0ea713bb6e3dd6ca40f");
   expect(await fs.readFile(result.checksum.replace(/\.sha256$/, '.info'), 'utf8'))
     .toBe(`# tar ${tarHash}\n# zlib ${process.versions.zlib}\n`);
   try { await execFileAsync("unzip", ["-tq", result.zip]); }
@@ -493,7 +501,7 @@ it.each(['MANIFEST.sha256', 'manifest.SHA256/x'])('refuses committed manifest na
   await commitFixture(root);
   await expect(packageClient({root})).rejects.toThrow(/reserved/);
 });
-it('uses one private empty file for isolated Git config and attributes', async () => {
+it('uses isolated Git and private Node extraction without invoking host tar', async () => {
   const root = await createRepository();
   const { pathToFileURL } = await import('node:url');
   const moduleUrl = pathToFileURL(path.resolve('scripts/package-client.mjs')).href;
@@ -508,6 +516,7 @@ it('uses one private empty file for isolated Git config and attributes', async (
     const originalSpawn = childProcess.spawn;
     const calls = [];
     const inspect = (file, args, options) => {
+      assert.ok(!/^tar(?:[.]exe)?$/i.test(path.basename(file)), 'Must not invoke host tar');
       if (path.basename(file) === 'git') {
         const values = [...args, ...Object.values(options.env)];
         for (const value of values) {
@@ -524,6 +533,20 @@ it('uses one private empty file for isolated Git config and attributes', async (
           assert.ok(path.basename(path.dirname(empty)).startsWith('.package-'));
           if (process.platform !== 'win32') assert.equal(fs.statSync(empty).mode & 0o777, 0o600);
           calls.push({ empty, args });
+          if (args.includes('cat-file')) {
+            const inspectModes = directory => {
+              if (process.platform !== 'win32') assert.equal(fs.statSync(directory).mode & 0o777, 0o700);
+              for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+                const target = path.join(directory, entry.name);
+                if (entry.isDirectory()) inspectModes(target);
+                else {
+                  assert.ok(entry.isFile());
+                  if (process.platform !== 'win32') assert.equal(fs.statSync(target).mode & 0o777, 0o600);
+                }
+              }
+            };
+            inspectModes(path.join(path.dirname(empty), 'contents'));
+          }
         }
       }
     };
@@ -547,6 +570,151 @@ it('uses one private empty file for isolated Git config and attributes', async (
     assert.equal(new Set(calls.map(call => call.empty)).size, 1);
     assert.ok(!fs.existsSync(calls[0].empty));
   `, root]);
+});
+
+it('privacy scans UTF-8 archive entries before publishing outputs', async () => {
+  const root = await createRepository();
+  await write(root, 'שלום.txt', ['/', 'Users', '/', 'someone'].join(''));
+  await execFileAsync('git', ['add', '.'], { cwd: root });
+  await commitFixture(root);
+  await expect(packageClient({ root })).rejects.toThrow(/developer home path/);
+  expect(await fs.readdir(path.join(root, 'dist'))).toEqual([]);
+});
+
+function tarMembers(tar: Buffer) {
+  const members: { offset: number; header: Buffer; name: string; size: number }[] = [];
+  for (let offset = 0; tar[offset];) {
+    const header = tar.subarray(offset, offset + 512);
+    const name = header.subarray(0, 100).toString("utf8").replace(/\0.*$/s, "");
+    const size = Number.parseInt(header.subarray(124, 136).toString("ascii"), 8);
+    members.push({ offset, header, name, size });
+    offset += 512 + Math.ceil(size / 512) * 512;
+  }
+  return members;
+}
+
+function updateTarChecksum(header: Buffer) {
+  header.fill(32, 148, 156);
+  const sum = header.reduce((total, byte) => total + byte, 0);
+  header.write(sum.toString(8).padStart(7, "0") + "\0", 148, "ascii");
+}
+
+async function refuseChangedTar(root: string, change: (tar: Buffer) => Buffer, reason: RegExp) {
+  const chmod = fs.chmod.bind(fs);
+  let changed = false;
+  const mutate = vi.spyOn(fs, "chmod").mockImplementation(async (target, mode) => {
+    await chmod(target, mode);
+    if (String(target).endsWith(".tar")) {
+      await fs.writeFile(target, change(await fs.readFile(target)));
+      changed = true;
+    }
+  });
+  const mkdir = vi.spyOn(fs, "mkdir");
+  try {
+    await expect(packageClient({ root })).rejects.toThrow(reason);
+    expect(changed).toBe(true);
+    expect(mkdir.mock.calls.some(([target]) => String(target).split(path.sep).includes("contents"))).toBe(false);
+    expect(await fs.readdir(path.join(root, "dist"))).toEqual([]);
+  } finally {
+    mutate.mockRestore();
+    mkdir.mockRestore();
+  }
+}
+
+it.each(["CON/", "a.txt./", "unused/", "config/stand/"])("refuses unneeded tar directory %s before any extraction mkdir", async name => {
+  const root = await createRepository();
+  await refuseChangedTar(root, tar => {
+    const directory = tarMembers(tar).find(member => member.name === "campaign-council/")!;
+    const header = Buffer.from(directory.header);
+    header.fill(0, 0, 100);
+    header.write("campaign-council/" + name, 0, 100, "utf8");
+    updateTarChecksum(header);
+    return Buffer.concat([tar.subarray(0, directory.offset), header, tar.subarray(directory.offset)]);
+  }, /directory.*Git tree/i);
+});
+
+it.each([false, true])("refuses a tar executable bit differing from Git (Git executable: %s)", async executable => {
+  const root = await createRepository();
+  if (executable) {
+    await fs.chmod(path.join(root, "setup.sh"), 0o755);
+    await execFileAsync("git", ["update-index", "--chmod=+x", "setup.sh"], { cwd: root });
+    await commitFixture(root);
+  }
+  await refuseChangedTar(root, tar => {
+    const entry = tarMembers(tar).find(member => member.name === "campaign-council/setup.sh")!;
+    entry.header.write(executable ? "0000644\0" : "0000645\0", 100, "ascii");
+    updateTarChecksum(entry.header);
+    return tar;
+  }, /executable.*Git/i);
+});
+
+it("refuses a tar global comment differing from the packaged commit", async () => {
+  const root = await createRepository();
+  await refuseChangedTar(root, tar => {
+    const global = tarMembers(tar)[0];
+    expect(global.header[156]).toBe("g".charCodeAt(0));
+    const body = tar.subarray(global.offset + 512, global.offset + 512 + global.size);
+    const start = body.indexOf("comment=") + "comment=".length;
+    body[start] = body[start] === 97 ? 98 : 97;
+    return tar;
+  }, /commit/i);
+});
+
+it("refuses matching tar mtimes that differ from Git before scanning a privacy marker", async () => {
+  const root = await createRepository();
+  await refuseChangedTar(root, tar => {
+    const members = tarMembers(tar);
+    const timestamp = parseInt(members[0].header.subarray(136, 148).toString(), 8) + 1;
+    for (const { header } of members) {
+      header.write(timestamp.toString(8).padStart(11, "0") + "\0", 136, "ascii");
+      updateTarChecksum(header);
+    }
+    const entry = members.find(member => member.name === "campaign-council/README.md")!;
+    const marker = ["", "Users", "someone"].join("/");
+    expect(entry.size).toBeGreaterThanOrEqual(marker.length);
+    tar.write(marker, entry.offset + 512, "ascii");
+    return tar;
+  }, /mtime.*Git commit/i);
+});
+
+it("refuses an NFD tar spelling of an exact NFC Git filename", async () => {
+  const root = await createRepository();
+  await write(root, "é.txt", "normalization fixture\n");
+  await execFileAsync("git", ["-c", "core.precomposeunicode=true", "add", "."], { cwd: root });
+  await commitFixture(root);
+  const { stdout } = await execFileAsync("git", ["ls-tree", "-rz", "--name-only", "HEAD"], { cwd: root });
+  expect(stdout.split("\0")).toContain("é.txt");
+  await refuseChangedTar(root, tar => {
+    const entry = tarMembers(tar).find(member => member.name === "campaign-council/é.txt")!;
+    expect(entry).toBeDefined();
+    entry.header.fill(0, 0, 100);
+    entry.header.write("campaign-council/e\u0301.txt", 0, 100, "utf8");
+    updateTarChecksum(entry.header);
+    return tar;
+  }, /file set.*Git tree/i);
+});
+
+it("refuses oversized compressed input before reading the archive into memory", async () => {
+  const root = await createRepository();
+  const unlink = fs.unlink.bind(fs);
+  let changed = false;
+  const mutate = vi.spyOn(fs, "unlink").mockImplementation(async target => {
+    if (String(target).endsWith(".tar")) {
+      await fs.truncate(String(target) + ".gz", 64 * 1024 * 1024 + 1);
+      changed = true;
+    }
+    await unlink(target);
+  });
+  const readFile = vi.spyOn(fs, "readFile");
+  try {
+    await expect(packageClient({ root })).rejects.toThrow(/compressed.*exceeds.*limit/i);
+    expect(changed).toBe(true);
+    expect(readFile.mock.calls.some(([target]) => String(target).endsWith(".tar.gz"))).toBe(false);
+    expect(await fs.readdir(path.join(root, "dist"))).toEqual([]);
+  } finally {
+    mutate.mockRestore();
+    readFile.mockRestore();
+  }
 });
 
 it('isolates conflicting archive config and global attributes, rejects info attributes', async () => {

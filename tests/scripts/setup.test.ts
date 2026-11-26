@@ -19,7 +19,7 @@ describe("clean client setup", () => {
       await fs.copyFile("config/client-profile.example.json", path.join(fixture, "config", "client-profile.example.json"));
       await fs.cp("config/standards", path.join(fixture, "config", "standards"), { recursive: true });
       await fs.copyFile(".env.example", path.join(fixture, ".env.example"));
-      for (const item of ["scripts/configure-client.mjs", "lib/platformAcceptance.mjs", "config/platform-acceptance.json", "templates", "vendor/landing-skill", "assets/fonts/Heebo.ttf"]) {
+      for (const item of ["scripts/configure-client.mjs", "lib/platformAcceptance.mjs", "config/platform-acceptance.json", "install/messages-he.json", "templates", "vendor/landing-skill", "assets/fonts/Heebo.ttf"]) {
         await fs.cp(item, path.join(fixture, item), { recursive: true });
       }
       const clientDirectory = path.join(clientHome, "client-install");
@@ -44,7 +44,7 @@ describe("clean client setup", () => {
       for (const [name, body] of Object.entries(stubs)) {
         await fs.writeFile(path.join(commands, name), body, { mode: 0o755 });
       }
-      const run = () => execFileSync("/bin/bash", [script, "--name", "Example Client", "--id", "example-client", "--fact", "Offers local consulting.", "--directory", clientDirectory], {
+      const run = () => execFileSync("/bin/bash", [script, "--name", "Example Client", "--id", "example-client", "--fact", "Offers local consulting.", "--directory", clientDirectory, "--preview-port", "4399"], {
         cwd: fixture,
         encoding: "utf8",
         timeout: 10_000,

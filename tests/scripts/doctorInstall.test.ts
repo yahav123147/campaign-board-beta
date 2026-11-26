@@ -307,12 +307,13 @@ describe("doctor network inspection", () => {
   });
   afterAll(async () => { if (certDir) await fs.rm(certDir, { recursive: true, force: true }); });
 
-  it.each([
+  // it.for (not it.each) hands the test context over, so the skip below works.
+  it.for([
     ["default-only", "pass"],
     ["also-bundled", "warn"],
     ["bundled-fails", "pass"],
     ["default-fails", "warn"],
-  ])("classifies configured roots without reading the system store: %s", async (scenario, status, context) => {
+  ] as const)("classifies configured roots without reading the system store: %s", async ([scenario, status], context) => {
     if (!certDir) return context.skip("/usr/bin/openssl is unavailable; cannot create a local test CA");
     const getCACertificates = vi.fn((type: string) => {
       expect(type).not.toBe("system");

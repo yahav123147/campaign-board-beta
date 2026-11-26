@@ -334,6 +334,28 @@ export async function runAgentPool<TInput, TOutput>(
   return results;
 }
 
+const MAX_QUORUM_REASON_CHARS = 600;
+
+/**
+ * The first failure's reason goes in the message: it is the one line the
+ * board shows for a failed round, and every speaker usually fails the same
+ * way (a missing login, a usage limit, no network).
+ */
+function quorumMessage(
+  minimumSuccessful: number,
+  successful: number,
+  total: number,
+  failures: readonly AgentPoolFailure[],
+): string {
+  // The tail is kept, not the head: spawnAgent's reason sits at the end of
+  // its message, after any output the turn printed first.
+  const full = failures.length ? errorMessage(failures[0]!.error).trim() : "";
+  const firstReason = full.length > MAX_QUORUM_REASON_CHARS ? `...${full.slice(-MAX_QUORUM_REASON_CHARS)}` : full;
+  return `Agent quorum not met: ${successful}/${total} succeeded; `
+    + `at least ${minimumSuccessful} required`
+    + (firstReason ? `. First failure: ${firstReason}` : "");
+}
+
 export class AgentQuorumError extends Error {
   readonly name = "AgentQuorumError";
 
@@ -343,10 +365,7 @@ export class AgentQuorumError extends Error {
     readonly total: number,
     readonly failures: readonly AgentPoolFailure[],
   ) {
-    super(
-      `Agent quorum not met: ${successful}/${total} succeeded; `
-      + `at least ${minimumSuccessful} required`,
-    );
+    super(quorumMessage(minimumSuccessful, successful, total, failures));
   }
 }
 

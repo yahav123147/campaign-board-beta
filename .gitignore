@@ -39,6 +39,9 @@ yarn-error.log*
 .env*.local
 !.env.example
 
+# Kernel advisory configure lock
+/.campaign-board-configure.lock
+
 # campaign-council runs output
 /runs/
 

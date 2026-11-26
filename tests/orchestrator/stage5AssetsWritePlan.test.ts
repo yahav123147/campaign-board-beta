@@ -146,5 +146,44 @@ describe("the stage 5.2 asset plan write permission", () => {
     expect(planParagraph).toContain("sizes.json");
     expect(planParagraph).not.toContain("היחיד");
     expect(planParagraph).toContain("heredoc");
+    // Bash is allowed now (the test below), so the prompt no longer claims the
+    // permission mode refuses these shapes; it only says to use Write.
+    expect(planParagraph).not.toContain("נחסמות");
+  });
+
+  // 26.11.2026: under dontAsk the CLI refused sandboxed Bash calls whose shape
+  // it does not recognise, such as `python3 -c 'im=Image.open(...)'` (any
+  // assignment inside -c), on Linux and macOS alike. After the first refusal
+  // the agent stopped using Bash for the whole turn, processed none of the
+  // approved harvest images, and a direct run ended on the image-map
+  // coverage error, again on every retry. The sandbox is the boundary for
+  // this agent, so the shell is allowed outright and the sandbox stays
+  // mandatory and fail-closed.
+  it("allows the sandboxed shell outright, so no command shape is refused", async () => {
+    const id = "2026-11-26-assets-bash";
+    const runDir = await createRunDir(id);
+    await fs.mkdir(path.join(runDir, "assets"), { recursive: true });
+    createRun(salesRun(id, path.join(runsDir, "page-types")));
+
+    await expect(runStage5Assets(id, runDir)).rejects.toThrow("stop after capturing the prompt");
+
+    const opts = vi.mocked(spawnAgent).mock.calls[0]![0];
+    expect(opts.permissionMode).toBe("dontAsk");
+    expect(opts.tools).toContain("Bash");
+    expect(opts.allowedTools).toContain("Bash");
+    const sandbox = (opts.settings as { sandbox: Record<string, unknown> }).sandbox;
+    expect(sandbox).toMatchObject({
+      enabled: true,
+      failIfUnavailable: true,
+      allowUnsandboxedCommands: false,
+    });
+    // With the shell allowed outright these keys carry the boundary: no
+    // command runs outside the sandbox, the write area stays the assets
+    // folder (the working directory), and Unix sockets stay blocked.
+    expect(sandbox).not.toHaveProperty("excludedCommands");
+    expect(sandbox.filesystem as object).not.toHaveProperty("allowWrite");
+    expect(sandbox.network).toMatchObject({ allowAllUnixSockets: false, allowLocalBinding: false });
+    expect(opts.cwd).toBe(path.join(runDir, "assets"));
+    expect(opts.disallowedTools).toBeUndefined();
   });
 });

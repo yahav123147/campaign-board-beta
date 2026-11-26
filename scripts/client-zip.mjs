@@ -9,7 +9,7 @@ const crcTable = Array.from({ length: 256 }, (_, value) => {
   for (let bit = 0; bit < 8; bit++) value = (value >>> 1) ^ ((value & 1) ? 0xedb88320 : 0);
   return value >>> 0;
 });
-function crc32(data) {
+export function crc32(data) {
   let crc = 0xffffffff;
   for (const value of data) crc = (crc >>> 8) ^ crcTable[(crc ^ value) & 255];
   return (crc ^ 0xffffffff) >>> 0;

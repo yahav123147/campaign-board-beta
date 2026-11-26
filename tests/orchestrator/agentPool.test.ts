@@ -219,6 +219,13 @@ describe("classifyClaudeError", () => {
     [Object.assign(new Error("socket reset"), { code: "ECONNRESET" }), "transient"],
     [new Error("claude -p exited 1: overloaded_error"), "transient"],
     [new Error("claude -p exited 1: authentication failed"), "permanent"],
+    // The CLI's own words, which spawnAgent now carries from stdout: a missing
+    // or invalid login and a refused connection are never retried, an
+    // overloaded API is (26.11.2026).
+    [new Error("claude -p exited 1: Not logged in · Please run /login"), "permanent"],
+    [new Error("claude -p exited 1: Failed to authenticate. API Error: 401 {\"type\":\"error\",\"error\":{\"type\":\"authentication_error\"}}"), "permanent"],
+    [new Error("claude -p exited 1: API Error: Connection refused, a firewall or proxy may be blocking it (ECONNREFUSED)"), "permanent"],
+    [new Error("claude -p exited 1: API Error: 529 {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}"), "transient"],
     ["unknown failure", "permanent"],
   ])("classifies %p as %s", (error, expected) => {
     expect(classifyClaudeError(error)).toBe(expected);
@@ -251,6 +258,32 @@ describe("assertAgentQuorum", () => {
       });
       expect((error as AgentQuorumError).failures).toEqual([results[1]]);
     }
+  });
+
+  // The quorum message is the one line the board shows for a failed round.
+  // Without the first reason it read "0/7 succeeded" and nothing else, while
+  // each speaker's own error stayed in run.json (26.11.2026).
+  it("names the first failure's reason in the message", () => {
+    expect(() => assertAgentQuorum(results, 3)).toThrow(
+      "Agent quorum not met: 2/3 succeeded; at least 3 required. First failure: one speaker failed",
+    );
+  });
+
+  it("bounds the first failure's reason to its tail and accepts a thrown string", () => {
+    const long: AgentPoolResult<string>[] = [
+      { ok: false, error: `HEAD${"x".repeat(1000)}TAIL`, attempts: 1, classification: "permanent" },
+    ];
+    let message = "";
+    try {
+      assertAgentQuorum(long, 1);
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    const prefix = "Agent quorum not met: 0/1 succeeded; at least 1 required. First failure: ...";
+    expect(message.startsWith(prefix)).toBe(true);
+    expect(message.endsWith("TAIL")).toBe(true);
+    expect(message).not.toContain("HEAD");
+    expect(message.length).toBe(prefix.length + 600);
   });
 
   it("rejects a nonsensical minimum", () => {

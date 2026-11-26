@@ -8,6 +8,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { sanitizeEnv, spawnAgent } from "@/orchestrator/spawnAgent";
+import { assertAgentQuorum } from "@/orchestrator/agentPool";
 
 // This file tests process lifecycle and argv shaping on every host; the
 // release gate itself has its own platform-independent test in agentToolPlatform.test.ts.
@@ -187,6 +188,110 @@ process.stdin.on("end", () => {
     });
     expect(result.fullText).toBe("שלום");
     expect(tokens.join("")).toBe("שלום");
+  });
+
+  // The Claude CLI prints why a turn could not run ("Not logged in", an
+  // expired or invalid login, a refused connection) on stdout and leaves
+  // stderr empty. The error used to end at "exited 1: ", so the board showed
+  // seven failed agents and no reason (26.11.2026, Windows users on WSL2).
+  it("names the CLI's own reason when it exits non-zero with nothing on stderr", async () => {
+    const command = await fakeClaude(`
+process.stdin.resume();
+process.stdin.on("end", () => {
+  process.stdout.write("Not logged in · Please run /login\\n");
+  process.exitCode = 1;
+});
+`);
+    await expect(
+      spawnAgent({ prompt: "p", onToken: () => {}, command, timeoutMs: 20_000 }),
+    ).rejects.toThrow("claude -p exited 1: Not logged in · Please run /login");
+  });
+
+  it("keeps stderr alone as the reason when stdout is a long answer", async () => {
+    const command = await fakeClaude(`
+process.stdin.resume();
+process.stdin.on("end", () => {
+  process.stdout.write("partial answer ".repeat(60));
+  process.stderr.write("boom");
+  process.exitCode = 1;
+});
+`);
+    const error = await spawnAgent({ prompt: "p", onToken: () => {}, command, timeoutMs: 20_000 })
+      .then(() => undefined, (failure: Error) => failure);
+    expect(error?.message).toBe("claude -p exited 1: boom");
+  });
+
+  it("trims stderr when it is the whole reason", async () => {
+    const command = await fakeClaude(`
+process.stdin.resume();
+process.stdin.on("end", () => {
+  process.stdout.write("partial answer ".repeat(60));
+  process.stderr.write("\\n  boom  \\n");
+  process.exitCode = 1;
+});
+`);
+    const error = await spawnAgent({ prompt: "p", onToken: () => {}, command, timeoutMs: 20_000 })
+      .then(() => undefined, (failure: Error) => failure);
+    expect(error?.message).toBe("claude -p exited 1: boom");
+  });
+
+  it("keeps both when stderr has a stray line and stdout is a short CLI message", async () => {
+    const command = await fakeClaude(`
+process.stdin.resume();
+process.stdin.on("end", () => {
+  process.stderr.write("warning: something minor\\n");
+  process.stdout.write("Not logged in · Please run /login\\n");
+  process.exitCode = 1;
+});
+`);
+    await expect(
+      spawnAgent({ prompt: "p", onToken: () => {}, command, timeoutMs: 20_000 }),
+    ).rejects.toThrow("claude -p exited 1: warning: something minor | Not logged in · Please run /login");
+  });
+
+  it("treats a stderr of only whitespace as empty", async () => {
+    const command = await fakeClaude(`
+process.stdin.resume();
+process.stdin.on("end", () => {
+  process.stderr.write("\\n");
+  process.stdout.write("Failed to authenticate. API Error: 401 OAuth access token is invalid.");
+  process.exitCode = 1;
+});
+`);
+    const error = await spawnAgent({ prompt: "p", onToken: () => {}, command, timeoutMs: 20_000 })
+      .then(() => undefined, (failure: Error) => failure);
+    expect(error?.message).toBe("claude -p exited 1: Failed to authenticate. API Error: 401 OAuth access token is invalid.");
+  });
+
+  // Codex review round 1: the quorum message used to keep the head of the
+  // error, so a reason at the end of a long stdout never reached the banner.
+  it("carries a reason printed after long output all the way into the quorum message", async () => {
+    const command = await fakeClaude(`
+process.stdin.resume();
+process.stdin.on("end", () => {
+  process.stdout.write("x".repeat(2000) + "\\nAPI Error: Connection refused");
+  process.exitCode = 1;
+});
+`);
+    const error = await spawnAgent({ prompt: "p", onToken: () => {}, command, timeoutMs: 20_000 })
+      .then(() => undefined, (failure: Error) => failure);
+    expect(error).toBeInstanceOf(Error);
+    expect(() => assertAgentQuorum([{ ok: false, error, attempts: 1, classification: "permanent" }], 1))
+      .toThrow(/First failure: [\s\S]*API Error: Connection refused$/);
+  });
+
+  it("bounds the stdout reason to its last 500 characters", async () => {
+    const command = await fakeClaude(`
+process.stdin.resume();
+process.stdin.on("end", () => {
+  process.stdout.write("x".repeat(2000) + "END");
+  process.exitCode = 1;
+});
+`);
+    const error = await spawnAgent({ prompt: "p", onToken: () => {}, command, timeoutMs: 20_000 })
+      .then(() => undefined, (failure: Error) => failure);
+    expect(error?.message.endsWith("END")).toBe(true);
+    expect(error!.message.length).toBeLessThanOrEqual("claude -p exited 1: ".length + 500);
   });
 
   it("terminates and rejects a timed-out process", async () => {

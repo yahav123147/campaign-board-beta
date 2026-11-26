@@ -970,7 +970,7 @@ ${reference.url ? `דף חי: ${reference.url}` : "אין דף חי"}
 אל תניח שהפרויקט מותקן תחת \`~/campaign-council\`; אלה הנתיבים הסמכותיים לריצה הנוכחית.
 
 ### תוכנית נכסים שחייבת להתאים לניסיון הזה
-לפני שאתה מסיים, כתוב את הקובץ **${path.join(assetsDir, ASSET_PLAN_NAME)}** **בכלי Write** (בכלי Write מותר לך ליצור בדיוק שלושה סוגי קבצים: את קובץ התוכנית הזה, את מסכי ה-HTML תחת **${screensDir}** ואת **${sizesJsonPath}**. שום קובץ אחר). לא דרך Bash: הפניות פלט, tee ו-heredoc נחסמות במצב ההרשאות, וקובץ שלא נכתב מפיל את כל הנכסים. רק קבצים שמוצהרים בו יופיעו בגיליון ויגיעו לבונה. המבנה המדויק:
+לפני שאתה מסיים, כתוב את הקובץ **${path.join(assetsDir, ASSET_PLAN_NAME)}** **בכלי Write** (בכלי Write מותר לך ליצור בדיוק שלושה סוגי קבצים: את קובץ התוכנית הזה, את מסכי ה-HTML תחת **${screensDir}** ואת **${sizesJsonPath}**. שום קובץ אחר). לא דרך Bash (לא בהפניית פלט, לא ב-tee ולא ב-heredoc): כלי Write הוא הדרך שנבדקת מול הנתיבים המותרים, וקובץ שלא נכתב מפיל את כל הנכסים. רק קבצים שמוצהרים בו יופיעו בגיליון ויגיעו לבונה. המבנה המדויק:
 
 \`\`\`json
 {
@@ -1048,13 +1048,21 @@ ${feedbackBlock}`;
       prompt,
       cwd: assetsDir,
       permissionMode: "dontAsk",
-      // Write is granted for the asset plan alone (an Edit(...) path rule,
-      // which governs every file-editing tool; Write(...) path rules are not
-      // enforced). Under dontAsk, Bash refuses heredoc-shaped commands even
-      // inside the sandbox, so a JSON manifest written from the shell landed
-      // or failed by the command shape the agent happened to pick (15.09.2026).
+      // Write is granted for the asset plan, the screens and sizes.json alone
+      // (Edit(...) path rules, which govern every file-editing tool; Write(...)
+      // path rules are not enforced). Those three files go through Write, not
+      // the shell: on 15.09.2026 a manifest written from Bash landed or failed
+      // by the command shape the agent happened to pick. Bash itself is
+      // allowed below, with the sandbox as its boundary.
       tools: ["Bash", "Write", "WebSearch", "WebFetch", "Skill"],
       allowedTools: [
+        // The shell is allowed outright: the sandbox below is its boundary
+        // (enabled, fail closed, no unsandboxed escape). Without this rule
+        // dontAsk still refused shapes the CLI does not recognise, such as
+        // `python3 -c 'im=Image.open(...)'`, the agent then gave up on Bash
+        // for the whole turn, and a direct run lost every harvest image
+        // (reproduced on Linux and macOS, 26.11.2026).
+        "Bash",
         "WebSearch",
         "Skill",
         ...allowedWebFetch,

@@ -81,15 +81,22 @@ describe("standalone check generator", () => {
     expect(source).toMatch(/^[\x00-\x7f]*$/);
     const decoded = Object.fromEntries([...source.matchAll(/^\$Messages\['([^']+)'\] = \[Text.Encoding\]::UTF8.GetString\(\[Convert\]::FromBase64String\('([^']*)'\)\)$/gm)]
       .map(([, id, value]) => [id, Buffer.from(value, "base64").toString("utf8")]));
-    expect(decoded).toEqual(JSON.parse(await fs.readFile("install/messages-he.json", "utf8")));
+    const prefixes = ["mark.", "check.", "mac.", "win.", "memory.", "disk.", "claude.", "tier.", "net.", "verdict."];
+    const checkMessages = Object.fromEntries(Object.entries(JSON.parse(await fs.readFile("install/messages-he.json", "utf8")) as Record<string, string>)
+      .filter(([id]) => prefixes.some((prefix) => id.startsWith(prefix))));
+    // Only the check's own families are embedded; installer lines never change the check's hash.
+    expect(decoded).toEqual(checkMessages);
+    expect(Object.keys(decoded).some((id) => id.startsWith("configure."))).toBe(false);
   });
 
-  // Reserved for the installer: none. All current ids must be used by a template.
+  // The shared catalog is consumed by both standalone checks and configuration.
   it("every message reference exists and every message has a consumer", async () => {
     const messages = JSON.parse(await fs.readFile("install/messages-he.json", "utf8"));
     const templates = await Promise.all(["mac.template.sh", "windows.template.ps1"]
       .map(file => fs.readFile(`install/check/check-${file}`, "utf8")));
     const used = new Set([...templates.join("\n").matchAll(/(?:\bemit |\bmessage |\bEmit '|\$Messages\[')((?:mark|check|mac|win|memory|disk|claude|tier|net|verdict)\.[a-z_]+(?:\.[a-z_]+)?)/g)].map(match => match[1]));
+    const configure = await fs.readFile("scripts/configure-client.mjs", "utf8");
+    for (const match of configure.matchAll(/\["(configure\.[a-z_]+)"/g)) used.add(match[1]);
     expect([...used].sort()).toEqual(Object.keys(messages).sort());
     for (const template of templates) expect(template.match(/^# @@CHECK_DATA@@$/gm)).toHaveLength(1);
   });
