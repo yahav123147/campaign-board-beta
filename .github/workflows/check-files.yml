@@ -23,6 +23,7 @@ jobs:
           node-version: "24"
           package-manager-cache: false
       - run: npm ci
+        id: install
         shell: pwsh
       - name: Windows PowerShell 5.1 fixtures, regressions and live privacy smoke
         shell: powershell
@@ -30,6 +31,8 @@ jobs:
           CAMPAIGN_BOARD_POWERSHELL: powershell
         run: npx vitest run tests/install --maxWorkers=2
       - name: PowerShell 7 fixtures, regressions and live privacy smoke
+        # Runs even when the 5.1 step failed, so one dispatch reports both shells.
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: pwsh
         env:
           CAMPAIGN_BOARD_POWERSHELL: pwsh

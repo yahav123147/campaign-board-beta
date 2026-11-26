@@ -2,7 +2,7 @@
 if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
     # Generated from $Messages['mark.red'], $Messages['win.managed.locked'], $Messages['verdict.fail'].
 # @@CHECK_LOCKED@@
-    Write-Output '@@board step=check status=fail code=CHECK_RED'
+    Write-Output '@@board step=check status=fail code=CHECK_LOCKED'
     exit 20
 }
 Set-StrictMode -Version 2
@@ -155,9 +155,9 @@ function Evaluate {
 
 # Every native executable is launched here, with an absolute path. The system
 # executables come from System32; the application uses its discovered full path.
-function Stop-NativeTree($Process, [bool]$Cleanup) {
-    if ($env:OS -eq 'Windows_NT' -and !$Cleanup) {
-        try { [void](Invoke-Native (Join-Path $env:SystemRoot 'System32\taskkill.exe') ('/T /F /PID ' + $Process.Id) 2000 -Cleanup) } catch {}
+function Stop-NativeTree($Process, [bool]$Cleanup, [int]$Timeout = 2000) {
+    if ($env:OS -eq 'Windows_NT' -and !$Cleanup -and $Timeout -gt 0) {
+        try { [void](Invoke-Native (Join-Path $env:SystemRoot 'System32\taskkill.exe') ('/T /F /PID ' + $Process.Id) $Timeout -Cleanup) } catch {}
     }
     try { if (!$Process.HasExited) { $Process.Kill() } } catch {}
 }
@@ -206,6 +206,10 @@ public sealed class BoardNativeJob : IDisposable {
     public void Assign(IntPtr process) {
         if (!AssignProcessToJobObject(handle, process)) throw new Win32Exception();
     }
+    public void ClearKillOnClose() {
+        var limits = new ExtendedLimits();
+        if (!SetInformationJobObject(handle, 9, ref limits, (uint)Marshal.SizeOf(limits))) throw new Win32Exception();
+    }
     public void Dispose() {
         if (handle != IntPtr.Zero) { CloseHandle(handle); handle = IntPtr.Zero; }
     }
@@ -213,13 +217,57 @@ public sealed class BoardNativeJob : IDisposable {
 '@ -ErrorAction Stop
 }
 
-function Invoke-Native([string]$File, [string]$Arguments, [int]$Timeout, [switch]$Cleanup) {
-    $process = New-Object Diagnostics.Process
-    $job = $null; $started = $false
+function Native-Error($Exception) {
+    while ($null -ne $Exception.InnerException) { $Exception = $Exception.InnerException }
+    return ($Exception.GetType().FullName + ' HResult=' + [string]$Exception.HResult)
+}
+function Test-NativeStage([string]$Stage) {
+    if ($env:CAMPAIGN_BOARD_CHECK_TEST -ceq '1' -and $env:CAMPAIGN_BOARD_CHECK_NATIVE_FAIL_STAGE -ceq $Stage) {
+        throw (New-Object InvalidOperationException 'INJECTED_PRIVATE_MESSAGE')
+    }
+}
+function New-NativeRead($Stream, [int]$Limit = 0) {
+    $read = @{ Stream = $Stream; Buffer = (New-Object byte[] 4096); Chars = (New-Object char[] 4097)
+        Decoder = (New-Object Text.UTF8Encoding $false).GetDecoder(); Text = (New-Object Text.StringBuilder)
+        Pending = $null; Done = $false; Error = ''; Limit = $Limit }
+    try { $read.Pending = $Stream.ReadAsync($read.Buffer, 0, $read.Buffer.Length) }
+    catch { $read.Done = $true; $read.Error = Native-Error $_.Exception }
+    return $read
+}
+function Update-NativeRead($Read) {
+    if ($null -eq $Read -or $Read.Done -or !$Read.Pending.IsCompleted) { return }
     try {
-        if ($env:OS -eq 'Windows_NT' -and !$Cleanup) {
-            Initialize-NativeJob
-            $job = New-Object BoardNativeJob
+        $count = $Read.Pending.GetAwaiter().GetResult()
+        $length = $Read.Decoder.GetChars($Read.Buffer, 0, $count, $Read.Chars, 0, ($count -eq 0))
+        if ($Read.Limit -gt 0) { $length = [Math]::Min($length, [Math]::Max(0, $Read.Limit - $Read.Text.Length)) }
+        if ($length -gt 0) { [void]$Read.Text.Append($Read.Chars, 0, $length) }
+        if ($count -eq 0) { $Read.Done = $true }
+        else { $Read.Pending = $Read.Stream.ReadAsync($Read.Buffer, 0, $Read.Buffer.Length) }
+    } catch { $Read.Done = $true; $Read.Error = Native-Error $_.Exception }
+}
+function Wait-NativeRead($Stdout, $Stderr, [int]$Timeout) {
+    $drainClock = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        Update-NativeRead $Stdout; Update-NativeRead $Stderr
+        if (($null -eq $Stdout -or $Stdout.Done) -and ($null -eq $Stderr -or $Stderr.Done)) { return }
+        $left = $Timeout - [int]$drainClock.ElapsedMilliseconds
+        if ($left -le 0) { return }
+        [Threading.Thread]::Sleep([Math]::Min(10, $left))
+    } while ($true)
+}
+function Invoke-Native([string]$File, [string]$Arguments, [int]$Timeout, [switch]$Cleanup) {
+    $clock = $null
+    $process = New-Object Diagnostics.Process
+    $job = $null; $cleanExit = $false; $stdout = $null; $stderr = $null
+    # These diagnostics are internal to this helper. The check never prints them.
+    $result = @{ Started = $false; StartError = 0; Code = $null; Text = ''; Stderr = ''; ReadDone = $false
+        Stage = 'start'; TimedOut = $false; Error = ''; JobUsed = $false }
+    try {
+        if (!(Get-Variable NativeJobUnavailable -Scope Script -ErrorAction SilentlyContinue)) { $script:NativeJobUnavailable = $false }
+        if ($env:OS -eq 'Windows_NT' -and !$Cleanup -and !$script:NativeJobUnavailable) {
+            # Compile/setup once, outside the per-call process budget.
+            try { Initialize-NativeJob; $job = New-Object BoardNativeJob }
+            catch { $script:NativeJobUnavailable = $true }
         }
         $info = New-Object Diagnostics.ProcessStartInfo
         $info.FileName = $File; $info.Arguments = $Arguments
@@ -235,37 +283,79 @@ function Invoke-Native([string]$File, [string]$Arguments, [int]$Timeout, [switch
         $info.StandardOutputEncoding = New-Object Text.UTF8Encoding $false
         $info.StandardErrorEncoding = New-Object Text.UTF8Encoding $false
         $process.StartInfo = $info
-        try { [void]$process.Start() } catch {
-            $errorCode = 0; $errorObject = $_.Exception
+        Test-NativeStage 'start'
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        [void]$process.Start()
+        $result.Started = $true
+        $result.Stage = 'assign'; Test-NativeStage 'assign'
+        if ($null -ne $job) { $job.Assign($process.Handle); $result.JobUsed = $true }
+        $stdout = New-NativeRead $process.StandardOutput.BaseStream
+        $stderr = New-NativeRead $process.StandardError.BaseStream 4096
+        $result.Stage = 'stdin'; Test-NativeStage 'stdin'
+        # Close the raw pipe, not StreamWriter: Framework's writer can emit a BOM.
+        $process.StandardInput.BaseStream.Close()
+        $result.Stage = 'wait'; Test-NativeStage 'wait'
+        # Reserve 200 ms for initial draining and 500 ms for shutdown/final drain.
+        $waitLimit = [Math]::Max(0, $Timeout - 700)
+        # taskkill receives only the shutdown slice and must be allowed to run.
+        if ($Cleanup) { $waitLimit = $Timeout }
+        do {
+            Update-NativeRead $stdout; Update-NativeRead $stderr
+            $remaining = [Math]::Max(0, $waitLimit - [int]$clock.ElapsedMilliseconds)
+            if ($process.WaitForExit([Math]::Min(10, $remaining))) { $result.Code = $process.ExitCode; break }
+            if ($remaining -le 0) { $result.TimedOut = $true; break }
+        } while ($true)
+        if (!$result.TimedOut) {
+            $result.Stage = 'drain'; Test-NativeStage 'drain'
+            # Each stream keeps received text even when a descendant holds EOF.
+            $remaining = [Math]::Max(0, $Timeout - [int]$clock.ElapsedMilliseconds)
+            $drain = [Math]::Min($remaining, [Math]::Min(3000, [Math]::Max(200, $remaining - 500)))
+            Wait-NativeRead $stdout $stderr $drain
+            if (!$stdout.Done -or !$stderr.Done) { $result.TimedOut = $true }
+        }
+        if (!$result.TimedOut -and !$stdout.Error -and !$stderr.Error) {
+            $result.Stage = 'done'; Test-NativeStage 'done'
+            $cleanExit = $result.Code -eq 0
+        }
+    } catch {
+        $result.Error = Native-Error $_.Exception
+        if (!$result.Started) {
+            $errorObject = $_.Exception
             while ($null -ne $errorObject) {
-                if ($errorObject -is [ComponentModel.Win32Exception]) { $errorCode = $errorObject.NativeErrorCode; break }
+                if ($errorObject -is [ComponentModel.Win32Exception]) { $result.StartError = $errorObject.NativeErrorCode; break }
                 $errorObject = $errorObject.InnerException
             }
-            return @{ Started = $false; StartError = $errorCode; Code = $null; Text = '' }
         }
-        $started = $true
-        if ($null -ne $job) { $job.Assign($process.Handle) }
-        $process.StandardInput.Close()
-        $stdout = $process.StandardOutput.ReadToEndAsync()
-        $stderr = $process.StandardError.ReadToEndAsync()
-        if (!$process.WaitForExit($Timeout)) {
-            Stop-NativeTree $process $Cleanup
-            return @{ Started = $true; Code = $null; Text = '' }
-        }
-        $text = ''
-        # Reading a wrapper's inherited pipe must not defeat the process timeout.
-        $outDone = $stdout.Wait(100); $errDone = $stderr.Wait(100)
-        if (!$outDone -or !$errDone) { Stop-NativeTree $process $Cleanup }
-        if ($outDone -and !$stdout.IsFaulted) { $text = $stdout.Result }
-        return @{ Started = $true; Code = $process.ExitCode; Text = $text }
-    } catch {
-        if ($started) { Stop-NativeTree $process $Cleanup }
-        return @{ Started = $started; StartError = 0; Code = $null; Text = '' }
     } finally {
-        # The job retains descendants even if their parent has already exited.
-        if ($null -ne $job) { $job.Dispose() }
-        $process.Dispose()
+        $needsStop = $result.Started -and ($result.TimedOut -or $result.Error -or ($null -ne $stdout -and $stdout.Error) -or ($null -ne $stderr -and $stderr.Error))
+        if ($needsStop) {
+            $remaining = [Math]::Max(0, $Timeout - [int]$clock.ElapsedMilliseconds)
+            try { Stop-NativeTree $process $Cleanup ([Math]::Min(2000, [Math]::Max(0, $remaining - 500))) } catch {}
+        }
+        if ($null -ne $job) {
+            try { if ($cleanExit) { $job.ClearKillOnClose() } } catch {}
+            finally { try { $job.Dispose() } catch {} }
+        }
+        if ($needsStop) {
+            # Once the Job is closed, allow EOF processing within the same budget.
+            $remaining = [Math]::Max(0, $Timeout - [int]$clock.ElapsedMilliseconds)
+            Wait-NativeRead $stdout $stderr ([Math]::Min(500, $remaining))
+        }
+        if ($null -ne $stdout) { $result.Text = $stdout.Text.ToString() }
+        if ($null -ne $stderr) {
+            $result.Stderr = $stderr.Text.ToString()
+            while ([Text.Encoding]::UTF8.GetByteCount($result.Stderr) -gt 4096) { $result.Stderr = $result.Stderr.Substring(0, $result.Stderr.Length - 1) }
+        }
+        if ($null -ne $stdout -and $null -ne $stderr) {
+            $result.ReadDone = $stdout.Done -and $stderr.Done -and !$stdout.Error -and !$stderr.Error
+            if (!$result.Error -and ($stdout.Error -or $stderr.Error)) {
+                $result.Stage = 'drain'
+                if ($stdout.Error) { $result.Error = $stdout.Error } else { $result.Error = $stderr.Error }
+            }
+        }
+        try { $process.Dispose() } catch {}
     }
+    return $result
 }
 
 function Probe-Network {
@@ -518,7 +608,7 @@ function Start-Probes {
     # Start network and local providers together. Both share a single deadline.
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $workers = @()
-    $names = @('Initialize-NativeJob', 'Stop-NativeTree', 'Invoke-Native', 'Probe-Network', 'Complete-Network', 'Probe', 'Resolve-SandboxUser', 'Probe-Managed', 'Probe-Wsl', 'Get-Tier')
+    $names = @('Native-Error', 'Test-NativeStage', 'New-NativeRead', 'Update-NativeRead', 'Wait-NativeRead', 'Initialize-NativeJob', 'Stop-NativeTree', 'Invoke-Native', 'Probe-Network', 'Complete-Network', 'Probe', 'Resolve-SandboxUser', 'Probe-Managed', 'Probe-Wsl', 'Get-Tier')
     $body = 'param($Facts, $Rules, $Endpoints, $MozillaRoots, $MozillaKeyIds)' + "`nSet-StrictMode -Version 2`n" + '$ErrorActionPreference = ''Stop''; $ProgressPreference = ''SilentlyContinue''' + "`n"
     foreach ($name in $names) {
         $body += 'function ' + $name + ' {' + (Get-Item "Function:\$name").Definition + "`n}`n"

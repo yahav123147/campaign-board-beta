@@ -4,19 +4,31 @@ import crypto from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { execFile } from "node:child_process";
+import os from "node:os";
+import { execFile, spawn } from "node:child_process";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { createGzip, constants as zlibConstants } from "node:zlib";
 import { verifyCheckFiles } from "./build-check-files.mjs";
 
+import { writeClientZip } from "./client-zip.mjs";
+
 const execFileAsync = promisify(execFile);
 const scriptPath = fileURLToPath(import.meta.url);
 const scriptDir = path.dirname(scriptPath);
 const defaultRoot = path.resolve(scriptDir, "..");
 const gitExecutable = process.platform === "win32" ? "git" : "/usr/bin/git";
-const tarExecutable = process.platform === "win32" ? "tar" : "/usr/bin/tar";
+const tarExecutable = process.platform === "win32"
+  ? path.win32.join(process.env.SystemRoot, "System32", "tar.exe") : "/usr/bin/tar";
+// bsdtar and GNU tar escape non-ASCII names in a listing under the C locale
+// (a launchd job or a bare CI shell has no LANG), and the escaped form then
+// fails the path check. The archive bytes come from git and never depend on
+// the locale; only the listing and extraction get a UTF-8 one.
+const TAR_ENV = Object.freeze({
+  ...process.env,
+  LC_ALL: process.platform === "darwin" ? "en_US.UTF-8" : "C.UTF-8",
+});
 
 const ARCHIVE_PREFIX = "campaign-council/";
 const MAX_GIT_OUTPUT_BYTES = 16 * 1024 * 1024;
@@ -309,6 +321,7 @@ export function validateArchiveEntries(entries) {
 }
 
 export function validateGitTree(rawTree) {
+  const prefixes = new Map();
   for (const record of rawTree.split("\0")) {
     if (!record) continue;
     const match = record.match(/^([0-9]{6}) ([a-z]+) ([0-9a-f]+)\t([\s\S]+)$/);
@@ -316,6 +329,22 @@ export function validateGitTree(rawTree) {
     const [, mode, type, , filename] = match;
     if (type !== "blob" || (mode !== "100644" && mode !== "100755")) {
       throw new Error(`Client packaging does not allow symlinks or submodules: ${filename}`);
+    }
+    const segments = filename.split("/");
+    if (segments[0].toLowerCase() === "manifest.sha256") {
+      throw new Error("MANIFEST.sha256 namespace is reserved for the generated ZIP manifest.");
+    }
+    if (segments.some((segment) => /[:*?"<>|]/.test(segment) || /[. ]$/.test(segment)
+        || /^(con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³]) *(?:\.|$)/i.test(segment))) {
+      throw new Error(`Client packaging does not allow non-portable filenames: ${filename}`);
+    }
+    for (let length = 1; length <= segments.length; length++) {
+      const prefix = segments.slice(0, length).join("/");
+      const key = prefix.normalize("NFC").toLowerCase();
+      if (prefixes.has(key) && prefixes.get(key) !== prefix) {
+        throw new Error(`Client packaging filename collision: ${prefix}`);
+      }
+      prefixes.set(key, prefix);
     }
     if (filename.includes("\\") || /[\0-\x1f\x7f]/.test(filename)) {
       throw new Error(`Client packaging does not allow non-portable filenames: ${filename}`);
@@ -326,6 +355,7 @@ export function validateGitTree(rawTree) {
 function clientTextFile(filename) {
   const basename = path.basename(filename);
   return basename === ".env.example"
+    || basename === ".nvmrc"
     || basename === ".gitattributes"
     || basename === ".gitignore"
     || CLIENT_TEXT_EXTENSIONS.has(path.extname(basename).toLowerCase());
@@ -456,12 +486,188 @@ async function assertSafeReplaceTarget(target) {
   }
 }
 
-async function git(root, args) {
-  return execFileAsync(gitExecutable, args, {
+async function git(root, args, options = {}) {
+  // Worktree status must use the checkout's own clean/line-ending settings.
+  return execFileAsync(gitExecutable, ["--no-replace-objects", ...args], {
     cwd: root,
     encoding: "utf8",
     maxBuffer: MAX_GIT_OUTPUT_BYTES,
+    env: GIT_ENV,
+    ...options,
   });
+}
+
+const GIT_ENV = Object.freeze({
+  ...Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toUpperCase() !== "GIT_ATTR_SOURCE")),
+});
+const ISOLATED_GIT_ENV = Object.freeze({
+  ...GIT_ENV,
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_CONFIG_GLOBAL: os.devNull,
+  GIT_ATTR_NOSYSTEM: "1",
+});
+const ISOLATED_GIT_CONFIG = Object.freeze([
+  "--no-replace-objects",
+  "-c", "tar.umask=0022",
+  "-c", "attr.tree=HEAD",
+  "-c", `core.attributesFile=${os.devNull}`,
+  "-c", "core.autocrlf=false", "-c", "core.eol=lf",
+]);
+
+/**
+ * Paths the committed .gitattributes removes with export-ignore. Machine
+ * attribute sources are switched off (and a non-empty info/attributes is
+ * refused earlier). attr.tree pins check-attr to HEAD, including directories.
+ */
+async function exportIgnoredPaths(root, names) {
+  if (!names.length) return new Set();
+  const prefixes = (name) => name.split("/").map((_, index, segments) => segments.slice(0, index + 1).join("/"));
+  const paths = [...new Set(names.flatMap(prefixes))];
+  const run = execFileAsync(
+    gitExecutable,
+    [...ISOLATED_GIT_CONFIG, "check-attr", "-z", "--stdin", "export-ignore"],
+    { cwd: root, encoding: "utf8", maxBuffer: MAX_GIT_OUTPUT_BYTES, env: ISOLATED_GIT_ENV },
+  );
+  run.child.stdin.end(paths.join("\0") + "\0");
+  const fields = (await run).stdout.split("\0");
+  const ignored = new Set();
+  for (let index = 0; index + 2 < fields.length; index += 3) {
+    if (fields[index + 1] === "export-ignore" && fields[index + 2] === "set") ignored.add(fields[index]);
+  }
+  return new Set(names.filter((name) => prefixes(name).some((prefix) => ignored.has(prefix))));
+}
+
+async function exportedGitRecords(root, rawTree) {
+  const allRecords = rawTree.split("\0").filter(Boolean).map((record) => {
+    const tab = record.indexOf("\t");
+    return { name: record.slice(tab + 1), oid: record.slice(0, tab).split(" ")[2] };
+  });
+  const ignored = await exportIgnoredPaths(root, allRecords.map(({ name }) => name));
+  return allRecords.filter(({ name }) => !ignored.has(name));
+}
+
+// Host tar may spell Git's NFC PAX names in NFD. Map only for comparison,
+// rejecting aliases (including directory prefixes) before accepting any bytes.
+function normalizedPaths(names) {
+  const paths = new Map();
+  const prefixes = new Map();
+  for (const name of names) {
+    const key = name.normalize("NFC");
+    if (paths.has(key)) throw new Error(`Archive filename collision: ${name}`);
+    paths.set(key, name);
+    const segments = name.replace(/\/$/, "").split("/");
+    for (let length = 1; length <= segments.length; length++) {
+      const prefix = segments.slice(0, length).join("/");
+      const normalized = prefix.normalize("NFC");
+      if (prefixes.has(normalized) && prefixes.get(normalized) !== prefix) {
+        throw new Error(`Archive filename collision: ${prefix}`);
+      }
+      prefixes.set(normalized, prefix);
+    }
+  }
+  return paths;
+}
+
+function compareGitPaths(names, records) {
+  const actual = normalizedPaths(names);
+  const expected = normalizedPaths(records.map(({ name }) => name));
+  if (actual.size !== expected.size || [...expected.keys()].some((name) => !actual.has(name))) {
+    throw new Error("Extracted file set differs from Git tree.");
+  }
+  return actual;
+}
+
+async function extractedGitPaths(contents, records) {
+  const actual = [];
+  async function walk(directory, prefix = "") {
+    for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
+      const name = prefix + entry.name;
+      if (entry.isDirectory()) await walk(path.join(directory, entry.name), name + "/");
+      else if (entry.isFile()) actual.push(name);
+      else throw new Error(`Extracted file differs from Git tree: ${name}`);
+    }
+  }
+  await walk(contents);
+  return compareGitPaths(actual, records);
+}
+
+async function writeVerifiedZip(root, contents, records, rawTree, destination, commit) {
+  const extracted = await extractedGitPaths(contents, records);
+  const objects = new Map(records.map(({ name, oid }) => [name, oid]));
+  // Request and consume one object at a time. There is no aggregate stdout
+  // buffer and only one blob body is held while writing each ZIP entry.
+  const child = spawn(gitExecutable, [...ISOLATED_GIT_CONFIG, "cat-file", "--batch"], {
+    cwd: root, env: ISOLATED_GIT_ENV, stdio: ["pipe", "pipe", "pipe"],
+  });
+  const completed = new Promise((resolve) => {
+    child.once("error", (error) => resolve({ error }));
+    child.once("close", (code) => resolve({ code }));
+  });
+  // Handle pipe errors even if the child exits between object requests.
+  child.stdin.on("error", () => {});
+  let stderr = "";
+  child.stderr.on("data", (chunk) => { stderr = (stderr + chunk.toString()).slice(-65536); });
+  const chunks = child.stdout[Symbol.asyncIterator]();
+  let pending = Buffer.alloc(0);
+  async function refill() {
+    if (pending.length) return;
+    const next = await chunks.next();
+    if (next.done) throw new Error("Truncated Git blob batch.");
+    pending = next.value;
+  }
+  async function readExactly(size) {
+    const data = Buffer.allocUnsafe(size);
+    let offset = 0;
+    while (offset < size) {
+      await refill();
+      const length = Math.min(size - offset, pending.length);
+      pending.copy(data, offset, 0, length);
+      pending = pending.subarray(length);
+      offset += length;
+    }
+    return data;
+  }
+  async function readBlob(name) {
+    const oid = objects.get(name);
+    await new Promise((resolve, reject) => {
+      child.stdin.write(oid + "\n", (error) => error ? reject(error) : resolve());
+    });
+    const header = [];
+    while (header.length < 128) {
+      const byte = (await readExactly(1))[0];
+      if (byte === 10) break;
+      header.push(byte);
+    }
+    const match = Buffer.from(header).toString("ascii").match(/^([0-9a-f]+) blob ([0-9]+)$/);
+    const size = Number(match?.[2]);
+    if (header.length === 128 || match?.[1] !== oid || !Number.isSafeInteger(size)) {
+      throw new Error("Could not read Git blob batch.");
+    }
+    return { size, async read() {
+      const data = await readExactly(size);
+      if ((await readExactly(1))[0] !== 10) throw new Error("Invalid Git blob batch terminator.");
+      const filename = extracted.get(name.normalize("NFC"));
+      if (!(await fs.readFile(path.join(contents, filename))).equals(data)) {
+        throw new Error(`Extracted bytes differ from Git blob: ${name}`);
+      }
+      return data;
+    } };
+  }
+  let finished = false;
+  try {
+    await writeClientZip(destination, readBlob, records.map(({ name }) => ARCHIVE_PREFIX + name), rawTree, commit);
+    child.stdin.end();
+    if (pending.length || !(await chunks.next()).done) throw new Error("Unexpected Git blob batch output.");
+    const result = await completed;
+    if (result.error) throw result.error;
+    if (result.code !== 0) throw new Error(`Git blob batch failed: ${stderr}`);
+    finished = true;
+  } finally {
+    if (!finished) child.kill();
+    child.stdin.destroy();
+    child.stdout.destroy();
+    await completed;
+  }
 }
 
 export async function packageClient(options = {}) {
@@ -491,25 +697,51 @@ export async function packageClient(options = {}) {
     fs.readFile(path.join(root, ".env.example"), "utf8"),
     fs.readFile(path.join(root, "config", "client-profile.example.json"), "utf8").then(JSON.parse),
     git(root, ["rev-parse", "--verify", "HEAD"]),
-    git(root, ["ls-tree", "-r", "-z", "HEAD"]),
+    git(root, ["ls-tree", "-r", "-z", "HEAD"], { encoding: "buffer" }),
   ]);
   const version = validatePackageMetadata(packageJson, packageLock);
   validateInertExamples(exampleEnv, exampleProfile);
-  validateGitTree(treeResult.stdout);
+  // Refuse invalid UTF-8 instead of silently replacing Git filename bytes.
+  const rawTree = new TextDecoder("utf-8", { fatal: true }).decode(treeResult.stdout);
+  validateGitTree(rawTree);
 
+  const { stdout: attributesPath } = await git(root, ["rev-parse", "--git-path", "info/attributes"]);
+  try {
+    if ((await fs.stat(path.resolve(root, attributesPath.trim()))).size !== 0) {
+      throw new Error("Refusing non-empty Git info/attributes.");
+    }
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw error;
+  }
   const commit = headResult.stdout.trim();
   if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit)) {
     throw new Error("Could not resolve a valid Git commit for client packaging.");
   }
 
-  const outputDir = path.join(root, "dist");
-  await ensureRealDirectory(outputDir);
+  const dist = path.join(root, "dist");
+  const outputDir = path.resolve(root, options.outputDir ?? "dist");
+  const relativeOutput = path.relative(dist, outputDir);
+  if ((relativeOutput === ".." || relativeOutput.startsWith(".." + path.sep)) || path.isAbsolute(relativeOutput)) {
+    throw new Error("Client package output must be inside dist.");
+  }
+  await ensureRealDirectory(dist);
+  let directory = dist;
+  for (const segment of relativeOutput.split(path.sep).filter(Boolean)) {
+    directory = path.join(directory, segment);
+    await ensureRealDirectory(directory);
+  }
   const temporaryDir = await fs.mkdtemp(path.join(outputDir, ".package-"));
   await fs.chmod(temporaryDir, 0o700);
 
   const basename = `campaign-council-client-${version}-${commit.slice(0, 12)}`;
   const finalArchive = path.join(outputDir, `${basename}.tar.gz`);
   const finalChecksum = path.join(outputDir, `${basename}.sha256`);
+  const finalZip = path.join(outputDir, `${basename}.zip`);
+  const finalZipChecksum = `${finalZip}.sha256`;
+  const finalInfo = path.join(outputDir, `${basename}.info`);
+  const temporaryInfo = path.join(temporaryDir, `${basename}.info`);
+  const temporaryZip = path.join(temporaryDir, `${basename}.zip`);
+  const temporaryZipChecksum = `${temporaryZip}.sha256`;
   const temporaryArchive = path.join(temporaryDir, `${basename}.tar.gz`);
   const temporaryTar = path.join(temporaryDir, `${basename}.tar`);
   const temporaryChecksum = path.join(temporaryDir, `${basename}.sha256`);
@@ -518,52 +750,78 @@ export async function packageClient(options = {}) {
     await execFileAsync(
       gitExecutable,
       [
+        ...ISOLATED_GIT_CONFIG,
         "archive",
         "--format=tar",
         `--prefix=${ARCHIVE_PREFIX}`,
         `--output=${temporaryTar}`,
         "HEAD",
       ],
-      { cwd: root, encoding: "utf8", maxBuffer: MAX_GIT_OUTPUT_BYTES },
+      { cwd: root, encoding: "utf8", maxBuffer: MAX_GIT_OUTPUT_BYTES, env: ISOLATED_GIT_ENV },
     );
     await fs.chmod(temporaryTar, 0o600);
+    // tar.gz bytes are reproducible only with the same Node build.
+    // The release ceremony compares the stored ZIP, independent of zlib.
     await pipeline(
       createReadStream(temporaryTar),
       createGzip({ level: zlibConstants.Z_BEST_COMPRESSION }),
       createWriteStream(temporaryArchive, { flags: "wx", mode: 0o600 }),
     );
+    const gzipFile = await fs.open(temporaryArchive, "r+");
+    try {
+      await gzipFile.write(Buffer.from("1f8b08000000000002ff", "hex"), 0, 10, 0);
+    } finally {
+      await gzipFile.close();
+    }
+    const tarDigest = await sha256(temporaryTar);
     await fs.unlink(temporaryTar);
 
     const { stdout: listing } = await execFileAsync(
       tarExecutable,
       ["-tzf", temporaryArchive],
-      { cwd: root, encoding: "utf8", maxBuffer: MAX_GIT_OUTPUT_BYTES },
+      { cwd: root, encoding: "utf8", maxBuffer: MAX_GIT_OUTPUT_BYTES, env: TAR_ENV },
     );
     const entries = listing.split(/\r?\n/).filter(Boolean);
     validateArchiveEntries(entries);
+    normalizedPaths(entries);
+    const records = await exportedGitRecords(root, rawTree);
+    validateArchiveEntries(records.map(({ name }) => ARCHIVE_PREFIX + name));
+    compareGitPaths(entries.filter((entry) => !entry.endsWith("/")).map(relativeArchivePath), records);
 
     const extractedDirectory = path.join(temporaryDir, "contents");
     await fs.mkdir(extractedDirectory, { mode: 0o700 });
     await execFileAsync(
       tarExecutable,
       ["-xzf", temporaryArchive, "-C", extractedDirectory],
-      { cwd: root, encoding: "utf8", maxBuffer: MAX_GIT_OUTPUT_BYTES },
+      { cwd: root, encoding: "utf8", maxBuffer: MAX_GIT_OUTPUT_BYTES, env: TAR_ENV },
     );
     await validateClientArchiveContents(path.join(extractedDirectory, "campaign-council"));
 
+    await writeVerifiedZip(root, path.join(extractedDirectory, "campaign-council"), records, rawTree, temporaryZip, commit);
+    await fs.writeFile(temporaryZipChecksum,
+      `${await sha256(temporaryZip)}  ${path.basename(finalZip)}\n`,
+      { encoding: "utf8", mode: 0o600, flag: "wx" });
     const digest = await sha256(temporaryArchive);
     await fs.writeFile(
       temporaryChecksum,
       `${digest}  ${path.basename(finalArchive)}\n`,
       { encoding: "utf8", mode: 0o600, flag: "wx" },
     );
+    await fs.writeFile(temporaryInfo, `# tar ${tarDigest}\n# zlib ${process.versions.zlib}\n`,
+      { encoding: "utf8", mode: 0o600, flag: "wx" });
     await Promise.all([
       assertSafeReplaceTarget(finalArchive),
       assertSafeReplaceTarget(finalChecksum),
+      assertSafeReplaceTarget(finalZip),
+      assertSafeReplaceTarget(finalZipChecksum),
+      assertSafeReplaceTarget(finalInfo),
     ]);
     await fs.rename(temporaryArchive, finalArchive);
     await fs.rename(temporaryChecksum, finalChecksum);
-    return Object.freeze({ archive: finalArchive, checksum: finalChecksum, commit });
+    await fs.rename(temporaryZip, finalZip);
+    await fs.rename(temporaryZipChecksum, finalZipChecksum);
+    await fs.rename(temporaryInfo, finalInfo);
+    return Object.freeze({ archive: finalArchive, checksum: finalChecksum, zip: finalZip, zipChecksum: finalZipChecksum, commit });
   } finally {
     await fs.rm(temporaryDir, { recursive: true, force: true });
   }
@@ -572,7 +830,7 @@ export async function packageClient(options = {}) {
 if (process.argv[1] && path.resolve(process.argv[1]) === scriptPath) {
   try {
     const result = await packageClient();
-    process.stdout.write(`${result.archive}\n${result.checksum}\n`);
+    process.stdout.write(`${result.archive}\n${result.checksum}\n${result.zip}\n${result.zipChecksum}\n`);
   } catch (error) {
     process.stderr.write(`Client packaging failed: ${error instanceof Error ? error.message : String(error)}\n`);
     process.exitCode = 1;

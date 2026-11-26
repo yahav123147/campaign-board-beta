@@ -1,0 +1,16 @@
+# Sites the installation needs over HTTPS. One per line: <host> <platforms>.
+# platforms is "both", "mac" or "windows". The check, the installer and the
+# doctor read this one list. Lines starting with # are comments.
+github.com both
+raw.githubusercontent.com both
+objects.githubusercontent.com both
+release-assets.githubusercontent.com both
+nodejs.org both
+registry.npmjs.org both
+pypi.org both
+files.pythonhosted.org both
+claude.ai both
+api.anthropic.com both
+downloads.claude.ai both
+cdn.playwright.dev both
+playwright.download.prss.microsoft.com both

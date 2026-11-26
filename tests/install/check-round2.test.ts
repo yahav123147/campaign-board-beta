@@ -40,8 +40,9 @@ it("R2.3/4 cmd paths are child environment data and cleanup uses the native help
   expect(source).not.toMatch(/\$info.Arguments = .*\+ \$File/);
   expect(source).toContain("System32\\taskkill.exe");
   expect(source).toMatch(/Invoke-Native[^\n]*taskkill.exe[^\n]*\/T \/F \/PID/);
-  expect(source).toContain("$stdout.Wait(100)");
-  expect(source).toContain("$stderr.Wait(100)");
+  expect(source).not.toMatch(/\$(?:stdout|stderr)\.Wait\(100\)/);
+  expect(source).toContain('[Math]::Min(3000,');
+  expect(source).toContain('$Timeout - [int]$clock.ElapsedMilliseconds');
 });
 
 it("R2.5/6 policy classification and platform survive probe startup failures", async () => {
@@ -66,7 +67,7 @@ it("R2.9 first executable statement handles restricted language with plain outpu
   expect(start).toMatch(/^if \(\$ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage'\)/);
   const guard = start.split("\n}")[0];
   expect(guard).not.toMatch(/::|New-Object|Write-Line|FromBase64String/);
-  expect(guard).toContain("Write-Output '@@board step=check status=fail code=CHECK_RED'");
+  expect(guard).toContain("Write-Output '@@board step=check status=fail code=CHECK_LOCKED'");
   expect(guard).toContain("exit 20");
   const lines = [...guard.matchAll(/Write-Output "(.*)"/g)].map(([, line]) => line.replace(/\$\(\[char\](\d+)\)/g, (_, n) => String.fromCharCode(Number(n))));
   expect(lines).toEqual([`${text['mark.red']} ${text['win.managed.locked']}`, text['verdict.fail']]);
@@ -117,7 +118,7 @@ $Facts['wsl_launch'] = 'policy'; [void](Evaluate)
       await fs.writeFile(file, "[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false\n$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'\n" + await fs.readFile(winFile, 'utf8'));
       const r = await exec(shell, ['-NoProfile', '-File', file]).catch(e => { if (e.code !== 20) throw e; return e; });
       expect(r.stderr).toBe('');
-      expect(r.stdout.replace(/\r/g, '')).toBe(`${text['mark.red']} ${text['win.managed.locked']}\n${text['verdict.fail']}\n@@board step=check status=fail code=CHECK_RED\n`);
+      expect(r.stdout.replace(/\r/g, '')).toBe(`${text['mark.red']} ${text['win.managed.locked']}\n${text['verdict.fail']}\n@@board step=check status=fail code=CHECK_LOCKED\n`);
     });
     it.skipIf(process.platform !== 'win32')(`${shell}: R2.3 literal percent and exclamation paths execute unchanged`, async () => {
       const folder = path.join(await dir(), '%USERNAME% !literal!');

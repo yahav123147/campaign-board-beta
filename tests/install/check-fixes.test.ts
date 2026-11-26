@@ -19,8 +19,8 @@ async function bash(body: string, env = process.env) {
   const source = (await fs.readFile(macFile, "utf8")).split('\nset -f\nif [')[0];
   return exec("/bin/bash", ["-c", `${source}\n${body}`], { env, timeout: 20000 });
 }
-async function ps(shell: string, body: string) {
-  const source = (await fs.readFile(winFile, "utf8")).split('\ntry {\nif ($args.Count')[0];
+async function ps(shell: string, body: string, transform = (source: string) => source) {
+  const source = transform((await fs.readFile(winFile, "utf8")).split('\ntry {\nif ($args.Count')[0]);
   const file = path.join(await dir(), "test.ps1");
   await fs.writeFile(file, `${source}\n${body}\n`);
   return exec(shell, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", file], { timeout: 30000 });
@@ -122,7 +122,7 @@ describe.skipIf(process.platform !== "darwin")("Mac live offline regressions", (
 });
 
 describe.skipIf(powershells.length === 0)("Windows review regressions (requires PowerShell)", { timeout: 30000 }, () => {
-  for (const shell of powershells) {
+  for (const shell of powershells.length ? powershells : ["powershell"]) {
     it(`${shell}: O1 sandbox SID failure uses case-insensitive names, empty stays unknown`, async () => {
       const r = await ps(shell, `foreach ($names in @(@('DOMAIN\\user','domain\\USER'), @('DOMAIN\\sandbox','DOMAIN\\user'), @('DOMAIN\\sandbox',''))) { Write-Line (Resolve-SandboxUser '' '' $names[0] $names[1]) }`);
       expect(r.stdout.replace(/\r/g, "")).toBe("same\ndifferent\n\n");
@@ -176,16 +176,109 @@ $cert.Dispose(); $hash.Dispose()
     });
     it(`${shell}: O3 native stdin EOF and missing executable error classification`, async () => {
       const child = path.join(await dir(), "stdin.ps1");
-      await fs.writeFile(child, 'if ([Console]::In.ReadToEnd() -eq "") { [Console]::Write("EOF") }');
+      const outputChild = path.join(await dir(), "stdout.ps1");
+      await fs.writeFile(child, `
+$inputStream = [Console]::OpenStandardInput()
+$bytes = New-Object IO.MemoryStream
+$inputStream.CopyTo($bytes)
+if ($bytes.Length -eq 0) { [Console]::Write('EOF') }
+else { [Console]::Error.Write('STDIN:' + [BitConverter]::ToString($bytes.ToArray())) }
+`);
+      await fs.writeFile(outputChild, "[Console]::Out.Write('OUT'); [Console]::Out.Flush()");
       const r = await ps(shell, `
 $exe = (Get-Process -Id $PID).Path
-$result = Invoke-Native $exe '-NoProfile -File "${child.replaceAll("'", "''")}"' 5000
-Write-Line $result.Text
-$result = Invoke-Native ($exe + '.missing') '' 1000
-Write-Line ([string]$result.Started)
-Write-Line ([string]($result.StartError -eq 5))
+$child = '${child.replaceAll("'", "''")}'
+$clock = [Diagnostics.Stopwatch]::StartNew()
+$first = Invoke-Native $exe ('-NoProfile -File "' + $child + '"') 5000
+$elapsed = $clock.ElapsedMilliseconds
+$second = Invoke-Native $exe '-NoProfile -File "${outputChild.replaceAll("'", "''")}"' 5000
+$missing = Invoke-Native ($exe + '.missing') '' 1000
+# PS 5.1 wraps native stderr in ErrorRecords. Capture them for diagnostics.
+$ErrorActionPreference = 'Continue'
+$direct = ($null | & $exe -NoProfile -File $child 2>&1 | Out-String)
+$directCode = $LASTEXITCODE
+$ErrorActionPreference = 'Stop'
+Write-Line (ConvertTo-Json -Depth 20 -Compress -InputObject @{
+    First = $first; ElapsedMs = $elapsed; Second = $second; Missing = $missing
+    PSExecutionPolicyPreference = $env:PSExecutionPolicyPreference
+    ExecutionPolicyList = (Get-ExecutionPolicy -List | Out-String)
+    Direct = $direct; DirectCode = $directCode
+    InputEncoding = [Console]::InputEncoding.WebName
+    InputPreambleLength = [Console]::InputEncoding.GetPreamble().Length
+})
 `);
-      expect(r.stdout.replace(/\r/g, "")).toBe("EOF\nFalse\nFalse\n");
+      const diagnostic = `${shell}: ${r.stdout}\nstderr: ${r.stderr}`;
+      console.info(diagnostic);
+      const result = JSON.parse(r.stdout);
+      expect(result.First, diagnostic).toMatchObject({ Started: true, Code: 0, ReadDone: true, Text: "EOF" });
+      expect(result.Second.Text, diagnostic).toBe("OUT");
+      expect(result.Missing, diagnostic).toMatchObject({ Started: false, StartError: 2 });
+    });
+    it(`${shell}: native reads drain past 100 ms and stderr stays within 4 KB`, async () => {
+      const child = path.join(await dir(), "drain.ps1");
+      await fs.writeFile(child, "[Console]::Out.Write('OUT'); [Console]::Error.Write(([string][char]0x00e9) * 5000)");
+      const r = await ps(shell, `
+$result = Invoke-Native (Get-Process -Id $PID).Path '-NoProfile -File "${child.replaceAll("'", "''")}"' 5000
+Write-Line (ConvertTo-Json -Depth 20 -Compress -InputObject $result)
+`, source => source.replace('if ($count -eq 0)', 'if ($count -eq 0) { [Threading.Thread]::Sleep(600) }; if ($count -eq 0)'));
+      const result = JSON.parse(r.stdout);
+      expect(result, r.stdout).toMatchObject({ Started: true, Code: 0, ReadDone: true, Text: 'OUT' });
+      expect(Buffer.byteLength(result.Stderr, 'utf8')).toBeLessThanOrEqual(4096);
+      expect(result.Stderr.length).toBeGreaterThan(0);
+      expect(r.stderr).toBe('');
+    });
+    it(`${shell}: Job Add-Type failure still runs the native child`, async () => {
+      const child = path.join(await dir(), "no-job.ps1");
+      await fs.writeFile(child, "[Console]::Out.Write('OUT')");
+      const r = await ps(shell, `
+$env:OS = 'Windows_NT'
+function Initialize-NativeJob { $script:Attempts++; Start-Sleep -Milliseconds 600; throw 'Job compilation unavailable' }
+$script:Attempts = 0
+$result = Invoke-Native (Get-Process -Id $PID).Path '-NoProfile -File "${child.replaceAll("'", "''")}"' 5000
+$again = Invoke-Native (Get-Process -Id $PID).Path '-NoProfile -File "${child.replaceAll("'", "''")}"' 5000
+Write-Line (ConvertTo-Json -Depth 20 -Compress -InputObject @{ Result=$result; Again=$again; Attempts=$script:Attempts })
+`);
+      expect(JSON.parse(r.stdout), r.stdout).toMatchObject({ Attempts: 1, Result: { Started: true, Code: 0, ReadDone: true, Text: 'OUT', JobUsed: false }, Again: { Code: 0 } });
+      expect(r.stderr).toBe('');
+    });
+    it.each([2500, 8000])(`${shell}: unfinished reads respect the shared budget and 3 s cap (%s ms)`, async timeout => {
+      const child = path.join(await dir(), "held-pipe.ps1");
+      await fs.writeFile(child, "[Console]::Out.Write('OUT')");
+      const r = await ps(shell, `
+# Simulate a held stderr pipe after a real child has exited. The existing R2.4
+# tests exercise actual descendant cleanup on Windows.
+$env:OS = ''
+$script:Stopped = $false
+function Stop-NativeTree { $script:Stopped = $true }
+$clock = [Diagnostics.Stopwatch]::StartNew()
+$result = Invoke-Native (Get-Process -Id $PID).Path '-NoProfile -File "${child.replaceAll("'", "''")}"' ${timeout}
+Write-Line (ConvertTo-Json -Depth 20 -Compress -InputObject @{ Result = $result; Stopped = $script:Stopped; ElapsedMs = $clock.ElapsedMilliseconds })
+`, source => source.replace('$stderr = New-NativeRead $process.StandardError.BaseStream 4096', "$stderr = New-NativeRead $process.StandardError.BaseStream 4096; $stderr.Pending = (New-Object 'Threading.Tasks.TaskCompletionSource[int]').Task"));
+      const diagnostic = JSON.parse(r.stdout);
+      expect(diagnostic, r.stdout).toMatchObject({ Result: { Started: true, Code: 0, ReadDone: false, Text: 'OUT' }, Stopped: true });
+      expect(diagnostic.ElapsedMs, r.stdout).toBeGreaterThanOrEqual(timeout === 2500 ? 2400 : 2900);
+      expect(diagnostic.ElapsedMs, r.stdout).toBeLessThan(timeout === 2500 ? 3600 : 6000);
+    });
+    it(`${shell}: clean native exit clears kill-on-close before Job disposal`, async () => {
+      const child = path.join(await dir(), "clean.ps1");
+      await fs.writeFile(child, "[Console]::Out.Write('OUT')");
+      const r = await ps(shell, `
+Add-Type -TypeDefinition @'
+using System;
+public sealed class BoardNativeJob : IDisposable {
+    public static string Events = "";
+    public void Assign(IntPtr process) { Events += "assign,"; }
+    public void ClearKillOnClose() { Events += "clear,"; }
+    public void Dispose() { Events += "dispose"; }
+}
+'@
+$env:OS = 'Windows_NT'
+$result = Invoke-Native (Get-Process -Id $PID).Path '-NoProfile -File "${child.replaceAll("'", "''")}"' 5000
+Write-Line (ConvertTo-Json -Depth 20 -Compress -InputObject @{ Result = $result; Events = [BoardNativeJob]::Events })
+`);
+      expect(JSON.parse(r.stdout), r.stdout).toMatchObject({
+        Result: { Started: true, Code: 0, ReadDone: true, Text: 'OUT' }, Events: 'assign,clear,dispose',
+      });
     });
     it(`${shell}: O3 32-bit selects Sysnative and missing paths never launch`, async () => {
       const r = await ps(shell, `
@@ -255,11 +348,14 @@ it("O2/O3/O7/O8/O10/O16 generated contracts and manual CI", async () => {
   expect(win).toContain("powershell.exe -NoProfile -ExecutionPolicy Bypass -File <path to this file>");
   expect(win).toContain("$MozillaKeyIds");
   expect(win).toContain("X509SubjectKeyIdentifierExtension");
-  expect(win).toContain("RedirectStandardInput = $true"); expect(win).toContain("$process.StandardInput.Close()");
+  expect(win).toContain("RedirectStandardInput = $true"); expect(win).toContain("$process.StandardInput.BaseStream.Close()");
   expect(win).toContain("NativeErrorCode"); expect(win).toContain("Sysnative\\wsl.exe");
   expect(win).toContain("$ProgressPreference = 'SilentlyContinue'");
   expect(win).toContain("[Console]::OutputEncoding = $originalOutputEncoding");
   expect(win).toMatch(/'--version' 10000/); expect(win).toMatch(/'auth status --json' 10000/);
   const workflow = await fs.readFile(".github/workflows/check-files.yml", "utf8");
   for (const value of ["windows-latest", "ubuntu-24.04", "macos-15", "shell: powershell", "shell: pwsh", "CAMPAIGN_BOARD_REQUIRE_POWERSHELL", "workflow_dispatch", "contents: read"]) expect(workflow).toContain(value);
+  expect(workflow).toMatch(/- run: npm ci\n\s+id: install\n\s+shell: pwsh/);
+  expect(workflow).toContain("if: ${{ !cancelled() && steps.install.outcome == 'success' }}");
+  expect(workflow.match(/^on:\n([\s\S]*?)\n\S/m)?.[1].trim()).toBe('workflow_dispatch:');
 });

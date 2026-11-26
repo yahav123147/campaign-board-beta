@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "mac": {
+    "minVersion": "13.5",
+    "minFreeDiskGB": 15,
+    "chips": ["arm64", "x86_64"]
+  },
+  "windows": {
+    "minBuild": 22000,
+    "architectures": ["x64"],
+    "minFreeDiskGB": 25
+  },
+  "memory": {
+    "minGB": 8,
+    "recommendedGB": 16,
+    "toleranceGB": 0.5
+  },
+  "claude": {
+    "minVersion": "2.1.0",
+    "requiredSubscriptionType": "max"
+  },
+  "ciRunner": {
+    "variable": "CAMPAIGN_BOARD_CI_RUNNER",
+    "requiresRunnerEnvironment": "github-hosted",
+    "softens": ["windows-version", "memory", "disk"]
+  }
+}

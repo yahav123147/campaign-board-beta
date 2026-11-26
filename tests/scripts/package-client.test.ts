@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   archiveEntryViolation,
   packageClient,
@@ -15,7 +15,7 @@ import {
 const execFileAsync = promisify(execFile);
 const temporaryRoots: string[] = [];
 
-async function write(root: string, relative: string, contents: string) {
+async function write(root: string, relative: string, contents: string | Buffer) {
   const target = path.join(root, relative);
   await fs.mkdir(path.dirname(target), { recursive: true });
   await fs.writeFile(target, contents);
@@ -134,7 +134,9 @@ async function createRepository() {
     await write(root, required, "fixture\n");
   }
   await fs.cp(path.resolve("install"), path.join(root, "install"), { recursive: true });
-  await execFileAsync("git", ["init", "-q"], { cwd: root });
+  await execFileAsync("git", ["init", "-q", "--object-format=sha1"], { cwd: root });
+  await execFileAsync("git", ["config", "core.autocrlf", "false"], { cwd: root });
+  await execFileAsync("git", ["config", "commit.gpgsign", "false"], { cwd: root });
   await execFileAsync("git", ["add", "."], { cwd: root });
   await execFileAsync("git", [
     "-c", "user.name=Package Test",
@@ -200,6 +202,10 @@ describe("client archive path policy", () => {
 
 import { createHash } from "node:crypto";
 import { clientContentViolation, privateTermViolation } from "@/scripts/package-client.mjs";
+
+// Every packaging run now also regenerates and verifies the check files; the
+// default 5 s is too short on a loaded machine.
+vi.setConfig({ testTimeout: 30_000 });
 
 describe("private term hashes", () => {
   // Synthetic terms only: this file ships to clients, so the real private
@@ -284,6 +290,17 @@ describe("packageClient", () => {
     expect(listing).toContain("campaign-council/app/api/runs/route.ts");
     const checksum = await fs.readFile(result.checksum, "utf8");
     expect(checksum).toMatch(new RegExp(`^[0-9a-f]{64}  ${path.basename(result.archive)}\\n$`));
+    expect(await fs.readFile(result.checksum.replace(/\.sha256$/, '.info'), 'utf8'))
+      .toMatch(/^# tar [0-9a-f]{64}\n# zlib .+\n$/);
+    for (const [command, args] of [['sha256sum', ['-c', '--strict']], ['shasum', ['-a', '256', '-c']]] as const) {
+      for (const file of [result.checksum, result.zipChecksum]) {
+        try {
+          await execFileAsync(command, [...args, path.basename(file)], { cwd: path.dirname(file) });
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        }
+      }
+    }
 
     const repeated = await packageClient({ root });
     expect(await fs.readFile(repeated.checksum, "utf8")).toBe(checksum);
@@ -314,4 +331,355 @@ describe("packageClient", () => {
     await fs.symlink(outside, path.join(linkedRoot, "dist"));
     await expect(packageClient({ root: linkedRoot })).rejects.toThrow(/real directory/);
   });
+});
+
+it("produces canonical gzip and ZIP bytes across process settings and commits", async () => {
+  const root = await createRepository();
+  await write(root, "empty.txt", "");
+  await write(root, "שלום.txt", "portable content\n".repeat(100));
+  await write(root, 'x'.repeat(96) + 'é.txt', 'long NFC path\n');
+  await write(root, 'y'.repeat(96) + 'e\u0301.txt', 'long NFD path\n');
+  await write(root, 'é/' + 'z'.repeat(96) + '.txt', 'nested NFC path\n');
+  await execFileAsync("git", ["add", "."], { cwd: root });
+  await fs.chmod(path.join(root, "setup.sh"), 0o755);
+  await execFileAsync("git", ["update-index", "--chmod=+x", "setup.sh"], { cwd: root });
+  const commit = () => execFileAsync("git", ["-c", "user.name=Package Test", "-c", "user.email=package-test@localhost", "commit", "-qam", "portable fixture"], { cwd: root });
+  await commit();
+  const first = await packageClient({ root });
+  const tar = await fs.readFile(first.archive);
+  expect(tar.subarray(0, 10).toString("hex")).toBe("1f8b08000000000002ff");
+  const { gunzipSync } = await import("node:zlib");
+  const archived = await execFileAsync("git", ["-c", "tar.umask=0022", "archive", "--format=tar", "--prefix=campaign-council/", "HEAD"], { cwd: root, encoding: "buffer" });
+  expect(gunzipSync(tar)).toEqual(archived.stdout);
+  const zip = await fs.readFile(first.zip);
+  expect(await fs.readFile(first.zipChecksum, "utf8")).toBe(`${createHash("sha256").update(zip).digest("hex")}  ${path.basename(first.zip)}\n`);
+  const second = await packageClient({ root });
+  expect(await fs.readFile(second.archive)).toEqual(tar);
+  expect(await fs.readFile(second.zip)).toEqual(zip);
+  const { pathToFileURL } = await import("node:url");
+  const moduleUrl = pathToFileURL(path.resolve("scripts/package-client.mjs")).href;
+  const child = await execFileAsync(process.execPath, ["--input-type=module", "-e", `
+    import { packageClient } from ${JSON.stringify(moduleUrl)};
+    process.umask(0o077);
+    console.log(JSON.stringify(await packageClient({ root: process.argv[1], outputDir: 'dist/other' })));
+  `, root], { env: { ...process.env, TZ: "Pacific/Honolulu" } });
+  const smokeSource = (await fs.readFile("scripts/ci-package-smoke.mjs", "utf8"))
+    .split("const temporary =")[0]
+    .replace('"./package-client.mjs"', JSON.stringify(moduleUrl))
+    .replace("await packageClient()", "await packageClient({ root: process.argv[1] })");
+  await execFileAsync(process.execPath, ["--input-type=module", "-e", smokeSource, root]);
+  const third = JSON.parse(child.stdout);
+  expect(path.dirname(third.zip)).toBe(path.join(root, "dist/other"));
+  expect(await fs.readFile(third.archive)).toEqual(tar);
+  expect(await fs.readFile(third.zip)).toEqual(zip);
+  await execFileAsync("python3", ["-I", "-c", `
+import zipfile, hashlib, subprocess, sys, tarfile
+with zipfile.ZipFile(sys.argv[1]) as z, tarfile.open(sys.argv[2]) as t:
+    assert z.testzip() is None
+    names = z.namelist()
+    assert 'campaign-council/' + 'x' * 96 + 'é.txt' in names
+    assert 'campaign-council/שלום.txt' in names
+    assert names[:-1] == sorted(names[:-1], key=lambda n: n.encode('utf-8'))
+    assert names[-1] == 'campaign-council/MANIFEST.sha256'
+    files = {m.name: t.extractfile(m).read() for m in t.getmembers() if m.isfile()}
+    manifest_name = 'campaign-council/MANIFEST.sha256'
+    assert set(names) == set(files) | {manifest_name}
+    manifest = '# commit ' + sys.argv[4] + '\\n'
+    methods = set()
+    for info in z.infolist():
+        assert not info.is_dir()
+        assert info.date_time == (1980, 1, 1, 0, 0, 0)
+        assert info.create_system == 3 and info.extract_version == 20
+        assert not info.extra and not info.comment
+        assert info.flag_bits == (0 if info.filename.isascii() else 2048)
+        methods.add(info.compress_type)
+        relative = info.filename.removeprefix('campaign-council/')
+        mode = 0o100755 if relative == 'setup.sh' else 0o100644
+        assert info.external_attr == mode << 16
+        if info.filename == manifest_name: continue
+        data = z.read(info)
+        assert data == files[info.filename]
+        assert data == subprocess.check_output(['git', 'show', 'HEAD:' + relative], cwd=sys.argv[3])
+        manifest += hashlib.sha256(data).hexdigest() + '  ' + relative + '\\n'
+    assert methods == {0}
+    assert z.read(manifest_name).decode() == manifest
+`, first.zip, first.archive, root, first.commit]);
+  await write(root, "README.md", "# Changed commit\n");
+  await commit();
+  const changed = await packageClient({ root });
+  expect(await fs.readFile(changed.archive)).not.toEqual(tar);
+  expect(await fs.readFile(changed.zip)).not.toEqual(zip);
+}, 30_000);
+
+it("refuses unsafe ZIP outputs and output directories", async () => {
+  const root = await createRepository();
+  await expect(packageClient({ root, outputDir: "../outside" })).rejects.toThrow(/inside dist/);
+  const packaged = await packageClient({ root });
+  await fs.unlink(packaged.zip);
+  await fs.symlink(path.join(root, "README.md"), packaged.zip);
+  await expect(packageClient({ root })).rejects.toThrow(/non-regular package output/);
+  expect(await fs.readFile(path.join(root, "README.md"), "utf8")).toBe("# Client package\n");
+  await fs.unlink(packaged.zip);
+  await fs.unlink(packaged.zipChecksum);
+  await fs.symlink(path.join(root, "README.md"), packaged.zipChecksum);
+  await expect(packageClient({ root })).rejects.toThrow(/non-regular package output/);
+  await fs.unlink(packaged.zipChecksum);
+  const info = packaged.checksum.replace(/\.sha256$/, '.info');
+  await fs.unlink(info);
+  await fs.symlink(path.join(root, 'README.md'), info);
+  await expect(packageClient({ root })).rejects.toThrow(/non-regular package output/);
+  await fs.symlink(root, path.join(root, "dist/linked"));
+  await expect(packageClient({ root, outputDir: "dist/linked/output" })).rejects.toThrow(/real directory/);
+}, 30_000);
+
+it("rejects ZIP64 inputs before reading their contents", async () => {
+  const { writeClientZip } = await import("@/scripts/client-zip.mjs");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "campaign-client-limits-"));
+  temporaryRoots.push(root);
+  const readLargeBlob = async () => ({ size: 0x100000000, read: () => { throw new Error('Must not read ZIP64 content'); } });
+  await expect(writeClientZip(path.join(root, "out.zip"), readLargeBlob,
+    ["campaign-council/large.png"], "100644 blob abc\tlarge.png\0", "a".repeat(40)))
+    .rejects.toThrow(/ZIP64/);
+  await expect(writeClientZip(path.join(root, "out.zip"), readLargeBlob,
+    Array.from({ length: 65534 }, (_, i) => `campaign-council/${i}.txt`), "", "a".repeat(40)))
+    .rejects.toThrow(/65535 entries/);
+});
+
+const fixedEnv = { ...process.env, GIT_AUTHOR_DATE: "2000-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2000-01-01T00:00:00Z",
+  GIT_AUTHOR_NAME: "Package Test", GIT_COMMITTER_NAME: "Package Test",
+  GIT_AUTHOR_EMAIL: "package-test@localhost", GIT_COMMITTER_EMAIL: "package-test@localhost" };
+const commitFixture = (root: string) => execFileAsync("git", ["-c", "commit.gpgsign=false", "commit", "-qam", "fixture"], { cwd: root, env: fixedEnv });
+
+it("golden-hash fixture is portable across native platforms", async () => {
+  const root = await createRepository();
+  // A frozen copy of the install sources keeps these hashes independent of
+  // later message or rule edits; refresh it only when the check generator's
+  // output format changes (then update both hashes below).
+  await fs.rm(path.join(root, "install"), { recursive: true, force: true });
+  await fs.cp(path.resolve("tests/fixtures/golden-install"), path.join(root, "install"), { recursive: true });
+  await execFileAsync("git", ["config", "core.autocrlf", "true"], { cwd: root });
+  await write(root, "שלום.txt", "portable content\n$Id$\n");
+  await execFileAsync("git", ["add", "."], { cwd: root });
+  // Rebuild a parentless commit with fixed metadata, independent of the initial fixture date.
+  const { stdout: tree } = await execFileAsync("git", ["write-tree"], { cwd: root });
+  const { stdout: commit } = await execFileAsync("git", ["commit-tree", tree.trim(), "-m", "golden fixture"], { cwd: root, env: fixedEnv });
+  await execFileAsync("git", ["update-ref", "HEAD", commit.trim()], { cwd: root });
+  const result = await packageClient({ root });
+  const { gunzipSync } = await import("node:zlib");
+  const digest = (data: Buffer) => createHash("sha256").update(data).digest("hex");
+  expect(digest(await fs.readFile(result.zip))).toBe("11f668e7643b62847af131ffcfb562ee32332c6d4dde37ffbaa49a8e1d18b674");
+  const tarHash = digest(gunzipSync(await fs.readFile(result.archive)));
+  expect(tarHash).toBe("201c3656a0469bc173847555f0a0cadf395aece0d90bb6dd7f3e022c384427b9");
+  expect(await fs.readFile(result.checksum.replace(/\.sha256$/, '.info'), 'utf8'))
+    .toBe(`# tar ${tarHash}\n# zlib ${process.versions.zlib}\n`);
+  try { await execFileAsync("unzip", ["-tq", result.zip]); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  if (process.env.PACKAGE_REPRO_ZIP) await fs.copyFile(result.zip, process.env.PACKAGE_REPRO_ZIP);
+});
+
+it.each(['bad:name.txt', 'bad*.txt', 'bad?.txt', 'bad".txt', 'bad<.txt', 'bad>.txt', 'bad|.txt', 'folder./x.txt', 'folder /x.txt',
+  'COM¹.txt', 'LPT².md', 'COM³.txt', 'LPT¹.txt', 'LPT³.txt', 'CONIN$', 'CONOUT$.txt', 'CON .txt', 'CON  .txt', 'folder/COM¹/x.txt',
+  ...['CON', 'PRN', 'AUX', 'NUL', ...Array.from({length: 9}, (_, i) => `COM${i+1}`), ...Array.from({length: 9}, (_, i) => `LPT${i+1}`)].flatMap(n => [n, n.toLowerCase()+'.txt']),
+  'MANIFEST.sha256', 'manifest.SHA256/x'])('refuses non-portable tree name %s', name => {
+  expect(() => validateGitTree(`100644 blob abc\t${name}\0`)).toThrow(/non-portable|reserved/);
+});
+it.each([['A/x.txt', 'a/y.txt'], ['A.txt', 'a.txt'], ['é/x.txt', 'e\u0301/y.txt'], ['A', 'a/x.txt']])('refuses normalized prefix collisions %s %s', (a, b) => {
+  expect(() => validateGitTree(`100644 blob abc\t${a}\0` + `100644 blob def\t${b}\0`)).toThrow(/collision/);
+});
+it.each(['MANIFEST.sha256', 'manifest.SHA256/x'])('refuses committed manifest namespace %s', async name => {
+  const root = await createRepository();
+  await write(root, name, 'fixture\n');
+  await execFileAsync('git', ['add', '.'], {cwd: root});
+  await commitFixture(root);
+  await expect(packageClient({root})).rejects.toThrow(/reserved/);
+});
+it('isolates conflicting archive config and global attributes, rejects info attributes', async () => {
+  const root = await createRepository();
+  await write(root, 'identity.txt', '$Id$\n');
+  await execFileAsync('git', ['add', '.'], {cwd: root});
+  await commitFixture(root);
+  const first = await packageClient({root});
+  const bytes = await fs.readFile(first.zip);
+  const tar = await fs.readFile(first.archive);
+  await execFileAsync('git', ['config', 'tar.umask', '077'], {cwd: root});
+  const attrs = path.join(root, '.git', 'global-attributes');
+  await fs.writeFile(attrs, 'README.md export-ignore\n*.txt ident\n');
+  await execFileAsync('git', ['config', 'core.attributesFile', attrs], {cwd: root});
+  const globalConfig = path.join(root, '.git', 'global-config');
+  await execFileAsync('git', ['config', '--file', globalConfig, 'core.attributesFile', attrs]);
+  const { pathToFileURL } = await import('node:url');
+  const moduleUrl = pathToFileURL(path.resolve('scripts/package-client.mjs')).href;
+  const child = await execFileAsync(process.execPath, ['--input-type=module', '-e', `
+    import { packageClient } from ${JSON.stringify(moduleUrl)};
+    console.log(JSON.stringify(await packageClient({root: process.argv[1], outputDir: 'dist/..cache'})));
+  `, root], {env: {...process.env, GIT_CONFIG_GLOBAL: globalConfig}});
+  const next = JSON.parse(child.stdout);
+  expect(await fs.readFile(next.zip)).toEqual(bytes);
+  expect(await fs.readFile(next.archive)).toEqual(tar);
+  await fs.writeFile(path.join(root, '.git', 'info', 'attributes'), '# local override\n');
+  await expect(packageClient({root})).rejects.toThrow(/info.*attributes/);
+}, 30_000);
+it('honors a committed export-ignore and leaves the file out of both outputs', async () => {
+  const root = await createRepository();
+  await write(root, 'private-notes.txt', 'planning only\n');
+  await write(root, '.gitattributes', '/private-notes.txt export-ignore\n');
+  await execFileAsync('git', ['add', '.'], {cwd: root});
+  await commitFixture(root);
+  const result = await packageClient({root});
+  const {stdout: tarList} = await execFileAsync('tar', ['-tzf', result.archive]);
+  expect(tarList).not.toContain('private-notes.txt');
+  const {stdout: zipList} = await execFileAsync('python3', ['-I', '-c', 'import sys, zipfile; print("\\n".join(zipfile.ZipFile(sys.argv[1]).namelist()))', result.zip]);
+  expect(zipList).toContain('campaign-council/.gitattributes');
+  expect(zipList).not.toContain('private-notes.txt');
+}, 30_000);
+it.each(['export-subst', 'ident'])('refuses archive transformations from %s', async attribute => {
+  const root = await createRepository();
+  await write(root, 'extra.txt', '$Format:%H$\n$Id: expanded $\n');
+  await write(root, '.gitattributes', `extra.txt ${attribute}\n`);
+  await execFileAsync('git', ['add', '.'], {cwd: root});
+  await commitFixture(root);
+  await expect(packageClient({root})).rejects.toThrow(/Git tree|Git blob/);
+});
+
+it('allows filter=changed without a configured driver', async () => {
+  const root = await createRepository();
+  await write(root, 'extra.txt', 'a portable value\n');
+  await write(root, '.gitattributes', 'extra.txt filter=changed\n');
+  await execFileAsync('git', ['add', '.'], { cwd: root });
+  await commitFixture(root);
+  await expect(packageClient({ root })).resolves.toHaveProperty('zip');
+});
+
+it('refuses filter=changed when its configured smudge driver changes Git blob bytes', async () => {
+  const root = await createRepository();
+  await write(root, 'extra.txt', 'a portable value\n');
+  await write(root, '.gitattributes', 'extra.txt filter=changed\n');
+  await execFileAsync('git', ['add', '.'], { cwd: root });
+  await commitFixture(root);
+  await execFileAsync('git', ['config', 'filter.changed.smudge', 'sed s/a/Q/g'], { cwd: root });
+  await expect(packageClient({ root })).rejects.toThrow(/Git blob/);
+});
+
+it('ignores blob replacements in both outputs and verifies the real Git blob', async () => {
+  const root = await createRepository();
+  const first = await packageClient({ root });
+  const tar = await fs.readFile(first.archive);
+  const zip = await fs.readFile(first.zip);
+  const { stdout: oid } = await execFileAsync('git', ['rev-parse', 'HEAD:README.md'], { cwd: root });
+  const replacement = path.join(root, '.git', 'replacement.txt');
+  await fs.writeFile(replacement, 'replacement content\n');
+  const { stdout: replaced } = await execFileAsync('git', ['hash-object', '-w', replacement], { cwd: root });
+  await execFileAsync('git', ['replace', oid.trim(), replaced.trim()], { cwd: root });
+  expect((await execFileAsync('git', ['show', 'HEAD:README.md'], { cwd: root })).stdout).toBe('replacement content\n');
+  const second = await packageClient({ root });
+  expect(await fs.readFile(second.archive)).toEqual(tar);
+  expect(await fs.readFile(second.zip)).toEqual(zip);
+  await execFileAsync('python3', ['-I', '-c', `
+import subprocess, sys, tarfile, zipfile
+real = subprocess.check_output(['git', '--no-replace-objects', 'cat-file', 'blob', sys.argv[4]], cwd=sys.argv[3])
+with tarfile.open(sys.argv[1]) as t, zipfile.ZipFile(sys.argv[2]) as z:
+    assert t.extractfile('campaign-council/README.md').read() == real
+    assert z.read('campaign-council/README.md') == real
+`, second.archive, second.zip, root, oid.trim()]);
+}, 30_000);
+
+it('export-ignore on a committed directory excludes every descendant', async () => {
+  const root = await createRepository();
+  await write(root, 'docs/example.md', 'internal planning\n');
+  await write(root, 'docs/a/b.md', 'nested planning\n');
+  await write(root, '.gitattributes', '/docs export-ignore\n');
+  await execFileAsync('git', ['add', '.'], { cwd: root });
+  await commitFixture(root);
+  const result = await packageClient({ root });
+  await execFileAsync('python3', ['-I', '-c', `
+import sys, tarfile, zipfile
+with tarfile.open(sys.argv[1]) as t, zipfile.ZipFile(sys.argv[2]) as z:
+    assert not any(n.startswith('campaign-council/docs') for n in t.getnames() + z.namelist())
+    assert b'docs/' not in z.read('campaign-council/MANIFEST.sha256')
+`, result.archive, result.zip]);
+});
+
+it('reads committed attributes despite GIT_ATTR_SOURCE and attr.tree overrides', async () => {
+  const root = await createRepository();
+  await write(root, 'private-notes.txt', 'planning only\n');
+  await write(root, '.gitattributes', '/README.md export-ignore\n');
+  await execFileAsync('git', ['add', '.'], { cwd: root });
+  await commitFixture(root);
+  const { stdout: oldCommit } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: root });
+  await write(root, '.gitattributes', '/private-notes.txt export-ignore\n');
+  await commitFixture(root);
+  const first = await packageClient({ root });
+  const tar = await fs.readFile(first.archive);
+  const zip = await fs.readFile(first.zip);
+  await execFileAsync('git', ['config', 'attr.tree', oldCommit.trim()], { cwd: root });
+  const { pathToFileURL } = await import('node:url');
+  const moduleUrl = pathToFileURL(path.resolve('scripts/package-client.mjs')).href;
+  const child = await execFileAsync(process.execPath, ['--input-type=module', '-e', `
+    import { packageClient } from ${JSON.stringify(moduleUrl)};
+    console.log(JSON.stringify(await packageClient({ root: process.argv[1] })));
+  `, root], { env: { ...process.env, GIT_ATTR_SOURCE: oldCommit.trim() } });
+  const second = JSON.parse(child.stdout);
+  expect(await fs.readFile(second.archive)).toEqual(tar);
+  expect(await fs.readFile(second.zip)).toEqual(zip);
+});
+
+it('accepts a clean CRLF checkout while packaging the unchanged LF Git blobs', async () => {
+  const root = await createRepository();
+  const first = await packageClient({ root });
+  const tar = await fs.readFile(first.archive);
+  const zip = await fs.readFile(first.zip);
+  await execFileAsync('git', ['config', 'core.autocrlf', 'true'], { cwd: root });
+  await fs.unlink(path.join(root, 'README.md'));
+  await execFileAsync('git', ['checkout-index', 'README.md'], { cwd: root });
+  expect(await fs.readFile(path.join(root, 'README.md'), 'utf8')).toBe('# Client package\r\n');
+  await execFileAsync('git', ['add', 'README.md'], { cwd: root });
+  expect((await execFileAsync('git', ['status', '--porcelain'], { cwd: root })).stdout).toBe('');
+  const second = await packageClient({ root });
+  expect(await fs.readFile(second.archive)).toEqual(tar);
+  expect(await fs.readFile(second.zip)).toEqual(zip);
+});
+
+it('packages more than 16 MiB of aggregate Git blobs without truncation', async () => {
+  const root = await createRepository();
+  const binary = Buffer.from(Array.from({ length: 400 * 1024 }, (_, index) => index % 256));
+  for (let index = 0; index < 50; index++) {
+    await write(root, `assets/large-${index}.png`, Buffer.concat([Buffer.from(`file ${index}\n`), binary]));
+  }
+  await execFileAsync('git', ['add', '.'], { cwd: root });
+  await commitFixture(root);
+  const result = await packageClient({ root });
+  await execFileAsync('python3', ['-I', '-c', `
+import hashlib, sys, tarfile, zipfile
+with tarfile.open(sys.argv[1]) as t, zipfile.ZipFile(sys.argv[2]) as z:
+    assert z.testzip() is None
+    manifest = z.read('campaign-council/MANIFEST.sha256').decode()
+    total = 0
+    for i in range(50):
+        relative = f'assets/large-{i}.png'
+        name = 'campaign-council/' + relative
+        data = f'file {i}\\n'.encode() + bytes(range(256)) * 1600
+        assert z.read(name) == t.extractfile(name).read() == data
+        assert hashlib.sha256(data).hexdigest() + '  ' + relative + '\\n' in manifest
+        total += len(data)
+    assert total > 16 * 1024 * 1024
+`, result.archive, result.zip]);
+}, 30_000);
+
+it('pins Node and manual native reproduction workflow', async () => {
+  expect((await fs.readFile('.nvmrc', 'utf8')).trim()).toBe('24.13.0');
+  const workflow = await fs.readFile('.github/workflows/package-repro.yml', 'utf8');
+  const client = await fs.readFile('.github/workflows/client-checks.yml', 'utf8');
+  expect(client).toContain('node-version-file: .nvmrc');
+  for (const value of ['workflow_dispatch:', 'contents: read', 'macos-15', 'ubuntu-24.04', 'windows-latest',
+    'node-version-file: .nvmrc', '-t golden-hash', 'shell: powershell', 'shell: pwsh']) expect(workflow).toContain(value);
+  for (const action of workflow.matchAll(/uses: (actions\/[^\s]+)/g)) expect(client).toContain(action[1]);
+});
+
+it.each(['.nvmrc', 'scripts/ci-package-windows.ps1'])('privacy scans shipped configuration and scripts: %s', async name => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'campaign-client-scan-'));
+  temporaryRoots.push(root);
+  await write(root, name, '24.13.0\n');
+  await expect(validateClientArchiveContents(root)).resolves.toBeUndefined();
+  await write(root, name, ['/', 'Users', '/', 'someone'].join(''));
+  await expect(validateClientArchiveContents(root)).rejects.toThrow(/developer home path/);
 });
