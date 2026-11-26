@@ -368,7 +368,8 @@ it("keeps Mac step sources ASCII and forbids secret-store access", () => {
     const source = read(path.join(repo, file));
     expect(source).not.toMatch(/[\u0590-\u05ff\u2013\u2014]/);
     expect(source).not.toMatch(/\bsudo\b|find-generic-password|~\/\.claude/);
-    expect(spawnSync("/bin/bash", ["-n", path.join(repo, file)]).status).toBe(0);
+    // No /bin/bash on a Windows host; the text checks above still run there.
+    if (process.platform !== "win32") expect(spawnSync("/bin/bash", ["-n", path.join(repo, file)]).status).toBe(0);
   }
 });
 

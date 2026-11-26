@@ -63,12 +63,24 @@ async function detachedResult(launched: Promise<{ error: unknown }>, dir: string
   const launch = await launched;
   const result = await fs.readFile(path.join(dir, "result.json"), "utf8").catch(() => null);
   const errorText = await fs.readFile(path.join(dir, "worker-error.txt"), "utf8").catch(() => null);
-  if (result !== null) return JSON.parse(result);
   const pid = await fs.readFile(path.join(dir, "worker.pid"), "utf8").catch(() => "PID unavailable");
   const exitCode = await fs.readFile(path.join(dir, "worker-exit.txt"), "utf8").catch(() => "unavailable");
-  throw new Error(`Detached worker ${pid}: exit code ${exitCode}\n${errorText ?? launch.error ?? "No worker error file."}`);
+  const read = (name: string) => fs.readFile(path.join(dir, name), "utf8").catch(() => null);
+  const [timedOut, handleError, cleanupError] = await Promise.all([
+    read("worker-timedout.txt"), read("worker-handle-error.txt"), read("worker-cleanup-error.txt"),
+  ]);
+  if (result !== null && exitCode.trim() === "0" && errorText === null && launch.error == null &&
+      timedOut === null && handleError === null && cleanupError === null) return JSON.parse(result);
+  const errors = [errorText, launch.error, timedOut, handleError, cleanupError].filter(value => value != null);
+  throw new Error(`Detached worker ${pid}: exit code ${exitCode}\n${errors.length ? errors.join("\n") : "No worker error file."}`);
 }
-async function run(shell: string, f: Fixture, body: string, extra = {}, detached = false) {
+const detachedVariants = [
+  { name: "DETACHED_PROCESS", createFlags: 8 },
+  { name: "CREATE_NO_WINDOW", createFlags: 0x08000000 },
+  { name: "ShowWindow=0", createFlags: 0, showWindow: 0 },
+];
+type DetachedVariant = typeof detachedVariants[number];
+async function run(shell: string, f: Fixture, body: string, extra = {}, detached?: { variant: DetachedVariant; minimal?: boolean }) {
   const script = path.join(f.dir, "harness.ps1");
   const bootstrap = detached ? `$config = ConvertFrom-Json ([IO.File]::ReadAllText($args[0], [Text.Encoding]::UTF8))
 foreach ($entry in $config.Environment.PSObject.Properties) { [Environment]::SetEnvironmentVariable($entry.Name, [string]$entry.Value, 'Process') }
@@ -87,15 +99,19 @@ ${workerBody}
     exit 1
 }
 exit 0` : `${bootstrap}\n${workerBody}`;
-  await fs.writeFile(script, `$ErrorActionPreference = 'Stop'\nSet-StrictMode -Version 2\n${guardedBody}\n`);
+  const markerLine = "[IO.File]::WriteAllText($args[1], 'started ' + $PSVersionTable.PSVersion)\n";
+  const source = detached?.minimal ? markerLine : `${detached ? markerLine : ""}$ErrorActionPreference = 'Stop'\nSet-StrictMode -Version 2\n${guardedBody}\n`;
+  expect(source).toMatch(/^[\x00-\x7f]*$/);
+  await fs.writeFile(script, source);
   const args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script];
   const options = { cwd: f.dir, env: { ...f.env, ...extra } };
   if (detached) {
     // Win32_Process.Create uses the user's default environment, not the caller's.
-    // The real board worker must also load its settings explicitly. The only
-    // worker argument is an ASCII config path; all test data travels as JSON.
+    // The worker receives ASCII config and marker paths; test data travels as JSON.
     const config = path.join(f.dir, "worker.json");
     expect(config).toMatch(/^[\x00-\x7f]+$/);
+    const marker = path.join(f.dir, "worker-started.txt");
+    expect(marker).toMatch(/^[\x00-\x7f]+$/);
     const errorFile = path.join(f.dir, "worker-error.txt");
     const pidFile = path.join(f.dir, "worker.pid");
     const exitFile = path.join(f.dir, "worker-exit.txt");
@@ -103,8 +119,8 @@ exit 0` : `${bootstrap}\n${workerBody}`;
     const launcher = path.join(f.dir, "launch.ps1");
     await fs.writeFile(launcher, `$ErrorActionPreference = 'Stop'
 . $env:NATIVE_LIBRARY
-$startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ CreateFlags = [uint32]8 }
-$command = (@((Get-Process -Id $PID).Path, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $env:WORKER_SCRIPT, $env:WORKER_CONFIG) | ForEach-Object { ConvertTo-WindowsArgument $_ }) -join ' '
+$startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ CreateFlags = [uint32]${detached.variant.createFlags}${detached.variant.showWindow === 0 ? "; ShowWindow = [uint16]0" : ""} }
+$command = (@((Get-Process -Id $PID).Path, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $env:WORKER_SCRIPT, $env:WORKER_CONFIG, $env:WORKER_MARKER) | ForEach-Object { ConvertTo-WindowsArgument $_ }) -join ' '
 $created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $command; CurrentDirectory = $env:FIXTURE_DIR; ProcessStartupInformation = $startup }
 if ($created.ReturnValue -ne 0) { throw ('Worker creation failed: ' + $created.ReturnValue) }
 $worker = $null
@@ -112,22 +128,42 @@ try {
     $worker = [Diagnostics.Process]::GetProcessById([int]$created.ProcessId)
     # Open the handle while the worker is alive so ExitCode survives its exit.
     $null = $worker.Handle
-} catch {}
+} catch {
+    [IO.File]::WriteAllText((Join-Path $env:FIXTURE_DIR 'worker-handle-error.txt'), ($_ | Out-String))
+    if ($null -ne $worker) { $worker.Dispose(); $worker = $null }
+}
 [IO.File]::WriteAllText($env:WORKER_PID_FILE, [string]$created.ProcessId)
 if ($null -ne $worker) {
     try {
-        if (!$worker.WaitForExit(30000)) {
+        if (!$worker.WaitForExit(20000)) {
+            [IO.File]::WriteAllText((Join-Path $env:FIXTURE_DIR 'worker-timedout.txt'), 'Worker exceeded 20 seconds; terminating with retained handle')
             # Use the retained handle, never a PID that could have been reused.
             if (!$worker.HasExited) { $worker.Kill() }
             if (!$worker.WaitForExit(5000)) { throw 'Worker did not exit after timeout' }
         }
         [IO.File]::WriteAllText($env:WORKER_EXIT_FILE, [string]$worker.ExitCode)
-    } finally { $worker.Dispose() }
+    } catch {
+        [IO.File]::WriteAllText((Join-Path $env:FIXTURE_DIR 'worker-cleanup-error.txt'), ($_ | Out-String))
+        throw
+    } finally {
+        try { $worker.Dispose() } catch {
+            [IO.File]::AppendAllText((Join-Path $env:FIXTURE_DIR 'worker-cleanup-error.txt'), ($_ | Out-String))
+            throw
+        }
+    }
 }
 `);
-    const launched = exec(shell, [...args.slice(0, -1), launcher], { ...options, env: { ...options.env, WORKER_SCRIPT: script, WORKER_CONFIG: config, WORKER_PID_FILE: pidFile, WORKER_EXIT_FILE: exitFile }, timeout: 40000 }).then(
-      result => ({ result, error: null }), error => ({ result: null, error }),
+    const launched = exec(shell, [...args.slice(0, -1), launcher], { ...options, env: { ...options.env, WORKER_SCRIPT: script, WORKER_CONFIG: config, WORKER_MARKER: marker, WORKER_PID_FILE: pidFile, WORKER_EXIT_FILE: exitFile }, timeout: 45000 }).then(
+      result => ({ result, error: null }), async error => {
+        await fs.writeFile(path.join(f.dir, "launcher-error.txt"), error instanceof Error ? error.message : String(error));
+        return { result: null, error };
+      },
     );
+    if (detached.minimal) {
+      const launch = await launched;
+      if (launch.error) throw launch.error;
+      return null;
+    }
     return detachedResult(launched, f.dir);
   } else {
     const result = await exec(shell, args, { ...options, timeout: 25000, maxBuffer: 8 * 1024 * 1024 });
@@ -138,11 +174,81 @@ if ($null -ne $worker) {
 async function records(f: Fixture) {
   return (await fs.readFile(f.env.RECORD, "utf8")).trim().split("\n").map(line => JSON.parse(line));
 }
+async function detachedProbe(shell: string, variant: DetachedVariant, minimal: boolean) {
+  const f = await fixture();
+  const started = Date.now();
+  let diagnostic: string | null = null;
+  let byteTransferExact = false;
+  try {
+    const result = await run(shell, f, "Invoke-Native -File $env:NODE_EXE -Arguments @('fake.cjs') -Stdin ([Convert]::FromBase64String($env:PAYLOAD)); Invoke-Native -File $env:NODE_EXE -Arguments @('fake.cjs')", {}, { variant, minimal });
+    if (!minimal) {
+      expect(result).toEqual([
+        expect.objectContaining({ ExitCode: 0, Stdout: hebrew, Stderr: hebrew }),
+        expect.objectContaining({ ExitCode: 0, Stdout: hebrew, Stderr: hebrew }),
+      ]);
+      expect((await records(f)).map(call => call.bytes)).toEqual([f.env.PAYLOAD, ""]);
+      byteTransferExact = true;
+    }
+  } catch (error) {
+    diagnostic = error instanceof Error ? error.message : String(error);
+  }
+  const elapsedMs = Date.now() - started;
+  // Read only after the launcher's bounded wait, including final error writes.
+  const read = (name: string) => fs.readFile(path.join(f.dir, name), "utf8").catch(() => null);
+  const [marker, result, errorText, exitCode, launcherError, timeoutText, handleError, cleanupError] = await Promise.all([
+    read("worker-started.txt"), read("result.json"), read("worker-error.txt"), read("worker-exit.txt"),
+    read("launcher-error.txt"), read("worker-timedout.txt"), read("worker-handle-error.txt"), read("worker-cleanup-error.txt"),
+  ]);
+  return { markerPresent: marker !== null, marker, resultPresent: result !== null,
+    errorText, exitCode: exitCode === null ? "unavailable" : Number(exitCode), elapsedMs,
+    launcherError, timedOut: timeoutText !== null, handleError, cleanupError,
+    diagnostic, byteTransferExact,
+    working: byteTransferExact && exitCode?.trim() === "0" && errorText === null && launcherError === null &&
+      timeoutText === null && handleError === null && cleanupError === null && diagnostic === null };
+}
+async function detachedMatrix(shell: string) {
+  const variants = [];
+  for (const variant of detachedVariants) {
+    const minimal = await detachedProbe(shell, variant, true);
+    const full = await detachedProbe(shell, variant, false);
+    const row = { variant, minimal, full };
+    variants.push(row);
+    console.log(JSON.stringify({ shell, ...row }));
+  }
+  const evidence = { shell, variants };
+  console.log(JSON.stringify(evidence));
+  return evidence;
+}
 afterEach(async () => {
   await Promise.all(temporary.splice(0).map(dir => fs.rm(dir, { recursive: true, force: true })));
 });
 
 describe("detached worker completion monitor", () => {
+  it.each([
+    { name: "launcher failure", file: null, text: "launcher failed", exit: "0" },
+    { name: "worker error", file: "worker-error.txt", text: "worker failed", exit: "0" },
+    { name: "empty worker error", file: "worker-error.txt", text: "", exit: "0" },
+    { name: "nonzero exit", file: null, text: null, exit: "17" },
+    { name: "missing exit", file: null, text: null, exit: null },
+    { name: "timeout", file: "worker-timedout.txt", text: "worker timed out", exit: "0" },
+    { name: "handle failure", file: "worker-handle-error.txt", text: "handle failed", exit: "0" },
+    { name: "cleanup failure", file: "worker-cleanup-error.txt", text: "cleanup failed", exit: "0" },
+  ])("does not let a result mask $name", async test => {
+    const f = await fixture();
+    await fs.writeFile(f.env.RESULT, '{"ok":true}');
+    if (test.exit !== null) await fs.writeFile(path.join(f.dir, "worker-exit.txt"), test.exit);
+    if (test.file !== null) await fs.writeFile(path.join(f.dir, test.file), test.text!);
+    const error = test.name === "launcher failure" ? new Error(test.text!) : null;
+    await expect(detachedResult(Promise.resolve({ error }), f.dir)).rejects.toThrow(test.text || /exit code/);
+  });
+  it("preserves both worker and launcher cleanup failures", async () => {
+    const f = await fixture();
+    await fs.writeFile(f.env.RESULT, '{"ok":true}');
+    await fs.writeFile(path.join(f.dir, "worker-exit.txt"), "1");
+    await fs.writeFile(path.join(f.dir, "worker-error.txt"), "worker failed");
+    await expect(detachedResult(Promise.resolve({ error: new Error("launcher cleanup failed") }), f.dir))
+      .rejects.toThrow(/worker failed[\s\S]*launcher cleanup failed/);
+  });
   it.each(["result", "late error", "partial error", "no files"])("reads files after completion: %s", async schedule => {
     const f = await fixture();
     const errorFile = path.join(f.dir, "worker-error.txt");
@@ -194,19 +300,28 @@ describe.skipIf(powershells.length === 0)("native helpers (requires PowerShell)"
         expect(calls[0].bytes).toBe(""); expect(calls[1].bytes).toBe(f.env.PAYLOAD);
         expect(calls.every(call => call.utf8 === "1" && call.wslenv === "")).toBe(true);
       });
+      // Cache evidence, not fixture paths: afterEach removes the worker files.
+      let matrixPromise: ReturnType<typeof detachedMatrix> | undefined;
+      const matrix = () => matrixPromise ??= detachedMatrix(shell);
       it.skipIf(process.platform !== "win32")("transfers bytes from a worker without a console", async () => {
+        const evidence = await matrix();
+        // Passing on any variant is temporary until the start method is chosen.
+        // windows-latest has no Windows Terminal default terminal: a pass proves
+        // the script runs, not that no window appears.
+        expect(evidence.variants.some(row => row.full.working), JSON.stringify(evidence)).toBe(true);
+      }, 300000);
+      it.skipIf(process.platform !== "win32")("reports detached worker errors and exit codes", async ctx => {
+        const evidence = await matrix();
+        const working = evidence.variants.find(row => row.full.working);
+        if (!working) {
+          const message = "Skipping detached worker error probe: no variant completed the full harness with exact bytes.";
+          console.log(message);
+          ctx.skip(message);
+          return;
+        }
         const f = await fixture();
-        const result = await run(shell, f, "Invoke-Native -File $env:NODE_EXE -Arguments @('fake.cjs') -Stdin ([Convert]::FromBase64String($env:PAYLOAD)); Invoke-Native -File $env:NODE_EXE -Arguments @('fake.cjs')", {}, true);
-        expect(result).toEqual([
-          expect.objectContaining({ ExitCode: 0, Stdout: hebrew, Stderr: hebrew }),
-          expect.objectContaining({ ExitCode: 0 }),
-        ]);
-        expect((await records(f)).map(call => call.bytes)).toEqual([f.env.PAYLOAD, ""]);
-      }, 45000);
-      it.skipIf(process.platform !== "win32")("reports detached worker errors and exit codes", async () => {
-        const f = await fixture();
-        await expect(run(shell, f, "throw 'DETACHED_WORKER_TEST_FAILURE'", {}, true)).rejects.toThrow(/exit code (?:1|unavailable)[\s\S]*DETACHED_WORKER_TEST_FAILURE/);
-      }, 45000);
+        await expect(run(shell, f, "throw 'DETACHED_WORKER_TEST_FAILURE'", {}, { variant: working.variant }), JSON.stringify(evidence)).rejects.toThrow(/exit code (?:1|unavailable)[\s\S]*DETACHED_WORKER_TEST_FAILURE/);
+      }, 350000);
       it.skipIf(process.platform !== "win32")("ignores Job failure hooks outside test mode", async () => {
         const f = await fixture();
         expect(await run(shell, f, "Invoke-Native -File $env:NODE_EXE -Arguments @('fake.cjs') -Stdin ([Convert]::FromBase64String($env:PAYLOAD))", { CAMPAIGN_BOARD_TEST: "0", CAMPAIGN_BOARD_NATIVE_NO_JOB: "1" })).toMatchObject({ ExitCode: 0 });
