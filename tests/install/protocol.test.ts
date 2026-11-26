@@ -17,7 +17,7 @@ let state: string;
 let children: ChildProcess[];
 
 function bash(script: string, args: string[] = [], prefix = "") {
-  const child = spawn("/bin/bash", ["-uc", `source "$1" || exit; shift\n${prefix}\n${script}`, "protocol-test", library, ...args], {
+  const child = spawn("/bin/bash", ["--norc", "-uc", `source "$1" || exit; shift\n${prefix}\n${script}`, "protocol-test", library, ...args], {
     env: { ...process.env, CAMPAIGN_BOARD_STATE_DIR: state, CAMPAIGN_BOARD_WAIT_POLL: "0.1" },
   });
   children.push(child);
@@ -471,6 +471,34 @@ describe("wait deadlines and informational identities", () => {
     }
   }, 20000);
 
+  it("bounds Mac orphan diagnostics even with slow helpers", async () => {
+    await running();
+    const start = performance.now();
+    const result = await bash(`
+source "$1/install/mac/launch.sh"
+cb_lock_probe() { return 30; }
+cb_mac_owner() { /bin/sleep 0.8; cb_o_pid=99999999; return 0; }
+cb_mac_pid_exists() { /bin/sleep 0.8; return 1; }
+eval "$(declare -f cb_get_current | /usr/bin/sed '1s/cb_get_current/cb_original_current/')"
+cb_get_current() { /bin/sleep 0.8; cb_original_current "$@"; }
+cb_wait deps 3
+`, [process.cwd()]);
+    expect(result.code).toBe(30);
+    expect(result.stdout.trim().split("\n")).toHaveLength(1);
+    expect(performance.now() - start).toBeLessThan(3300);
+  });
+
+  it("returns immediately when a held lock has an orphan diagnostic", async () => {
+    await running();
+    const start = performance.now();
+    expect(await bash(`
+cb_lock_probe() { return 30; }
+cb_platform_running_code() { printf WORKER_ORPHANED; }
+cb_wait deps 110
+`)).toMatchObject({ code: 30, stdout: `@@board step=deps status=running code=WORKER_ORPHANED attempt=${a}\n` });
+    expect(performance.now() - start).toBeLessThan(2000);
+  }, 4000);
+
   it("default real poll returns below 110 seconds", async () => {
     await running();
     const release = await held();
@@ -895,12 +923,12 @@ describe("P2b round one ownership writers", () => {
     expect(result).toEqual({ code: 30, stdout: "@@board step=deps status=running code=WORKER_RUNNING\n", stderr: "" });
   }, 10000);
 
-  it("wait re-reads current immediately before its final running line", async () => {
+  it("timeout omits a stale attempt without calling helpers after the deadline", async () => {
     await running();
     expect(await bash(`
       # The injected probe advances current after the snapshot read.
       cb_lock_probe() { cb_set_current "$1" '${b}'; cb_deadline=$SECONDS; return 30; }
       cb_wait deps 5
-    `)).toEqual({ code: 30, stdout: `@@board step=deps status=running code=WORKER_RUNNING attempt=${b}\n`, stderr: "" });
+    `)).toEqual({ code: 30, stdout: `@@board step=deps status=running code=WORKER_RUNNING\n`, stderr: "" });
   });
 });

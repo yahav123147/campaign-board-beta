@@ -285,18 +285,31 @@ cb__mutex_acquire() {
 cb__mutex_release() { exec 8>&-; cb_mutex_step=''; }
 
 cb__write_owner() {
-    local cb_tmp
+    local cb_tmp cb_re='^[1-9][0-9]*$'
     if [ "${CAMPAIGN_BOARD_TEST-}" = 1 ] && [ "${CAMPAIGN_BOARD_FAIL_OWNER-}" = 1 ]; then return 2; fi
+    [ -z "${cb_worker_pgid-}" ] || [[ $cb_worker_pgid =~ $cb_re ]] || return 2
     cb_tmp=$(/usr/bin/mktemp "$1/phases/.$2.owner.XXXXXX") || return 2
-    if printf 'attempt=%s\npid=%s\nstarted=%s\n' "$3" "$4" "$5" > "$cb_tmp" &&
+    if { printf 'attempt=%s\npid=%s\nstarted=%s\n' "$3" "$4" "$5" &&
+        { [ -z "${cb_worker_pgid-}" ] || printf 'pgid=%s\n' "$cb_worker_pgid"; }; } > "$cb_tmp" &&
         /bin/mv -f "$cb_tmp" "$1/phases/$2.owner"; then return 0; fi
     /bin/rm -f "$cb_tmp"
     return 2
 }
 
+# Mac diagnostics share wait's budget, including their nested helper calls.
+# Status/start have no wait deadline and use the same read-only operations.
+cb__running_op() {
+    if [ -n "${cb_deadline-}" ]; then cb__wait_op "$@"
+    else "$@"; fi
+}
+
 cb__running_line() {
-    if [ -n "${2-}" ]; then cb_line "$1" running WORKER_RUNNING "$2"
-    else cb_line "$1" running WORKER_RUNNING; fi
+    local cb_running_code=WORKER_RUNNING
+    if declare -F cb_platform_running_code >/dev/null; then
+        cb_running_code=$(cb_platform_running_code "$1" "${2-}") || cb_running_code=WORKER_RUNNING
+    fi
+    if [ -n "${2-}" ]; then cb_line "$1" running "$cb_running_code" "$2"
+    else cb_line "$1" running "$cb_running_code"; fi
 }
 
 # Call in the launcher shell, not a command substitution. The launcher's
@@ -305,7 +318,7 @@ cb_start_prepare() {
     [ "$#" -eq 1 ] && cb_valid_step "$1" || return 2
     local cb_result cb_id=''
     cb_start_step=$1; cb_start_attempt=''
-    if cb__mutex_acquire "$1" 20; then :; else
+    if cb__mutex_acquire "$1" "${cb_start_bound-20}"; then :; else
         cb_result=$?
         if [ "$cb_result" -eq 30 ]; then
             cb_id=$(cb_get_current "$1") || cb_id=''
@@ -383,7 +396,13 @@ cb__wait_snapshot() {
             esac
         fi
     else [ "$?" -ne 30 ] || return 30; fi
-    cb__wait_op cb_lock_probe "$cb_step" || return $?
+    if cb__wait_op cb_lock_probe "$cb_step"; then :; else
+        cb_probe=$?
+        if [ "$cb_probe" -eq 30 ] && declare -F cb_platform_running_code >/dev/null; then
+            cb_running_code=$(cb__wait_op cb_platform_running_code "$cb_step" "$cb_id") || cb_running_code=WORKER_RUNNING
+        fi
+        return "$cb_probe"
+    fi
     [ "$SECONDS" -lt "$cb_deadline" ] || return 30
     # Recompute the remaining wait after the delay hook, inside this operation.
     cb__wait_op cb__wait_mutex || return $?
@@ -426,6 +445,7 @@ cb_wait() {
     [[ $cb_max =~ $cb_re ]] && [ "$cb_max" -le 110 ] || return 2
     cb_re='^(0\.[1-9][0-9]*|1(\.[0-9]+)?|2(\.0+)?)$'
     [[ $cb_poll =~ $cb_re ]] || return 2
+    local cb_running_code=WORKER_RUNNING
     local cb_step=$1 cb_root cb_id='' cb_result cb_paused=no cb_sleep cb_remaining cb_state_locked=no
     local cb_s_attempt cb_s_status cb_s_exit cb_s_start cb_s_end cb_s_last cb_mutex_step=''
     local cb_absolute_deadline=$((SECONDS + cb_max))
@@ -437,6 +457,10 @@ cb_wait() {
         if [ "$cb_state_locked" = yes ]; then cb__state_lock_release; cb_state_locked=no; fi
         [ -z "$cb_mutex_step" ] || cb__mutex_release
         [ "$cb_result" -eq 30 ] || return "$cb_result"
+        if [ "$cb_running_code" = WORKER_ORPHANED ]; then
+            cb_line "$cb_step" running "$cb_running_code" "$cb_id"
+            return 30
+        fi
         cb_remaining=$((cb_deadline - SECONDS))
         [ "$cb_remaining" -gt 0 ] && [ "$cb_max" -gt 2 ] || break
         cb_sleep=$cb_poll
@@ -444,13 +468,8 @@ cb_wait() {
         case "$cb_poll" in 2*|1.*) [ "$cb_remaining" -gt 1 ] || cb_sleep=1 ;; esac
         /bin/sleep "$cb_sleep"
     done
-    cb_id=''
-    # SECONDS is coarse. Keep the two-second operation reserve as well as
-    # at least one full second before the absolute deadline for this refresh.
-    if [ "$((cb_absolute_deadline - SECONDS))" -gt 2 ]; then
-        cb_id=$(cb_get_current "$cb_step") || cb_id=''
-    fi
-    cb__running_line "$cb_step" "$cb_id"
+    # Timeout is output only: never start a helper or report a stale attempt.
+    cb_line "$cb_step" running "$cb_running_code"
     return 30
 }
 
@@ -465,31 +484,6 @@ cb__worker_cleanup() {
 cb__restore_traps() {
     trap - TERM INT HUP
     [ -z "$cb_traps" ] || eval "$cb_traps"
-}
-
-# Stop ancestors before enumerating descendants so they cannot spawn during
-# traversal. Resume with TERM, allowing parents to reap before KILL fallback.
-# No process group is created: launchd can still reap the entire job group.
-cb__stop_tree() {
-    local cb_table=''
-    if [ "${CAMPAIGN_BOARD_TEST-}" = 1 ]; then cb_table=${CAMPAIGN_BOARD_PROCESS_TABLE-}; fi
-    /usr/bin/perl -e '
-        my @tree = ($ARGV[0]); my %seen;
-        for (my $i = 0; $i < @tree; $i++) {
-            my $pid = $tree[$i]; next if $seen{$pid}++;
-            kill "STOP", $pid;
-            my $ps;
-            my $opened = length($ARGV[1]) ? open($ps, "<", $ARGV[1]) :
-                open($ps, "-|", "/bin/ps", "-axo", "pid=,ppid=");
-            if ($opened) {
-                while (<$ps>) { push @tree, $1 if /^\s*(\d+)\s+(\d+)/ && $2 == $pid; }
-                close $ps;
-            }
-        }
-        for my $pid (reverse @tree) { kill "TERM", $pid; kill "CONT", $pid; }
-        select undef, undef, undef, 0.3;
-        for my $pid (reverse @tree) { kill "KILL", $pid if kill 0, $pid; select undef, undef, undef, 0.02; }
-    ' "$1" "$cb_table"
 }
 
 cb__worker_has_terminal() {
@@ -527,7 +521,9 @@ cb__worker_signal() {
     local cb_signal=$cb_pending cb_signal_code
     trap '' TERM INT HUP
     case "$cb_signal" in TERM) cb_signal_code=143 ;; INT) cb_signal_code=130 ;; HUP) cb_signal_code=129 ;; esac
-    [ -z "$cb_child" ] || { cb__stop_tree "$cb_child"; wait "$cb_child" 2>/dev/null || :; cb_child=''; }
+    if [ "${cb_worker_launchd-}" != yes ] && [ -n "$cb_child" ]; then
+        cb__stop_tree "$cb_child"; wait "$cb_child" 2>/dev/null || :; cb_child=''
+    fi
     if [ "$cb_owned" = yes ] && [ "$cb_terminal" = no ]; then
         cb_last=$(cb_line "$cb_step" fail WORKER_KILLED "$cb_attempt")
         cb_ended=$(cb_now) || cb_ended=null
@@ -542,12 +538,6 @@ cb__worker_signal() {
 
 cb__check_signal() {
     [ -z "$cb_pending" ] || { cb_deferred=no; cb__worker_signal "$cb_pending"; }
-}
-
-cb__worker_hook() {
-    if [ "${CAMPAIGN_BOARD_TEST-}" = 1 ] && [ "${CAMPAIGN_BOARD_SIGNAL_AT-}" = "$1" ]; then
-        kill -TERM "$cb_self"
-    fi
 }
 
 cb__worker_body() {
@@ -632,6 +622,7 @@ cb__worker_body() {
 # even if the restored caller trap returns. Real PID also works in subshells.
 cb_run_attempt() {
     [ "$#" -ge 4 ] && cb_valid_step "$1" && cb_valid_attempt "$2" && [ "$3" = -- ] && [ -n "$4" ] || return 2
+    source "${BASH_SOURCE[0]%/*}/worker-signals.sh" || return 2
     local cb_step=$1 cb_attempt=$2 cb_root cb_started=null cb_ended cb_capture='' cb_log cb_last='' cb_child=''
     local cb_traps cb_result cb_pending='' cb_deferred=yes cb_terminal=no cb_owned=no cb_self
     local cb_lock_step='' cb_lock_attempt='' cb_mutex_step=''

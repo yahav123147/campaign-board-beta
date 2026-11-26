@@ -402,7 +402,8 @@ with zipfile.ZipFile(sys.argv[1]) as z, tarfile.open(sys.argv[2]) as t:
         assert info.flag_bits == (0 if info.filename.isascii() else 2048)
         methods.add(info.compress_type)
         relative = info.filename.removeprefix('campaign-council/')
-        mode = 0o100755 if relative == 'setup.sh' else 0o100644
+        mode = 0o100644 if info.filename == manifest_name else int(subprocess.check_output(
+            ['git', 'ls-tree', 'HEAD', '--', relative], cwd=sys.argv[3]).split()[0], 8)
         assert info.external_attr == mode << 16
         if info.filename == manifest_name: continue
         data = z.read(info)

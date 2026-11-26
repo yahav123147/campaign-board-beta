@@ -89,13 +89,18 @@ reserved; launchers MUST close inherited fd 8 when spawning workers. Entry
 helpers MUST NOT be nested in a worker shell.
 
 After taking the step lock and checking `.current`, the worker atomically
-writes `phases/<step>.owner` with these informational lines:
+writes `phases/<step>.owner` with these process identity lines:
 
 ```text
 attempt=<id>
 pid=<positive integer>
 started=<process start time string>
 ```
+
+The Mac launchd worker adds `pgid=<positive integer>` as a fourth line in the
+same atomic owner write, before the running marker. Its PID equals its process
+group id. The `pgid` field is informational only. It never authorizes a signal,
+determines kernel lock liveness, or changes the owner shape on other platforms.
 
 The PID MUST be the worker's real PID: use `$BASHPID` when available, otherwise
 `$(exec /bin/sh -c 'echo $PPID')`, including inside a Bash 3.2 subshell. Ownership
@@ -148,11 +153,59 @@ bounded to 20 seconds; a timeout returns running/30. The test-only launcher in
 Actual launchd and Windows launchers remain separate packages.
 
 There is no directory lock, removing claim, age-based recovery, PID-based
-stale takeover, or handoff. If the worker is killed while a child still holds
-fd 9, the step remains running and another start MUST NOT run. Once all
-holders die the kernel releases the lock automatically. The later Mac
-launcher keeps `AbandonProcessGroup=false` so launchd reaps the same process
-group; shared liveness does not require a PID-based recovery decision.
+stale takeover, or handoff in the shared protocol. If the worker is killed
+while a child still holds fd 9, the step remains running. Once all holders die
+the kernel releases the lock automatically. The Mac launcher keeps
+`AbandonProcessGroup=false` so launchd normally reaps the process group.
+Mac recovery uses the recorded PID only to detect a gone worker, never as a
+termination target. The kernel lock remains the liveness authority.
+
+The Mac launcher reconciles old jobs under the state mutex before preparation.
+If the lock is held and the matching owner records a gone worker PID, it lists
+and boots out the unique old label with `launchctl bootout gui/<uid>/<label>`.
+Only launchd terminates the job and its process group. Plists set
+`AbandonProcessGroup=false` and `ExitTimeOut=10`, so launchd sends TERM and
+allows 10 seconds before KILL. The launcher sends no numeric PID or PGID
+signals, even after a liveness or identity check. Such checks are snapshots
+and cannot prevent numeric identity reuse.
+
+After bootout, recovery polls `cb_lock_probe` under the mutex for up to 15
+seconds, within the start deadline. Once free, it reserves the step lock,
+writes `lost` for the old attempt under both locks, and then prepares the new
+attempt. The same lost publication applies when launchd has already reaped
+the job and the initial lock reservation succeeds. Existing terminal results
+are preserved. A lock that remains held returns `fail code=WORKER_STUCK`
+without starting a replacement or changing the protected attempt's status.
+An existing PID whose start time differs from `started=` also returns
+`WORKER_STUCK`; unreadable identity never authorizes termination.
+
+Inherited fd 9 does not prove that the recorded group remains populated.
+A descendant can use setsid to retain that descriptor in another session,
+outside launchd's group reaping. It prevents replacement while the lock is
+held: recovery returns WORKER_STUCK until a restart releases it. Claude shows
+`worker.stuck` from `install/messages-he.json` for WORKER_STUCK: restart the
+computer and paste the installation sentence again. The launcher never tries
+numeric signals against the escaped descendant or the old group.
+
+A missing or invalid owner never authorizes takeover of a held lock. An invalid
+current with a held lock prevents all label bootouts. Cleanup reserves the step
+lock while removing a current attempt's plist, so a delayed worker cannot start
+during cleanup. Loaded labels are queried only with `launchctl list`. After
+bootout, including a failure racing the worker's own unload, cleanup re-lists
+the label and continues if absent. A still-loaded label retains its plist and
+fails cleanup. Reconciliation sweeps only the current step's `.job.<step>.*`
+temporary plists, created as `.job.<step>.XXXXXX`. Other steps' temporary files are preserved.
+
+`board.sh status` takes an immediate read-only snapshot. A terminal snapshot
+prints its stored last line and returns 0, 10 or 20. Running snapshots print
+`running/WORKER_RUNNING` with exit 0 (only start and wait use exit 30). Missing
+status returns `fail/WORKER_LOST` with exit 20, without marking state lost.
+On Mac, when the matching owner records a gone worker PID and the step lock
+remains held, running `wait` and `status` responses instead print
+`status=running code=WORKER_ORPHANED`. They perform no signals or recovery writes.
+`wait` prints the orphan line and returns 30 immediately; `status` returns 0.
+Claude MUST call `start` again on `WORKER_ORPHANED` so that the Mac launcher can recover the orphan before retrying.
+Repeated `wait` calls alone cannot recover it.
 
 `wait` MUST read only status whose attempt matches `.current`, ignoring older
 results, and recheck current before returning a terminal result. Default and
@@ -178,17 +231,18 @@ is terminal. Preservation applies to a terminal status for the current attempt
 or a newer attempt observed when rechecking current, never to a superseded
 older attempt. An existing malformed status MUST be preserved.
 Wait MUST never close or unlock the worker's fd 9.
-Immediately before printing its final running line, wait MUST re-read `.current`
-only if at least one second remains before the absolute deadline, allowing for
-clock granularity and the two-second operation reserve. Otherwise it MUST omit
-`attempt`. If refreshed, use that valid attempt, or omit it if current cannot
-be read.
+Orphan diagnostics run inside the deadline-checked poll; their nested helper
+calls use the same deadline. Timeout prints a cached running code without
+starting any subprocess, re-reading current, or probing liveness. It omits the
+attempt, since a previous snapshot may be stale. An immediate orphan result
+includes the attempt rechecked during its diagnostic.
 
 Each valid `wait` MUST print exactly one progress line:
 
 - Terminal status: the stored `last`, returning 0, 10, or 20 by status.
 - Live current attempt or expired deadline: `status=running code=WORKER_RUNNING`
-  with the observed current attempt when available, returning 30.
+  (or `WORKER_ORPHANED` on Mac as described above), with the observed current
+  attempt when available, returning 30.
 - Current attempt with a free lock and no matching terminal result:
   `status=fail code=WORKER_LOST` with its attempt, returning 20.
 
@@ -233,7 +287,8 @@ A parseable candidate that fails these checks becomes
 
 Every error return after ownership is accepted MUST clean temporary files and
 close its lock descriptor. On TERM, INT, or HUP before terminal publication,
-the worker MUST stop the child tree, reap its direct child, and store
+a foreground worker MUST stop the child tree and reap its direct child. A Mac
+launchd worker leaves group termination to launchd on exit. Both store
 `fail code=WORKER_KILLED` under the mutex only if current still matches and
 the attempt has no existing terminal status.
 It then cleans up, restores caller traps, re-raises to its real PID, and exits
@@ -250,13 +305,32 @@ only during cleanup to prevent re-entry. Terminal publication defers cleanup
 through the successful rename and terminal-written flag. Pipeline statuses
 MUST be captured immediately, with missing entries defaulting to failure.
 
-Tree cleanup stops ancestors while discovering descendants, then sends TERM
-and resumes them so parents can reap; KILL is the bounded fallback. It MUST
+Foreground-only tree cleanup in `install/lib/worker-signals.sh` stops ancestors
+while discovering descendants, then sends TERM and resumes them so parents can reap; KILL is the bounded fallback. It MUST
 NOT signal the worker's shared process group. Native process-list permission
 is needed for this cleanup; the kernel lock still protects against replacement
-while any surviving child retains its descriptor.
+while any surviving child retains its descriptor. These helpers are loaded
+only by `cb_run_attempt`; the Mac launchd worker never invokes tree cleanup.
+The protocol's sole signalling command re-raises to the worker's own real PID
+(`$BASHPID`, with the documented Bash 3.2 fallback).
 
 `CAMPAIGN_BOARD_TEST=1` gates fault/delay/barrier hooks used by the regression
 suite. They do not affect production. Persistent files are only the documented
 current, JSON, lock, mutex, owner, and per-attempt log files; successful operations
 remove temporary status, owner, current, and capture files.
+
+Mac launchers also persist `launchd/<label>.plist`, per-attempt `.launchd.log`
+files and the mode-600 `env` file. The worker sources that file before the step;
+the default is `export PATH=/usr/bin:/bin:/usr/sbin:/sbin`. After sourcing, the
+worker verifies that `cb_home` still equals its expected root; a change is logged
+and exits 20 before any attempt runs. The plist uses `ProcessType=Interactive`.
+The plist passes only
+the explicit state override and selftest duration, plus test mode and fake
+launchctl when test mode is enabled. It never copies the caller's environment.
+`CAMPAIGN_BOARD_LAUNCHCTL` accepts an absolute executable path only under
+`CAMPAIGN_BOARD_TEST=1`. There are no launcher signal or group-probe hooks.
+Production always uses system launchctl. Fake tests wait for supervised finite
+jobs to exit and signal only test-owned child handles. Real tests clean up by
+unique job label and require the explicit `CAMPAIGN_BOARD_REAL_LAUNCHD=1`
+opt-in in Job M on the public beta repo. Job M also starts and waits for a real
+selftest from a board copy and state directory with spaces and Hebrew names.

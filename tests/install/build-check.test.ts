@@ -97,6 +97,8 @@ describe("standalone check generator", () => {
     const used = new Set([...templates.join("\n").matchAll(/(?:\bemit |\bmessage |\bEmit '|\$Messages\[')((?:mark|check|mac|win|memory|disk|claude|tier|net|verdict)\.[a-z_]+(?:\.[a-z_]+)?)/g)].map(match => match[1]));
     const configure = await fs.readFile("scripts/configure-client.mjs", "utf8");
     for (const match of configure.matchAll(/\["(configure\.[a-z_]+)"/g)) used.add(match[1]);
+    const protocol = await fs.readFile("install/PROTOCOL.md", "utf8");
+    for (const match of protocol.matchAll(/`(worker\.[a-z_]+)`/g)) used.add(match[1]);
     expect([...used].sort()).toEqual(Object.keys(messages).sort());
     for (const template of templates) expect(template.match(/^# @@CHECK_DATA@@$/gm)).toHaveLength(1);
   });
