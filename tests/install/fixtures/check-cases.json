@@ -1,0 +1,6043 @@
+[
+  {
+    "name": "mac all green",
+    "platform": "darwin",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "darwin",
+      "mac_version": "14.10",
+      "chip": "arm64",
+      "is_root": "0"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_mac",
+          "green"
+        ],
+        [
+          "mac.version.ok",
+          "green"
+        ],
+        [
+          "mac.chip.apple",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "ok",
+      "exit": 0
+    }
+  },
+  {
+    "name": "mac 13.4 too old",
+    "platform": "darwin",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "darwin",
+      "mac_version": "13.4",
+      "chip": "arm64",
+      "is_root": "0"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_mac",
+          "green"
+        ],
+        [
+          "mac.version.fail",
+          "red"
+        ],
+        [
+          "mac.chip.apple",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "fail",
+      "exit": 20
+    }
+  },
+  {
+    "name": "mac 13.5 minimum",
+    "platform": "darwin",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "darwin",
+      "mac_version": "13.5",
+      "chip": "arm64",
+      "is_root": "0"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_mac",
+          "green"
+        ],
+        [
+          "mac.version.ok",
+          "green"
+        ],
+        [
+          "mac.chip.apple",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "ok",
+      "exit": 0
+    }
+  },
+  {
+    "name": "mac 14.9 numeric",
+    "platform": "darwin",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "darwin",
+      "mac_version": "14.9",
+      "chip": "arm64",
+      "is_root": "0"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_mac",
+          "green"
+        ],
+        [
+          "mac.version.ok",
+          "green"
+        ],
+        [
+          "mac.chip.apple",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "ok",
+      "exit": 0
+    }
+  },
+  {
+    "name": "mac intel",
+    "platform": "darwin",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "darwin",
+      "mac_version": "14.10",
+      "chip": "x86_64",
+      "is_root": "0"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_mac",
+          "green"
+        ],
+        [
+          "mac.version.ok",
+          "green"
+        ],
+        [
+          "mac.chip.intel",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "ok",
+      "exit": 0
+    }
+  },
+  {
+    "name": "mac root",
+    "platform": "darwin",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "darwin",
+      "mac_version": "14.10",
+      "chip": "arm64",
+      "is_root": "1"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_mac",
+          "green"
+        ],
+        [
+          "check.root",
+          "red"
+        ],
+        [
+          "mac.version.ok",
+          "green"
+        ],
+        [
+          "mac.chip.apple",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "fail",
+      "exit": 20
+    }
+  },
+  {
+    "name": "mac version unknown",
+    "platform": "darwin",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "darwin",
+      "chip": "arm64",
+      "is_root": "0"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_mac",
+          "green"
+        ],
+        [
+          "mac.version.unknown",
+          "yellow"
+        ],
+        [
+          "mac.chip.apple",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "mac chip unknown",
+    "platform": "darwin",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "darwin",
+      "mac_version": "14.10",
+      "is_root": "0"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_mac",
+          "green"
+        ],
+        [
+          "mac.version.ok",
+          "green"
+        ],
+        [
+          "mac.chip.unknown",
+          "yellow"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "darwin 8 GB",
+    "platform": "darwin",
+    "facts": {
+      "memory_bytes": "8589934592",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "darwin",
+      "mac_version": "14.10",
+      "chip": "arm64",
+      "is_root": "0"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_mac",
+          "green"
+        ],
+        [
+          "mac.version.ok",
+          "green"
+        ],
+        [
+          "mac.chip.apple",
+          "green"
+        ],
+        [
+          "memory.warn",
+          "yellow"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "darwin 7.5 GB tolerance",
+    "platform": "darwin",
+    "facts": {
+      "memory_bytes": "8053063680",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "darwin",
+      "mac_version": "14.10",
+      "chip": "arm64",
+      "is_root": "0"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_mac",
+          "green"
+        ],
+        [
+          "mac.version.ok",
+          "green"
+        ],
+        [
+          "mac.chip.apple",
+          "green"
+        ],
+        [
+          "memory.warn",
+          "yellow"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "darwin below tolerance",
+    "platform": "darwin",
+    "facts": {
+      "memory_bytes": "8053063679",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "darwin",
+      "mac_version": "14.10",
+      "chip": "arm64",
+      "is_root": "0"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_mac",
+          "green"
+        ],
+        [
+          "mac.version.ok",
+          "green"
+        ],
+        [
+          "mac.chip.apple",
+          "green"
+        ],
+        [
+          "memory.fail",
+          "red"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "fail",
+      "exit": 20
+    }
+  },
+  {
+    "name": "darwin 15.5 GB recommended tolerance",
+    "platform": "darwin",
+    "facts": {
+      "memory_bytes": "16642998272",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "darwin",
+      "mac_version": "14.10",
+      "chip": "arm64",
+      "is_root": "0"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_mac",
+          "green"
+        ],
+        [
+          "mac.version.ok",
+          "green"
+        ],
+        [
+          "mac.chip.apple",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "ok",
+      "exit": 0
+    }
+  },
+  {
+    "name": "darwin memory unknown",
+    "platform": "darwin",
+    "facts": {
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "darwin",
+      "mac_version": "14.10",
+      "chip": "arm64",
+      "is_root": "0"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_mac",
+          "green"
+        ],
+        [
+          "mac.version.ok",
+          "green"
+        ],
+        [
+          "mac.chip.apple",
+          "green"
+        ],
+        [
+          "memory.unknown",
+          "yellow"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "darwin disk low",
+    "platform": "darwin",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "14999999999",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "darwin",
+      "mac_version": "14.10",
+      "chip": "arm64",
+      "is_root": "0"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_mac",
+          "green"
+        ],
+        [
+          "mac.version.ok",
+          "green"
+        ],
+        [
+          "mac.chip.apple",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.fail",
+          "red"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "fail",
+      "exit": 20
+    }
+  },
+  {
+    "name": "darwin disk unknown",
+    "platform": "darwin",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "darwin",
+      "mac_version": "14.10",
+      "chip": "arm64",
+      "is_root": "0"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_mac",
+          "green"
+        ],
+        [
+          "mac.version.ok",
+          "green"
+        ],
+        [
+          "mac.chip.apple",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.unknown",
+          "yellow"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "darwin claude missing",
+    "platform": "darwin",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "0",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "darwin",
+      "mac_version": "14.10",
+      "chip": "arm64",
+      "is_root": "0"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_mac",
+          "green"
+        ],
+        [
+          "mac.version.ok",
+          "green"
+        ],
+        [
+          "mac.chip.apple",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "claude.missing",
+          "yellow"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "darwin claude old",
+    "platform": "darwin",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.0.99",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "darwin",
+      "mac_version": "14.10",
+      "chip": "arm64",
+      "is_root": "0"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_mac",
+          "green"
+        ],
+        [
+          "mac.version.ok",
+          "green"
+        ],
+        [
+          "mac.chip.apple",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "claude.old",
+          "red"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "fail",
+      "exit": 20
+    }
+  },
+  {
+    "name": "darwin claude version unknown",
+    "platform": "darwin",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "darwin",
+      "mac_version": "14.10",
+      "chip": "arm64",
+      "is_root": "0"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_mac",
+          "green"
+        ],
+        [
+          "mac.version.ok",
+          "green"
+        ],
+        [
+          "mac.chip.apple",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "claude.unknown",
+          "yellow"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "darwin pro tier",
+    "platform": "darwin",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "pro",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "darwin",
+      "mac_version": "14.10",
+      "chip": "arm64",
+      "is_root": "0"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_mac",
+          "green"
+        ],
+        [
+          "mac.version.ok",
+          "green"
+        ],
+        [
+          "mac.chip.apple",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.other",
+          "red"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "fail",
+      "exit": 20
+    }
+  },
+  {
+    "name": "darwin missing tier",
+    "platform": "darwin",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "darwin",
+      "mac_version": "14.10",
+      "chip": "arm64",
+      "is_root": "0"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_mac",
+          "green"
+        ],
+        [
+          "mac.version.ok",
+          "green"
+        ],
+        [
+          "mac.chip.apple",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.unknown",
+          "yellow"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "darwin logged out",
+    "platform": "darwin",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "0",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "darwin",
+      "mac_version": "14.10",
+      "chip": "arm64",
+      "is_root": "0"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_mac",
+          "green"
+        ],
+        [
+          "mac.version.ok",
+          "green"
+        ],
+        [
+          "mac.chip.apple",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.not_logged_in",
+          "yellow"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "darwin two blocked hosts",
+    "platform": "darwin",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "github.com nodejs.org",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "darwin",
+      "mac_version": "14.10",
+      "chip": "arm64",
+      "is_root": "0"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_mac",
+          "green"
+        ],
+        [
+          "mac.version.ok",
+          "green"
+        ],
+        [
+          "mac.chip.apple",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.blocked",
+          "red"
+        ],
+        [
+          "net.blocked",
+          "red"
+        ]
+      ],
+      "verdict": "fail",
+      "exit": 20
+    }
+  },
+  {
+    "name": "darwin filtered",
+    "platform": "darwin",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "1",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "darwin",
+      "mac_version": "14.10",
+      "chip": "arm64",
+      "is_root": "0"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_mac",
+          "green"
+        ],
+        [
+          "mac.version.ok",
+          "green"
+        ],
+        [
+          "mac.chip.apple",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.filtered",
+          "yellow"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "darwin untrusted",
+    "platform": "darwin",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "1",
+      "ci_runner": "0",
+      "platform": "darwin",
+      "mac_version": "14.10",
+      "chip": "arm64",
+      "is_root": "0"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_mac",
+          "green"
+        ],
+        [
+          "mac.version.ok",
+          "green"
+        ],
+        [
+          "mac.chip.apple",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.untrusted",
+          "red"
+        ]
+      ],
+      "verdict": "fail",
+      "exit": 20
+    }
+  },
+  {
+    "name": "darwin network unknown",
+    "platform": "darwin",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "ci_runner": "0",
+      "platform": "darwin",
+      "mac_version": "14.10",
+      "chip": "arm64",
+      "is_root": "0"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_mac",
+          "green"
+        ],
+        [
+          "mac.version.ok",
+          "green"
+        ],
+        [
+          "mac.chip.apple",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.unknown",
+          "yellow"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "darwin filter probe inconclusive",
+    "platform": "darwin",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "darwin",
+      "mac_version": "14.10",
+      "chip": "arm64",
+      "is_root": "0"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_mac",
+          "green"
+        ],
+        [
+          "mac.version.ok",
+          "green"
+        ],
+        [
+          "mac.chip.apple",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "ok",
+      "exit": 0
+    }
+  },
+  {
+    "name": "darwin ci memory and disk",
+    "platform": "darwin",
+    "facts": {
+      "memory_bytes": "4294967296",
+      "disk_free_bytes": "1000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "1",
+      "platform": "darwin",
+      "mac_version": "14.10",
+      "chip": "arm64",
+      "is_root": "0"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_mac",
+          "green"
+        ],
+        [
+          "mac.version.ok",
+          "green"
+        ],
+        [
+          "mac.chip.apple",
+          "green"
+        ],
+        [
+          "memory.fail",
+          "yellow"
+        ],
+        [
+          "disk.fail",
+          "yellow"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "darwin ascii tier sanitization",
+    "platform": "darwin",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "pr\u05d0o",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "darwin",
+      "mac_version": "14.10",
+      "chip": "arm64",
+      "is_root": "0"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_mac",
+          "green"
+        ],
+        [
+          "mac.version.ok",
+          "green"
+        ],
+        [
+          "mac.chip.apple",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.other",
+          "red"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "fail",
+      "exit": 20
+    }
+  },
+  {
+    "name": "darwin wrong platform",
+    "platform": "darwin",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "mac_version": "14.10",
+      "chip": "arm64",
+      "is_root": "0"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.wrong_platform_mac",
+          "red"
+        ]
+      ],
+      "verdict": "fail",
+      "exit": 20
+    }
+  },
+  {
+    "name": "windows 8 GB",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "8589934592",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.warn",
+          "yellow"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "windows 7.5 GB tolerance",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "8053063680",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.warn",
+          "yellow"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "windows below tolerance",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "8053063679",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.fail",
+          "red"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "fail",
+      "exit": 20
+    }
+  },
+  {
+    "name": "windows 15.5 GB recommended tolerance",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "16642998272",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "ok",
+      "exit": 0
+    }
+  },
+  {
+    "name": "windows memory unknown",
+    "platform": "windows",
+    "facts": {
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.unknown",
+          "yellow"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "windows disk low",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "14999999999",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.fail",
+          "red"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "fail",
+      "exit": 20
+    }
+  },
+  {
+    "name": "windows disk unknown",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.unknown",
+          "yellow"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "windows claude missing",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "0",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.missing",
+          "yellow"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "windows claude old",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.0.99",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.old",
+          "red"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "fail",
+      "exit": 20
+    }
+  },
+  {
+    "name": "windows claude version unknown",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.unknown",
+          "yellow"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "windows pro tier",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "pro",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.other",
+          "red"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "fail",
+      "exit": 20
+    }
+  },
+  {
+    "name": "windows missing tier",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.unknown",
+          "yellow"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "windows logged out",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "0",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.not_logged_in",
+          "yellow"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "windows two blocked hosts",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "github.com nodejs.org",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.blocked",
+          "red"
+        ],
+        [
+          "net.blocked",
+          "red"
+        ]
+      ],
+      "verdict": "fail",
+      "exit": 20
+    }
+  },
+  {
+    "name": "windows filtered",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "1",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.filtered",
+          "yellow"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "windows untrusted",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "1",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.untrusted",
+          "red"
+        ]
+      ],
+      "verdict": "fail",
+      "exit": 20
+    }
+  },
+  {
+    "name": "windows network unknown",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.unknown",
+          "yellow"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "windows filter probe inconclusive",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "ok",
+      "exit": 0
+    }
+  },
+  {
+    "name": "windows ci memory and disk",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "4294967296",
+      "disk_free_bytes": "1000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "1",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.fail",
+          "yellow"
+        ],
+        [
+          "disk.fail",
+          "yellow"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "windows ascii tier sanitization",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "pr\u05d0o",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.other",
+          "red"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "fail",
+      "exit": 20
+    }
+  },
+  {
+    "name": "windows wrong platform",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "darwin",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.wrong_platform_windows",
+          "red"
+        ]
+      ],
+      "verdict": "fail",
+      "exit": 20
+    }
+  },
+  {
+    "name": "windows all green",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "ok",
+      "exit": 0
+    }
+  },
+  {
+    "name": "windows old build",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "19045",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.old",
+          "red"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "fail",
+      "exit": 20
+    }
+  },
+  {
+    "name": "windows min build",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22000",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "ok",
+      "exit": 0
+    }
+  },
+  {
+    "name": "windows server",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "server",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.server",
+          "red"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "fail",
+      "exit": 20
+    }
+  },
+  {
+    "name": "windows server ci softened",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "1",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "server",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.server",
+          "yellow"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "windows ci arch remains red",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "1",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "arm64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.arm",
+          "red"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "fail",
+      "exit": 20
+    }
+  },
+  {
+    "name": "windows x86 rejected",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x86",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.arm",
+          "red"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "fail",
+      "exit": 20
+    }
+  },
+  {
+    "name": "windows arch unknown",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.unknown",
+          "yellow"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "windows version unknown",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.unknown",
+          "yellow"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "windows no admin",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "0",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.warn",
+          "yellow"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "windows admin unknown",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x64",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.unknown",
+          "yellow"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "windows virtualization off",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "off",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.off",
+          "red"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "fail",
+      "exit": 20
+    }
+  },
+  {
+    "name": "windows virtualization unknown",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.unknown",
+          "yellow"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "windows managed",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "1",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.warn",
+          "yellow"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "windows managed unknown",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.unknown",
+          "yellow"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "windows sandbox different",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "different",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.fail",
+          "red"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "fail",
+      "exit": 20
+    }
+  },
+  {
+    "name": "windows sandbox unknown",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.unknown",
+          "yellow"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "windows wsl blocked",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "blocked"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.blocked",
+          "red"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "fail",
+      "exit": 20
+    }
+  },
+  {
+    "name": "windows wsl unknown",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.unknown",
+          "yellow"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "mac 13.10 is supported",
+    "platform": "darwin",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "darwin",
+      "mac_version": "13.10",
+      "chip": "arm64",
+      "is_root": "0"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_mac",
+          "green"
+        ],
+        [
+          "mac.version.ok",
+          "green"
+        ],
+        [
+          "mac.chip.apple",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "ok",
+      "exit": 0
+    }
+  },
+  {
+    "name": "darwin exact Claude minimum",
+    "platform": "darwin",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.0",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "darwin",
+      "mac_version": "14.10",
+      "chip": "arm64",
+      "is_root": "0"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_mac",
+          "green"
+        ],
+        [
+          "mac.version.ok",
+          "green"
+        ],
+        [
+          "mac.chip.apple",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "ok",
+      "exit": 0
+    }
+  },
+  {
+    "name": "darwin rejects tier a&b",
+    "platform": "darwin",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "a&b",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "darwin",
+      "mac_version": "14.10",
+      "chip": "arm64",
+      "is_root": "0"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_mac",
+          "green"
+        ],
+        [
+          "mac.version.ok",
+          "green"
+        ],
+        [
+          "mac.chip.apple",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.unknown",
+          "yellow"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "darwin rejects tier aaaaaaaaaaaaaaaaaaaaaaaaa",
+    "platform": "darwin",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "aaaaaaaaaaaaaaaaaaaaaaaaa",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "darwin",
+      "mac_version": "14.10",
+      "chip": "arm64",
+      "is_root": "0"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_mac",
+          "green"
+        ],
+        [
+          "mac.version.ok",
+          "green"
+        ],
+        [
+          "mac.chip.apple",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.unknown",
+          "yellow"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "darwin rejects tier MAX",
+    "platform": "darwin",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "MAX",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "darwin",
+      "mac_version": "14.10",
+      "chip": "arm64",
+      "is_root": "0"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_mac",
+          "green"
+        ],
+        [
+          "mac.version.ok",
+          "green"
+        ],
+        [
+          "mac.chip.apple",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.unknown",
+          "yellow"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "darwin rejects tier max value",
+    "platform": "darwin",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max value",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "darwin",
+      "mac_version": "14.10",
+      "chip": "arm64",
+      "is_root": "0"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_mac",
+          "green"
+        ],
+        [
+          "mac.version.ok",
+          "green"
+        ],
+        [
+          "mac.chip.apple",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.unknown",
+          "yellow"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "darwin all hosts blocked",
+    "platform": "darwin",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "api.anthropic.com cdn.playwright.dev claude.ai downloads.claude.ai files.pythonhosted.org github.com nodejs.org objects.githubusercontent.com playwright.download.prss.microsoft.com pypi.org raw.githubusercontent.com registry.npmjs.org release-assets.githubusercontent.com",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "darwin",
+      "mac_version": "14.10",
+      "chip": "arm64",
+      "is_root": "0"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_mac",
+          "green"
+        ],
+        [
+          "mac.version.ok",
+          "green"
+        ],
+        [
+          "mac.chip.apple",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.offline",
+          "red"
+        ]
+      ],
+      "verdict": "fail",
+      "exit": 20
+    }
+  },
+  {
+    "name": "windows exact Claude minimum",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "16642998272",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.0",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "ok",
+      "exit": 0
+    }
+  },
+  {
+    "name": "windows rejects tier a&b",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "16642998272",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "a&b",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.unknown",
+          "yellow"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "windows rejects tier aaaaaaaaaaaaaaaaaaaaaaaaa",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "16642998272",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "aaaaaaaaaaaaaaaaaaaaaaaaa",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.unknown",
+          "yellow"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "windows rejects tier MAX",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "16642998272",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "MAX",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.unknown",
+          "yellow"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "windows rejects tier max value",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "16642998272",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max value",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.unknown",
+          "yellow"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "notes",
+      "exit": 0
+    }
+  },
+  {
+    "name": "windows all hosts blocked",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "16642998272",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "api.anthropic.com cdn.playwright.dev claude.ai downloads.claude.ai files.pythonhosted.org github.com nodejs.org objects.githubusercontent.com playwright.download.prss.microsoft.com pypi.org raw.githubusercontent.com registry.npmjs.org release-assets.githubusercontent.com",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.offline",
+          "red"
+        ]
+      ],
+      "verdict": "fail",
+      "exit": 20
+    }
+  },
+  {
+    "name": "windows Claude below minimum",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "16642998272",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.0.99",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "",
+      "net_filtered": "0",
+      "net_untrusted": "0",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.old",
+          "red"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.ok",
+          "green"
+        ]
+      ],
+      "verdict": "fail",
+      "exit": 20
+    }
+  },
+  {
+    "name": "darwin offline supersedes partial TLS evidence",
+    "platform": "darwin",
+    "facts": {
+      "memory_bytes": "17179869184",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "api.anthropic.com cdn.playwright.dev claude.ai downloads.claude.ai files.pythonhosted.org github.com nodejs.org objects.githubusercontent.com playwright.download.prss.microsoft.com pypi.org raw.githubusercontent.com registry.npmjs.org release-assets.githubusercontent.com",
+      "net_filtered": "1",
+      "net_untrusted": "1",
+      "ci_runner": "0",
+      "platform": "darwin",
+      "mac_version": "14.10",
+      "chip": "arm64",
+      "is_root": "0"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_mac",
+          "green"
+        ],
+        [
+          "mac.version.ok",
+          "green"
+        ],
+        [
+          "mac.chip.apple",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.offline",
+          "red"
+        ]
+      ],
+      "verdict": "fail",
+      "exit": 20
+    }
+  },
+  {
+    "name": "windows offline supersedes partial TLS evidence",
+    "platform": "windows",
+    "facts": {
+      "memory_bytes": "16642998272",
+      "disk_free_bytes": "50000000000",
+      "claude_found": "1",
+      "claude_version": "2.1.328",
+      "logged_in": "1",
+      "subscription_type": "max",
+      "net_blocked": "api.anthropic.com cdn.playwright.dev claude.ai downloads.claude.ai files.pythonhosted.org github.com nodejs.org objects.githubusercontent.com playwright.download.prss.microsoft.com pypi.org raw.githubusercontent.com registry.npmjs.org release-assets.githubusercontent.com",
+      "net_filtered": "1",
+      "net_untrusted": "1",
+      "ci_runner": "0",
+      "platform": "windows",
+      "win_build": "22631",
+      "win_edition": "client",
+      "arch": "x64",
+      "admin": "1",
+      "virt": "on",
+      "managed": "0",
+      "sandbox_user": "same",
+      "wsl_launch": "ok"
+    },
+    "expect": {
+      "lines": [
+        [
+          "check.platform_windows",
+          "green"
+        ],
+        [
+          "win.version.ok",
+          "green"
+        ],
+        [
+          "win.arch.ok",
+          "green"
+        ],
+        [
+          "memory.ok",
+          "green"
+        ],
+        [
+          "disk.ok",
+          "green"
+        ],
+        [
+          "win.admin.ok",
+          "green"
+        ],
+        [
+          "win.virt.ok",
+          "green"
+        ],
+        [
+          "win.managed.ok",
+          "green"
+        ],
+        [
+          "win.sandbox_user.ok",
+          "green"
+        ],
+        [
+          "win.wsl.ok",
+          "green"
+        ],
+        [
+          "claude.ok",
+          "green"
+        ],
+        [
+          "tier.max",
+          "green"
+        ],
+        [
+          "net.offline",
+          "red"
+        ]
+      ],
+      "verdict": "fail",
+      "exit": 20
+    }
+  }
+]

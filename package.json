@@ -1,0 +1,48 @@
+{
+  "name": "campaign-council",
+  "version": "0.1.0",
+  "private": true,
+  "engines": {
+    "node": ">=20.9.0",
+    "npm": ">=9.0.0"
+  },
+  "scripts": {
+    "dev": "NEXT_TELEMETRY_DISABLED=1 next dev -H 127.0.0.1",
+    "build": "NEXT_TELEMETRY_DISABLED=1 next build --webpack",
+    "start": "NEXT_TELEMETRY_DISABLED=1 next start -H 127.0.0.1",
+    "lint": "eslint",
+    "doctor": "node scripts/doctor.mjs",
+    "configure": "node scripts/configure-client.mjs",
+    "package:client": "node scripts/package-client.mjs",
+    "check:build": "node scripts/build-check-files.mjs",
+    "check:verify": "node scripts/build-check-files.mjs --verify",
+    "test": "vitest run && python3 -m unittest discover -s tests/scripts -p 'test_*.py'",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "gray-matter": "^4.0.3",
+    "nanoid": "^5.1.16",
+    "next": "16.3.3",
+    "playwright": "^1.62.1",
+    "react": "19.2.8",
+    "react-dom": "19.2.8",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1",
+    "typescript": "^5"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4",
+    "@testing-library/dom": "^10.4.1",
+    "@testing-library/react": "^16.3.2",
+    "@types/node": "^20",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "@vitest/ui": "^4.1.11",
+    "eslint": "^9",
+    "eslint-config-next": "16.3.3",
+    "js-yaml": "4.3.2",
+    "jsdom": "^29.1.1",
+    "tailwindcss": "^4",
+    "vitest": "^4.1.11"
+  }
+}

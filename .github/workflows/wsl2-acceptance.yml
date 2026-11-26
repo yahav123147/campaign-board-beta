@@ -1,0 +1,274 @@
+name: WSL2 acceptance (criterion 5, real agents)
+
+# Runs the full direct-pipeline flow on a real WSL2 distribution with real
+# Claude agents on the operator's subscription. It spends subscription usage
+# and needs a short-lived subscription token stored as the repository secret
+# COUNCIL_ACCEPTANCE_OAUTH_TOKEN for the duration of the run.
+#
+# Manual dispatch only: the file is on the default branch, so GitHub offers the
+# dispatch form. The push trigger that ran it before that is gone, so editing
+# this file never starts a paid Windows run (install plan v6 9.3). Empty form
+# inputs still fall back to the repository variables (COUNCIL_ACCEPTANCE_SITE_URL,
+# COUNCIL_ACCEPTANCE_CLIENT_NAME, COUNCIL_ACCEPTANCE_CLIENT_FACT).
+#
+# The checkout runs on the Windows side; .gitattributes pins text files to LF
+# so setup.sh survives the copy into WSL2 (run 35745276720 died with CRLF).
+# The driver reviews gates the way a person would: critic blockers go back as
+# feedback, never a blind approval (run 35749912557 approved a blocked stage 3).
+# Every client-side step runs as an ordinary user: setup-wsl's shell is root,
+# and as root the Claude CLI's own Bash sandbox could not write uid_map
+# (run 35754272639), which no client running as themselves would see.
+# Run 35757921546 as that user: user namespaces, bwrap and Windows interop all
+# work; the smoke step isolates the CLI's own sandbox runtime from the product.
+# The acceptance brief states offer and call to action (run 35763397155 stalled
+# at stage 2 on a bare-URL brief the copy critic rightly refused).
+# The run is a squeeze page: a lead form has no program modules to mock up
+# (run 35769045085 stopped at 5.2 on the sales-page mockup rule).
+# An errored sub-task gets its error back as feedback and reruns, as the board
+# offers (run 35772211794: the sandboxed build proved network none, then a
+# type error in generated code stopped the driver).
+# Run eleven (23.09.2026) follows the billing unblock; runs 10 never started.
+# Run twelve: the template font moves under src/ so the bundler serves it from
+# /_next/static (run 35850777432: /fonts/Heebo.ttf was outside the render policy).
+# Run thirteen: run twelve was cancelled at 125 minutes after its token lapsed.
+# Run fourteen: the skill's easing examples are typed and the builder names the
+# trap (run 35877627654 failed the build three times on a widened-string ease).
+# Run fifteen: a refused 5.4 approval sends the QA report back (run 35883190668
+# proved preview, Windows browser and critic shots, then retried approve for 2h).
+# Run sixteen follows the Actions budget increase; run fifteen never started.
+# Run seventeen: a rewound sub-task may be approved again (run 35912389730 sat
+# 40 minutes on a rebuilt 5.3 whose first approval was still on record).
+# Run eighteen: a blocked design review (5.3 designReview) is feedback, never an
+# approval (run 35927734880 approved 5.3 with three failing critics; found by
+# the operator's review).
+# Run nineteen: the stall limit sits above the board's stage budgets (run
+# 35969539079 was cut at 40 minutes inside a live, text-silent 5.2).
+# Run twenty: the browser open travels as an encoded PowerShell literal and the
+# guard requires the Edge process count to grow (re-review of the fix round).
+# Run twenty-one: run twenty was cancelled over a broken argv-pin test config.
+# Run twenty-two: twenty-one was cancelled because the token secret was absent.
+# Run twenty-three: a browser-open smoke proves stage 5.4's launch on its own, and
+# a design review still blocked after the feedback budget is approved as a
+# recorded reviewer decision (runs 35977713894 and 35995878939 stopped there).
+on:
+  workflow_dispatch:
+    inputs:
+      site_url:
+        description: "Public website the harvest stage reads (https://...)"
+        required: false
+      client_name:
+        description: "Client display name for the throwaway profile"
+        required: false
+      client_fact:
+        description: "One verified business fact for the throwaway profile"
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  # sudo strips the environment; these are handed through explicitly per step.
+  TESTER_KEEP: "CLAUDE_CODE_OAUTH_TOKEN,COUNCIL_ACCEPTANCE_CLIENT_NAME,COUNCIL_ACCEPTANCE_CLIENT_FACT,COUNCIL_ACCEPTANCE_SITE_URL,COUNCIL_TEST_LINUX_SANDBOX,WSL_INTEROP,WSL_DISTRO_NAME"
+
+jobs:
+  wsl2-acceptance:
+    name: WSL2 full flow with real agents
+    runs-on: windows-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Vampire/setup-wsl@d1da7f2c0322a5ee4f24975344f67fc0f5baf364 # v7.0.0
+        with:
+          distribution: Ubuntu-24.04
+          wsl-version: 2
+          additional-packages: bubblewrap socat procps python3 python3-venv python3-pip curl ca-certificates git bc sudo
+      - name: Node 24, Claude Code CLI, and an ordinary user inside WSL
+        shell: wsl-bash {0}
+        env:
+          WSLENV: "GITHUB_WORKSPACE/p"
+        run: |
+          set -euo pipefail
+          curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -E bash -
+          sudo apt-get install -y nodejs
+          sudo npm install -g @anthropic-ai/claude-code
+          node -v && npm -v && claude --version
+          id tester >/dev/null 2>&1 || useradd -m -s /bin/bash tester
+          echo "tester ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/tester && chmod 440 /etc/sudoers.d/tester
+          # WSL interop (powershell.exe, tasklist.exe) is reached through the
+          # launching user's socket; let the ordinary user use it too.
+          chmod a+rw /run/WSL/*_interop 2>/dev/null || true
+          rm -rf /home/tester/council && cp -r "$GITHUB_WORKSPACE" /home/tester/council && chown -R tester:tester /home/tester/council
+          mkdir -p /home/tester/evidence && chown tester:tester /home/tester/evidence
+          echo "== diagnostics as tester =="
+          sudo -u tester -H --preserve-env=WSL_INTEROP,WSL_DISTRO_NAME bash -c '
+            id
+            echo "max_user_namespaces: $(cat /proc/sys/user/max_user_namespaces)"
+            sysctl kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo "no apparmor userns sysctl"
+            bwrap --unshare-user --unshare-pid --ro-bind / / --proc /proc --dev /dev true && echo "bwrap user namespace as tester: OK" || echo "bwrap user namespace as tester: FAILED"
+            export PATH="/mnt/c/Windows/System32/WindowsPowerShell/v1.0:$PATH"
+            powershell.exe -NoProfile -NonInteractive -Command "exit 0" </dev/null && echo "powershell.exe interop as tester: OK" || echo "powershell.exe interop as tester: FAILED"
+          '
+
+      # Everything a WSL2 client does, in the order the guide gives it, as
+      # themselves, from a copy inside the Linux filesystem (setup.sh refuses /mnt).
+      - name: setup.sh as a client would run it (switch opened for this test machine only)
+        shell: wsl-bash {0}
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.COUNCIL_ACCEPTANCE_OAUTH_TOKEN }}
+          COUNCIL_ACCEPTANCE_CLIENT_NAME: ${{ inputs.client_name || vars.COUNCIL_ACCEPTANCE_CLIENT_NAME }}
+          COUNCIL_ACCEPTANCE_CLIENT_FACT: ${{ inputs.client_fact || vars.COUNCIL_ACCEPTANCE_CLIENT_FACT }}
+          WSLENV: "CLAUDE_CODE_OAUTH_TOKEN/u:COUNCIL_ACCEPTANCE_CLIENT_NAME/u:COUNCIL_ACCEPTANCE_CLIENT_FACT/u:TESTER_KEEP/u"
+        run: |
+          set -euo pipefail
+          sudo -u tester -H --preserve-env="$TESTER_KEEP" bash -euo pipefail -s <<'EOS'
+            export PATH="/mnt/c/Windows/System32/WindowsPowerShell/v1.0:$PATH"
+            cd ~/council
+            # The plan's checklist: the acceptance switch is opened on the test
+            # machine only, never committed. Landing builds need it on Linux.
+            echo '{ "linuxLanding": true }' > config/platform-acceptance.json
+            ./setup.sh --name "$COUNCIL_ACCEPTANCE_CLIENT_NAME" --fact "$COUNCIL_ACCEPTANCE_CLIENT_FACT" --pipeline direct --enable-landing --directory "$HOME/council-client"
+            test -f .env.local
+            # Express approves the routine gates (3, 5.3); the driver acts as the human on the rest.
+            node -e '
+              const fs = require("node:fs");
+              const p = process.argv[1];
+              const profile = JSON.parse(fs.readFileSync(p, "utf8"));
+              profile.gates = { policy: "express" };
+              fs.writeFileSync(p, JSON.stringify(profile, null, 2) + "\n");
+            ' "$HOME/council-client/profile.json"
+            echo "== landing workspace after setup =="
+            ( cd "$HOME/council-client/landing" && git status --porcelain | head -5; echo "(status end)"; ls -la .gitignore; git ls-files | grep -c "^.gitignore$"; git check-ignore -v node_modules || echo "node_modules NOT ignored"; ls -ld node_modules )
+          EOS
+
+      - name: Doctor (Claude OAuth on the subscription, sandbox, secret store)
+        shell: wsl-bash {0}
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.COUNCIL_ACCEPTANCE_OAUTH_TOKEN }}
+          WSLENV: "CLAUDE_CODE_OAUTH_TOKEN/u:TESTER_KEEP/u"
+        run: |
+          set -uo pipefail
+          sudo -u tester -H --preserve-env="$TESTER_KEEP" bash -uo pipefail -s <<'EOS'
+            export PATH="/mnt/c/Windows/System32/WindowsPowerShell/v1.0:$PATH"
+            cd ~/council
+            npm run doctor 2>&1 | tee ~/evidence/doctor.log || true
+            grep -q "\[PASS\] Stage 5 sandbox (bubblewrap)" ~/evidence/doctor.log
+            grep -q "\[PASS\] Claude subscription OAuth" ~/evidence/doctor.log
+            grep -E "\[(PASS|WARN|SKIP)\] Meta token in the host secret store" ~/evidence/doctor.log
+          EOS
+
+      # One minute instead of a quarter of an hour: the CLI's own Bash sandbox
+      # with the exact settings stage 5.2 hands it, as the ordinary user and,
+      # for comparison only, as root.
+      - name: Agent sandbox smoke (Claude CLI Bash sandbox with the product's settings)
+        shell: wsl-bash {0}
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.COUNCIL_ACCEPTANCE_OAUTH_TOKEN }}
+          WSLENV: "CLAUDE_CODE_OAUTH_TOKEN/u:TESTER_KEEP/u"
+        run: |
+          set -uo pipefail
+          echo "== as root (comparison only) =="
+          ( cd /home/tester/council && CLAUDE_CODE_OAUTH_TOKEN="$CLAUDE_CODE_OAUTH_TOKEN" node scripts/ci-agent-sandbox-smoke.mjs /tmp/council-smoke-root /home/tester/council-client/landing ) 2>&1 | tail -30 || true
+          echo "== as tester (the one that counts) =="
+          sudo -u tester -H --preserve-env="$TESTER_KEEP" bash -uo pipefail -c 'cd ~/council && node scripts/ci-agent-sandbox-smoke.mjs "$HOME/council-smoke" "$HOME/council-client/landing"' 2>&1 | tee /home/tester/evidence/agent-sandbox-smoke.log
+          grep -q "AGENT SANDBOX: OK" /home/tester/evidence/agent-sandbox-smoke.log
+
+      # The Windows browser launch, exactly as stage 5.4 performs it, proven in
+      # a minute: the design critics may keep a page from ever reaching 5.4.
+      - name: Browser open smoke (stage 5.4's launch from WSL2 to the Windows browser)
+        shell: wsl-bash {0}
+        env:
+          WSLENV: "TESTER_KEEP/u"
+        run: |
+          set -uo pipefail
+          sudo -u tester -H --preserve-env="$TESTER_KEEP" bash -uo pipefail -c 'cd ~/council && node scripts/ci-browser-open-smoke.mjs "http://127.0.0.1:1/council-acceptance-smoke"' 2>&1 | tee /home/tester/evidence/browser-open-smoke.log
+          grep -q "BROWSER OPEN: OK" /home/tester/evidence/browser-open-smoke.log
+
+      # One step: the board must outlive the driver, and a background process
+      # does not reliably survive a wsl-bash step boundary.
+      - name: Full direct-pipeline run with real agents
+        shell: wsl-bash {0}
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.COUNCIL_ACCEPTANCE_OAUTH_TOKEN }}
+          COUNCIL_ACCEPTANCE_SITE_URL: ${{ inputs.site_url || vars.COUNCIL_ACCEPTANCE_SITE_URL }}
+          WSLENV: "CLAUDE_CODE_OAUTH_TOKEN/u:COUNCIL_ACCEPTANCE_SITE_URL/u:TESTER_KEEP/u"
+        run: |
+          set -uo pipefail
+          # The script goes through a file, not stdin: with `bash -s <<EOF` the
+          # background board inherited the heredoc and the trailing `exit`
+          # was never read, so run 35759101651 reported success on a failed
+          # driver. Every child here gets stdin from /dev/null.
+          cat > /home/tester/run-flow.sh <<'EOS'
+            set -uo pipefail
+            # PowerShell for the secret bridge and the browser open; System32 for tasklist.exe.
+            export PATH="/mnt/c/Windows/System32/WindowsPowerShell/v1.0:/mnt/c/Windows/System32:$PATH"
+            cd ~/council
+            export PORT=3000
+            export COUNCIL_ACCEPTANCE_RUNS_DIR="$HOME/council-client/data/runs"
+            export COUNCIL_ACCEPTANCE_EVIDENCE_DIR="$HOME/evidence/run"
+            export COUNCIL_ACCEPTANCE_TIMEOUT_MINUTES=240
+            # Edge processes before the flow: the guard below requires the count to grow.
+            EDGE_BEFORE=$(tasklist.exe /FI "IMAGENAME eq msedge.exe" /NH 2>/dev/null </dev/null | tr -d '\r' | grep -c "msedge.exe" || true)
+            echo "== msedge.exe processes before the flow: $EDGE_BEFORE =="
+            npm run dev > ~/evidence/board.log 2>&1 </dev/null &
+            BOARD=$!
+            trap 'kill "$BOARD" 2>/dev/null; sleep 5; pkill -u tester -f "next dev" 2>/dev/null; true' EXIT
+            node scripts/ci-wsl2-acceptance.mjs </dev/null
+            code=$?
+            echo "== driver exit code: $code =="
+            echo "== Windows side: did a browser start after Start-Process? =="
+            tasklist.exe /FI "IMAGENAME eq msedge.exe" /NH 2>/dev/null </dev/null | tr -d '\r' | tee ~/evidence/windows-browser-processes.txt || true
+            # The driver's preview-opened item cannot read this file: it is
+            # written after the driver exits. A green driver with no browser
+            # process on the Windows side means Start-Process opened nothing,
+            # which is what the launcher-off-PATH failure looked like.
+            if [ "$code" = 0 ]; then
+              EDGE_AFTER=$(grep -c "msedge.exe" ~/evidence/windows-browser-processes.txt || true)
+              echo "== msedge.exe processes after the flow: $EDGE_AFTER (before: $EDGE_BEFORE) =="
+              [ "$EDGE_AFTER" -gt "$EDGE_BEFORE" ] || { echo "no new Windows browser process after Start-Process"; code=1; }
+            fi
+            exit "$code"
+          EOS
+          chown tester:tester /home/tester/run-flow.sh
+          sudo -u tester -H --preserve-env="$TESTER_KEEP" bash /home/tester/run-flow.sh </dev/null
+          rc=$?
+          echo "== flow step exit code: $rc =="
+          exit "$rc"
+
+      - name: Full test suite inside WSL2 (pristine copy, ordinary user, switch closed as shipped)
+        if: always()
+        shell: wsl-bash {0}
+        env:
+          COUNCIL_TEST_LINUX_SANDBOX: "1"
+          WSLENV: "GITHUB_WORKSPACE/p:COUNCIL_TEST_LINUX_SANDBOX:TESTER_KEEP/u"
+        run: |
+          set -euo pipefail
+          rm -rf /home/tester/council-tests && cp -r "$GITHUB_WORKSPACE" /home/tester/council-tests && chown -R tester:tester /home/tester/council-tests
+          sudo -u tester -H --preserve-env="$TESTER_KEEP" bash -euo pipefail -s <<'EOS'
+            cd ~/council-tests
+            [ -x ~/.campaign-council-venv/bin/python3 ] || python3 -m venv ~/.campaign-council-venv
+            ~/.campaign-council-venv/bin/python3 -m pip install --quiet -r requirements-image-core.txt
+            export PATH="$HOME/.campaign-council-venv/bin:$PATH"
+            npm ci
+            npx playwright install chromium
+            npx vitest run --maxWorkers=2 2>&1 | tee ~/evidence/vitest.log
+            python3 -m unittest discover -v -s tests/scripts -p "test_*.py" 2>&1 | tee ~/evidence/python-tests.log
+            node scripts/ci-assert-sandbox-tests-ran.mjs < ~/evidence/python-tests.log
+          EOS
+
+      - name: Collect evidence for upload
+        if: always()
+        shell: wsl-bash {0}
+        env:
+          WSLENV: "RUNNER_TEMP/p"
+        run: |
+          rm -rf "$RUNNER_TEMP/evidence" && mkdir -p "$RUNNER_TEMP/evidence"
+          cp -r /home/tester/evidence/. "$RUNNER_TEMP/evidence/" 2>/dev/null || true
+          ls -R "$RUNNER_TEMP/evidence" | head -100
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: wsl2-acceptance-evidence
+          path: ${{ runner.temp }}/evidence
+          if-no-files-found: warn

@@ -1,0 +1,70 @@
+name: Standalone check files
+
+# Dispatch on the public beta repository. Never run automatically here.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      CAMPAIGN_BOARD_REQUIRE_POWERSHELL: "1"
+      CAMPAIGN_BOARD_CHECK_NO_NETWORK: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - run: npm ci
+        shell: pwsh
+      - name: Windows PowerShell 5.1 fixtures, regressions and live privacy smoke
+        shell: powershell
+        env:
+          CAMPAIGN_BOARD_POWERSHELL: powershell
+        run: npx vitest run tests/install --maxWorkers=2
+      - name: PowerShell 7 fixtures, regressions and live privacy smoke
+        shell: pwsh
+        env:
+          CAMPAIGN_BOARD_POWERSHELL: pwsh
+        run: npx vitest run tests/install --maxWorkers=2
+  ubuntu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      CAMPAIGN_BOARD_REQUIRE_POWERSHELL: "1"
+      CAMPAIGN_BOARD_POWERSHELL: pwsh
+      CAMPAIGN_BOARD_CHECK_NO_NETWORK: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - run: npm ci
+      - run: npx vitest run tests/install --maxWorkers=2
+        shell: pwsh
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 10
+    env:
+      CAMPAIGN_BOARD_CHECK_NO_NETWORK: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - run: npm ci
+      - name: Mac fixtures, live probes and stubbed network cleanup
+        run: npx vitest run tests/install --maxWorkers=2
