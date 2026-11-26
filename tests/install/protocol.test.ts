@@ -471,6 +471,42 @@ describe("wait deadlines and informational identities", () => {
     }
   }, 20000);
 
+  it("budgets 1.8-second current, status and note reads inside a five-second wait", async () => {
+    await bash('cb_set_current platform "$1"; cb_write_status platform "$1" running null null null ""', [a]);
+    const start = performance.now();
+    const result = await bash(`
+      eval "$(declare -f cb_get_current | /usr/bin/sed '1s/cb_get_current/cb_original_current/')"
+      eval "$(declare -f cb__load_status | /usr/bin/sed '1s/cb__load_status/cb_original_status/')"
+      cb_get_current() { /bin/sleep 1.8; cb_original_current "$@"; }
+      cb__load_status() { /bin/sleep 1.8; cb_original_status "$@"; }
+      cb_print_notes() { /bin/sleep 1.8; }
+      cb_wait platform 5
+    `);
+    expect(performance.now() - start).toBeLessThan(5200);
+    expect(result).toEqual({ code: 30, stdout: "@@board step=platform status=running code=WORKER_RUNNING\n", stderr: "" });
+  }, 10000);
+
+  it("prints cached notes at timeout without another read", async () => {
+    await running();
+    expect(await bash(`
+      cb_print_notes() { [ "$SECONDS" -lt "$cb_deadline" ] || return 2; echo cached; echo read >> "$CAMPAIGN_BOARD_STATE_DIR/note.reads"; }
+      cb_lock_probe() { cb_deadline=$SECONDS; return 30; }
+      cb_wait deps 5
+    `)).toEqual({ code: 30, stdout: "cached\n@@board step=deps status=running code=WORKER_RUNNING\n", stderr: "" });
+    expect(await fs.readFile(path.join(state, "note.reads"), "utf8")).toBe("read\n");
+  });
+
+  it("retains cached notices if a later poll runs out of time before reading notes", async () => {
+    await running();
+    expect(await bash(`
+      cb_reads=0
+      cb__load_status() { cb_reads=$((cb_reads + 1)); [ "$cb_reads" -lt 2 ] || cb_deadline=$SECONDS; return 1; }
+      cb_print_notes() { echo cached; }
+      cb_lock_probe() { return 30; }
+      cb_wait deps 5
+    `)).toEqual({ code: 30, stdout: "cached\n@@board step=deps status=running code=WORKER_RUNNING\n", stderr: "" });
+  });
+
   it("bounds Mac orphan diagnostics even with slow helpers", async () => {
     await running();
     const start = performance.now();

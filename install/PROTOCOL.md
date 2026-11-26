@@ -53,6 +53,32 @@ in the destination folder followed by rename. `phases/<step>.current` MUST hold
 the attempt id of the latest accepted `start`. A rejected duplicate start MUST
 leave it unchanged.
 
+`phases/<step>.notes` carries notices for one attempt. Its first line is the
+32-character attempt id. Subsequent lines contain a message catalog key followed
+by optional space-separated `name=value` fields. Steps call
+`cb_note <message-key> [name=value ...]`; the worker supplies `CB_NOTE_STEP` and
+`CB_NOTE_ATTEMPT`. Only keys in `messages-he.json` are accepted. Names match
+`[A-Za-z][A-Za-z0-9_]{0,39}` and values match `[A-Za-z0-9_.:/+\-]{1,200}`.
+Each name must fill a `{name}` placeholder in the catalog message, with no
+missing or duplicate names. Notes never contain arbitrary prose or log output.
+
+The helper checks the current attempt and writes mode 600 using a temporary
+file and atomic rename. A mode 600 `<step>.notes.lock` serializes concurrent
+note writers within the worker, which still holds the step lock. Notes are
+limited to 128 records and 64 KiB. The message catalog has a separate 1 MiB
+read cap. Rendering a foreground message does not look up the state home.
+Old attempts cannot append; a new attempt's first notice replaces the old records.
+The normal message helpers also record worker notices, including result messages, while foreground messages only print.
+`wait` and `status` render current-attempt notes from the catalog, in order,
+before their one machine line. Stale notes are ignored and never sourced as
+shell. Readers recheck `.current` while reading. Running/timeout results include
+notices cached during polling. Notice reads are budgeted inside the polling
+deadline; timeout output prints only that cache without further reads. This lets
+the caller see memory warnings and blocked-site names without reading logs.
+If a result notice cannot be written or rendered, the result helper still prints
+its machine line and then returns library code 2. The PROTOCOL_ERROR fallback
+prints its machine line directly even when the catalog or note store is unusable.
+
 `phases/<step>.lock` MUST be a regular file with mode 600, created if missing.
 The worker MUST hold an exclusive kernel advisory lock on it using fd 9.
 Mac and Linux use `/usr/bin/perl` with `Fcntl qw(:flock)` and fixed code and
@@ -176,8 +202,10 @@ attempt. The same lost publication applies when launchd has already reaped
 the job and the initial lock reservation succeeds. Existing terminal results
 are preserved. A lock that remains held returns `fail code=WORKER_STUCK`
 without starting a replacement or changing the protected attempt's status.
-An existing PID whose start time differs from `started=` also returns
-`WORKER_STUCK`; unreadable identity never authorizes termination.
+An existing PID whose start time differs from `started=` follows the same
+label bootout and lock-probe recovery. Unreadable identity never authorizes
+recovery. Recovery always probes the lock at least once before WORKER_STUCK
+and propagates I/O errors as 2.
 
 Inherited fd 9 does not prove that the recorded group remains populated.
 A descendant can use setsid to retain that descriptor in another session,
@@ -200,8 +228,8 @@ temporary plists, created as `.job.<step>.XXXXXX`. Other steps' temporary files 
 prints its stored last line and returns 0, 10 or 20. Running snapshots print
 `running/WORKER_RUNNING` with exit 0 (only start and wait use exit 30). Missing
 status returns `fail/WORKER_LOST` with exit 20, without marking state lost.
-On Mac, when the matching owner records a gone worker PID and the step lock
-remains held, running `wait` and `status` responses instead print
+On Mac, when the matching owner records a gone or reused worker PID, the current status is still running,
+and the step lock remains held, running `wait` and `status` responses instead print
 `status=running code=WORKER_ORPHANED`. They perform no signals or recovery writes.
 `wait` prints the orphan line and returns 30 immediately; `status` returns 0.
 Claude MUST call `start` again on `WORKER_ORPHANED` so that the Mac launcher can recover the orphan before retrying.
@@ -371,8 +399,10 @@ There are two exceptions to our own pinned artifact hash checks:
   endpoint and private-file rules. It requires a shell shebang and a size below
   the lock's byte limit (currently 1 MB), records its SHA-256 in the private step log, runs it with `/bin/bash`,
   checks the resulting CLI against `rules.json`'s `claude.minVersion`, and runs
-  `/usr/bin/codesign --verify --strict` on every candidate, including before a
-  skip. Unsigned candidates are passed over. It refuses root. Only a fake
+  `/usr/bin/codesign --verify --strict -R='anchor apple generic and certificate leaf[subject.OU] = "Q6L2SF6YDW"'` on every candidate, including before a
+  skip. Candidates without Anthropic's signature are passed over, including npm
+  wrappers. The selected native path is recorded in the private log and the
+  Claude block in `env`, so the board uses that executable. It refuses root. Only a fake
   script installed through the test curl under `CAMPAIGN_BOARD_TEST=1` skips
   the signature check. Installer output stays in the private step log.
 - Chromium and its companion artifacts use the pinned Playwright package's
@@ -385,7 +415,10 @@ Python builds are verified by uv's built-in hashes, wheels by
 `--require-hashes`, and npm packages by `package-lock.json` integrity.
 Inherited `UV_*`, `PIP_*` and npm configuration variables (any case) are
 cleared, except for `npm_config_cafile` in any case. `NODE_TLS_REJECT_UNAUTHORIZED`
-is removed; CA settings and proxy variables are preserved.
+is removed; CA settings and proxy variables are preserved. npm additionally
+runs through `env -i` with an explicit PATH, account HOME, temporary directory,
+CA and proxy allowlist, plus `--userconfig=/dev/null --strict-ssl=true`.
+Non-identifier npm variables cannot bypass that allowlist.
 
 Python is installed by the pinned uv into `tools/python`, with a managed venv
 at the account database home plus `/.campaign-council-venv`. Its success marker
@@ -409,3 +442,68 @@ protocol state root. `CAMPAIGN_BOARD_STATE_DIR` follows the shared protocol
 rules even outside test mode. Real Node and uv download, extraction and version
 tests are opt-in via
 `CAMPAIGN_BOARD_REAL_DOWNLOADS=1` on macOS.
+
+## Mac platform and account steps
+
+`board.sh start` / `wait` / `status` accept `selftest`, `platform`, `clt`,
+`node`, `python`, `claude-install`, `deps` and `browser`. `claude-find`,
+`claude-login` and `claude-status` are short foreground commands with one
+result line and exit 0, 10 or 20. Unknown command and step names are refused.
+
+`platform` reads the shared version, chip, memory (including tolerance) and
+home-volume disk rules. It refuses root. Low recommended memory prints a
+catalog warning; memory below the minimum fails. Every Mac endpoint is checked
+with Apple curl system trust and compared with Mozilla fingerprints and issuer
+key identifiers using the check script's chain method. A host that fails system
+trust names the affected site using the catalog, without printing network output.
+Networks requiring an explicit proxy are not supported at launch; transparent
+filters such as NetFree are in scope. Probes inherit the worker's environment,
+and proxy values are never expanded into command arguments. The launchd plist
+does not copy the caller's proxy environment. The clean npm environment also
+excludes proxy variables. If system trust passes but the direct certificate probe
+has no usable chain, it retries once, logs that
+inspection could not be determined, and treats that host as not filtered. Root
+inspection returns 0 to continue, 1 for blocked, and any other value becomes
+PROTOCOL_ERROR rather than FILTER_BLOCKED.
+
+After consent has been obtained by the caller, inspection exports only public
+System/login certificates whose self-signed root verifies the observed chain,
+is absent from the Mozilla roots, and passes Apple's SSL trust check for that
+host. Unrelated roots are not selected. `ca/inspection.pem` contains those roots;
+`ca/ca.pem` combines `/etc/ssl/cert.pem` with them. Both are mode 600 inside a
+mode 700 folder. The CA block exports CURL_CA_BUNDLE, SSL_CERT_FILE,
+npm_config_cafile and REQUESTS_CA_BUNDLE to the combined file; NODE_EXTRA_CA_CERTS
+points only to inspection.pem. A clean network removes only the owned CA block.
+
+Owned CA and Claude blocks in the mode 600 `env` file are rewritten atomically
+under `env.lock`, preserving PATH and other lines. `clt-requested` records the
+Apple dialog request. The step checks for a running installer first and returns
+CLT_INSTALLING before probing git. Otherwise it verifies the selected developer
+directory's git plus a successful system git version before proceeding.
+If git fails in a selected `*.app/Contents/Developer` folder, CLT_LICENSE asks
+the user to open Xcode and accept its terms. A broken CLT-only directory falls
+through to another installation request.
+
+All three foreground Claude commands reject non-Darwin platforms before setup.
+Claude discovery checks the caller's configured executable (captured before
+loading env), then the saved executable, using the shared resolver's absolute
+path, control-character, regular file and execute rules, then PATH,
+the account's local bin and npm's global prefix. Each version/prefix probe has a
+five-second bound. The selected path is persisted without resolving its symlink,
+so self updates keep working. Account status has a 20-second bound, suppresses
+stderr and retains JSON only in memory. The pinned Node parses only loggedIn,
+subscriptionType and planTier; before Node is available, native plutil performs
+typed key extraction. As in doctor.mjs, a nonblank subscriptionType takes
+precedence; otherwise planTier is used and a `max*` planTier counts as max.
+Both parsers return the normalized tier or `missing`; only the foreground status
+handler compares it with `claude.requiredSubscriptionType` from rules.json.
+Every present incompatible tier fails CLAUDE_TIER. Only when both tier fields
+are absent or blank does CLAUDE_TIER_UNKNOWN warn while returning ok.
+No identity fields are printed or written to logs.
+
+Login atomically writes mode 700 `login.command` from a fixed Bash template and
+an absolute, validated, shell-quoted executable, then opens it in Terminal with
+a ten-second bound. Before `auth login`, the script exports the discovery PATH
+and the five saved CA variables from the owned CA env block, each quoted with
+Bash `printf %q`, so an already-running Terminal does not need to inherit them.
+The login remains interactive; the caller polls status.

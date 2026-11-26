@@ -63,7 +63,7 @@ function setNodeArchive(file: string, platform = "darwin-arm64") {
 }
 function setupNode(platform = "darwin-arm64") {
   script(path.join(nodeDir(platform), "bin/node"), `echo v${nodeVersion}`);
-  script(path.join(nodeDir(platform), "bin/npm"), `printf '%s\\n' "$@" > "$TEST_ROOT/npm.args"
+  script(path.join(nodeDir(platform), "bin/npm"), `TEST_ROOT=${"\'" + base.replaceAll("\'", "\'\\\'\'") + "\'"}\n[ ! -e "$TEST_ROOT/npm-fail" ]\nprintf '%s\\n' "$@" > "$TEST_ROOT/npm.args"
 printf '%s\\n' "$PATH" "$NPM_CONFIG_UPDATE_NOTIFIER" "\${npm_config_cafile-}" > "$TEST_ROOT/npm.env"
 env > "$TEST_ROOT/npm.full-env"
 echo private-npm-output
@@ -325,17 +325,23 @@ exec "$TEST_ROOT/curl.original" "$@"`);
   });
   it("installs deps with the pinned node, flags and CA setting, then skips", () => {
     setupNode(); result("deps", "ok", "DEPS_OK", { npm_config_cafile: "/test/ca.pem" });
-    expect(read(path.join(base, "npm.args"))).toBe("ci\n--ignore-scripts\n--no-audit\n--no-fund\n");
+    expect(read(path.join(base, "npm.args"))).toBe("ci\n--ignore-scripts\n--no-audit\n--no-fund\n--userconfig=/dev/null\n--strict-ssl=true\n");
     expect(read(path.join(base, "npm.env"))).toBe(`${nodeDir()}/bin:${env.PATH}\nfalse\n/test/ca.pem\n`);
     result("deps", "skip", "DEPS_PRESENT");
     fs.appendFileSync(path.join(root, "package-lock.json"), "\n");
     result("deps", "ok", "DEPS_OK");
     expect(read(path.join(state, "logs/deps.log"))).toContain("private-npm-output");
   });
+  it("does not forward caller proxy credentials through the npm environment allowlist", () => {
+    setupNode();
+    const proxies = Object.fromEntries(["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "all_proxy", "no_proxy"].map(key => [key, "proxy-credential"]));
+    result("deps", "ok", "DEPS_OK", proxies);
+    expect(read(path.join(base, "npm.full-env"))).not.toContain("proxy-credential");
+  });
   it("does not retain a deps success marker after failure", () => {
     setupNode(); result("deps", "ok", "DEPS_OK");
     fs.appendFileSync(path.join(root, "package-lock.json"), "\n");
-    result("deps", "fail", "DEPS_FAILED", { NPM_FAIL: "1" });
+    write(path.join(base, "npm-fail"), ""); result("deps", "fail", "DEPS_FAILED");
     expect(fs.existsSync(path.join(root, "node_modules/.campaign-board-lock.sha256"))).toBe(false);
   });
   it("reports missing node and missing browser dependencies", () => {
@@ -426,10 +432,10 @@ exec "$TEST_ROOT/curl.original" "$@"`);
     expect(fs.existsSync(path.join(state, ".local/bin/python3.12"))).toBe(false);
   });
   it("clears npm registry overrides and retains the configured cafile", () => {
-    setupNode(); result("deps", "ok", "DEPS_OK", { npm_config_registry: "untrusted-source", NPM_CONFIG_REGISTRY: "untrusted-source", NpM_CoNfIg_ReGiStRy: "untrusted-source", NPM_CONFIG_CAFILE: "/test/ca.pem", npm_config_cafile: "/test/ca.pem" });
+    setupNode(); result("deps", "ok", "DEPS_OK", { npm_config_registry: "untrusted-source", NPM_CONFIG_REGISTRY: "untrusted-source", "npm_config_strict-ssl": "false", NpM_CoNfIg_ReGiStRy: "untrusted-source", NPM_CONFIG_CAFILE: "/test/ca.pem", npm_config_cafile: "/test/ca.pem" });
     expect(read(path.join(base, "npm.full-env"))).not.toContain("untrusted-source");
     expect(read(path.join(base, "npm.full-env"))).toContain("npm_config_cafile=/test/ca.pem");
-    expect(read(path.join(base, "npm.full-env"))).toContain("NPM_CONFIG_CAFILE=/test/ca.pem");
+    expect(read(path.join(base, "npm.full-env"))).not.toContain("npm_config_strict-ssl=false");
   });
   it("passes stall and lock size limits to curl and rejects excess bytes", () => {
     result("node", "ok", "NODE_OK");
@@ -506,7 +512,7 @@ exec "$TEST_ROOT/curl.original" "$@"`);
   it("passes over an unsigned PATH candidate for a signed local candidate", () => {
     const file = path.join(root, "install/steps/claude-install.sh");
     const verifier = path.join(base, "codesign");
-    script(verifier, '[ "$3" = "$CAMPAIGN_BOARD_STATE_DIR/.local/bin/claude" ]');
+    script(verifier, '[[ "$3" == *Q6L2SF6YDW* ]] && [ "$4" = "$CAMPAIGN_BOARD_STATE_DIR/.local/bin/claude" ]');
     write(file, read(file).replace('[ "${CAMPAIGN_BOARD_TEST-}" = 1 ]', '[ "0" = 1 ]').replace('/usr/bin/codesign', '"' + verifier + '"'));
     script(path.join(base, "bin/claude"), "echo 2.99.0");
     script(path.join(state, ".local/bin/claude"), "echo 2.99.0");

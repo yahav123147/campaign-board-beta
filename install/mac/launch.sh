@@ -27,6 +27,15 @@ cb_mac_pid_exists() {
     case "$cb_state" in *Z*) return 1 ;; *) return 0 ;; esac
 }
 
+cb_mac_owner_alive() {
+    local cb_actual cb_result
+    if cb_mac_pid_exists "$cb_o_pid"; then :; else return $?; fi
+    cb_actual=$(cb__running_op cb_proc_started "$cb_o_pid") || {
+        cb_result=$?; [ "$cb_result" -ne 30 ] || return 30; return 0;
+    }
+    [ -z "$cb_actual" ] || [ "$cb_o_started" = unavailable ] || [ "$cb_actual" = "$cb_o_started" ]
+}
+
 # Re-list after bootout, including a not-found race with worker self-unload.
 # A still-loaded label always retains its plist for the next reconciliation.
 cb_mac_unload() {
@@ -45,9 +54,10 @@ cb_mac_reap() {
     cb_mac_unload "$cb_label" || :
     cb_end=$((SECONDS + 15))
     [ "$cb_end" -le "$cb_mac_deadline" ] || cb_end=$cb_mac_deadline
-    while [ "$SECONDS" -lt "$cb_end" ]; do
+    while :; do
         if cb_lock_probe "$1"; then return 0; else cb_result=$?; fi
         [ "$cb_result" -eq 30 ] || return "$cb_result"
+        [ "$SECONDS" -lt "$cb_end" ] || break
         /bin/sleep 0.1
     done
     cb_line "$1" fail WORKER_STUCK "$cb_o_attempt"
@@ -72,16 +82,20 @@ cb_mac_mark_lost() {
 # Read-only diagnostic used by shared running-line output on Mac.
 cb_platform_running_code() {
     local cb_mac_root cb_mac_current cb_o_attempt cb_o_pid cb_o_pgid cb_o_started cb_result cb_check
+    local cb_s_attempt cb_s_status cb_s_exit cb_s_start cb_s_end cb_s_last
     cb_mac_root=$(cb__running_op cb_home) || { printf 'WORKER_RUNNING'; return; }
     cb_mac_current=$(cb__running_op cb_get_current "$1") || { printf 'WORKER_RUNNING'; return; }
     if [ -n "${2-}" ] && [ "$2" != "$cb_mac_current" ]; then printf 'WORKER_RUNNING'; return; fi
     if cb__running_op cb_mac_owner "$1"; then
-        if cb__running_op cb_mac_pid_exists "$cb_o_pid"; then cb_result=0; else cb_result=$?; fi
+        if cb__running_op cb_mac_owner_alive; then cb_result=0; else cb_result=$?; fi
         # A deadline expiration is not evidence that the worker is gone.
         if [ "$cb_result" -eq 1 ]; then
             if cb__running_op cb_lock_probe "$1"; then cb_result=0; else cb_result=$?; fi
             cb_check=$(cb__running_op cb_get_current "$1") || cb_check=''
-            if [ "$cb_result" -eq 30 ] && [ "$cb_check" = "$cb_mac_current" ]; then
+            if [ "$cb_result" -eq 30 ] && [ "$cb_check" = "$cb_mac_current" ] &&
+                cb__running_op cb__load_status "$1" && [ "$cb_s_attempt" = "$cb_mac_current" ] && [ "$cb_s_status" = running ]; then
+                cb_check=$(cb__running_op cb_get_current "$1") || cb_check=''
+                [ "$cb_check" = "$cb_mac_current" ] || { printf 'WORKER_RUNNING'; return; }
                 printf 'WORKER_ORPHANED'; return
             fi
         fi
@@ -106,15 +120,17 @@ cb_mac_reconcile() {
     fi
     if [ "$cb_reserved" = no ] && [ -z "$cb_mac_current" ]; then return 0; fi
     if [ "$cb_reserved" = no ] && cb_mac_owner "$1"; then
-        if cb_mac_pid_exists "$cb_o_pid"; then
-            cb_actual=$(cb_proc_started "$cb_o_pid") || cb_actual=''
-            if [ -n "$cb_actual" ] && [ "$cb_actual" != "$cb_o_started" ]; then
-                cb_line "$1" fail WORKER_STUCK "$cb_o_attempt"; return 20
-            fi
+        if cb_mac_owner_alive; then :
         else
+            cb_result=$?
+            [ "$cb_result" -eq 1 ] || return "$cb_result"
             if cb_mac_reap "$1"; then :; else return $?; fi
             if cb__state_lock_acquire "$1"; then cb_reserved=yes
-            else cb_line "$1" fail WORKER_STUCK "$cb_o_attempt"; return 20; fi
+            else
+                cb_result=$?
+                [ "$cb_result" -eq 30 ] || return "$cb_result"
+                cb_line "$1" fail WORKER_STUCK "$cb_o_attempt"; return 20
+            fi
         fi
     fi
     if [ "$cb_reserved" = yes ] && [ -n "$cb_mac_current" ]; then

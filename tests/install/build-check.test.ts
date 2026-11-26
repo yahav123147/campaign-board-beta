@@ -103,6 +103,14 @@ describe("standalone check generator", () => {
     for (const match of native.matchAll(/\$result\.Code = '(NATIVE_UNAVAILABLE)'/g)) used.add(match[1]);
     const tools = await fs.readFile("install/lib/tools.sh", "utf8");
     for (const match of tools.matchAll(/cb_key=(install\.[a-z_]+\.[a-z_]+)/g)) used.add(match[1]);
+    const macSteps = (await Promise.all(["install/steps/platform.sh", "install/steps/clt.sh", "install/mac/claude.sh"]
+      .map(file => fs.readFile(file, "utf8")))).join("\n");
+    for (const match of macSteps.matchAll(/cb_mac_result\s+(?:"[^"]*"|[a-z-]+)\s+(?:ok|skip|fail|need-user)\s+([A-Z][A-Z0-9_]+)/g)) used.add(`install.mac.${match[1]}`);
+    for (const match of macSteps.matchAll(/cb_mac_message\s+([A-Z][A-Z0-9_]+)|cb_claude_code=([A-Z][A-Z0-9_]+)/g)) used.add(`install.mac.${match[1] ?? match[2]}`);
+    for (const line of (await fs.readFile("install/endpoints.txt", "utf8")).split("\n")) {
+      const [host, platform] = line.split(/\s+/);
+      if (["both", "mac"].includes(platform)) used.add(`install.mac.site.${host}`);
+    }
     const protocol = await fs.readFile("install/PROTOCOL.md", "utf8");
     for (const match of protocol.matchAll(/`(worker\.[a-z_]+)`/g)) used.add(match[1]);
     expect([...used].sort()).toEqual(Object.keys(messages).sort());

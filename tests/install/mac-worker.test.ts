@@ -155,6 +155,48 @@ cb_mac_reap selftest
     expect(result).toMatchObject({ code: 0, stdout: "" });
   });
 
+  it.each([0, 2, 30])("probes even at the recovery deadline and preserves result %s", async probe => {
+    const result = await run("/bin/bash", ["--norc", "-uc", `
+source "$1/install/lib/protocol.sh"
+source "$1/install/mac/launch.sh"
+cb_mac_uid=123; cb_o_attempt=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+cb_mac_deadline=0; cb_mutex_step=selftest
+cb_mac_unload() { :; }
+probe=$2; cb_lock_probe() { echo probed; return "$probe"; }
+cb_mac_reap selftest
+`, "late-probe", repo, String(probe)]);
+    expect(result.stdout).toContain("probed");
+    expect(result.code).toBe(probe === 30 ? 20 : probe);
+  });
+
+  it.each(["install/lib/protocol.sh", "protocol.sh"])("loads worker signal helpers after sourcing %s and changing directory", async relative => {
+    const result = await run("/bin/bash", ["--norc", "-uc", `
+cd "$1"
+[ "$2" != protocol.sh ] || cd install/lib
+source "$2"
+cd /
+cb_start_prepare selftest >/dev/null || exit $?
+cb__mutex_release
+cb_run_attempt selftest "$cb_start_attempt" -- /bin/echo '@@board step=selftest status=ok code=SELFTEST_OK'
+`, "relative-source", repo, relative]);
+    expect(result.code, result.stderr).toBe(0);
+    expect((await phase()).status).toBe("ok");
+  });
+
+  it("never reports an orphan after the current status became terminal", async () => {
+    const result = await run("/bin/bash", ["--norc", "-uc", `
+source "$1/install/lib/protocol.sh"
+source "$1/install/mac/launch.sh"
+cb_get_current() { echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; }
+cb_mac_owner() { cb_o_pid=123; return 0; }
+cb_mac_owner_alive() { return 1; }
+cb_lock_probe() { return 30; }
+cb__load_status() { cb_s_attempt=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; cb_s_status=ok; }
+cb_platform_running_code selftest
+`, "terminal-orphan", repo]);
+    expect(result).toMatchObject({ code: 0, stdout: "WORKER_RUNNING" });
+  });
+
   it("provides the restart instruction for WORKER_STUCK", async () => {
     const messages = JSON.parse(await fs.readFile(path.join(repo, "install/messages-he.json"), "utf8"));
     expect(messages["worker.stuck"]).toContain("\u05dc\u05d4\u05e4\u05e2\u05d9\u05dc \u05de\u05d7\u05d3\u05e9");
@@ -162,14 +204,14 @@ cb_mac_reap selftest
   });
 
   it("rejects unknown steps and invalid arity, and shows help", async () => {
-    for (const args of [[], ["start", "../bad"], ["start", "node"], ["wait"], ["status", "selftest", "extra"], ["bogus"]]) {
+    for (const args of [[], ["start", "../bad"], ["start", "unknown-step"], ["wait"], ["status", "selftest", "extra"], ["bogus"]]) {
       expect(await entry(args)).toMatchObject({ code: 2 });
     }
     expect(await entry(["help"])).toMatchObject({ code: 0, stdout: expect.stringContaining("Usage:") });
   });
   it("refuses root before launching, without needing sudo in the test", async () => {
     expect(await run("/bin/bash", ["--norc", "-uc", '/usr/bin/id() { printf "0\\n"; }; source "$1" start selftest', "root-test", board]))
-      .toMatchObject({ code: 20, stdout: "@@board step=selftest status=fail code=RUN_AS_ROOT\n" });
+      .toMatchObject({ code: 20, stdout: expect.stringContaining("@@board step=selftest status=fail code=RUN_AS_ROOT\n") });
   });
   it("ignores every tool hook outside explicit test mode", async () => {
     const result = await run("/bin/bash", ["--norc", "-uc", 'source "$1"; cb_mac_tools; printf "%s\\n" "$cb_launchctl"', "tools", path.join(repo, "install/mac/launch.sh")],
@@ -265,8 +307,8 @@ describe.skipIf(process.platform !== "darwin" || process.getuid?.() === 0)("Mac 
     expect(await fs.readFile(path.join(state, "launchd/.job.other.stale"), "utf8")).toBe("other step");
   }, 15000);
 
-  it("rejects a reused worker PID without a signal", async () => {
-    expect(await entry(["start", "selftest"], { CAMPAIGN_BOARD_SELFTEST_SECONDS: "40" })).toMatchObject({ code: 0 });
+  it("attempts recovery of a reused worker PID through its launchd label without numeric signals", async () => {
+    expect(await entry(["start", "selftest"], { CAMPAIGN_BOARD_SELFTEST_SECONDS: "8" })).toMatchObject({ code: 0 });
     const first = await owner();
     const file = path.join(state, "phases/selftest.owner");
     await fs.writeFile(file, (await fs.readFile(file, "utf8")).replace(/^started=.*$/m, "started=another incarnation"));
@@ -278,9 +320,13 @@ describe.skipIf(process.platform !== "darwin" || process.getuid?.() === 0)("Mac 
     await fs.mkdir(path.join(proc, first.pid));
     await fs.writeFile(path.join(proc, "sys/kernel/random/boot_id"), "test-boot");
     await fs.writeFile(path.join(proc, first.pid, "stat"), `${first.pid} (worker) S ${Array(18).fill("0").join(" ")} 123\n`);
-    expect(await entry(["start", "selftest"], { CAMPAIGN_BOARD_KILL: hook, CAMPAIGN_BOARD_PROC_ROOT: proc })).toMatchObject({ code: 20, stdout: `@@board step=selftest status=fail code=WORKER_STUCK attempt=${first.attempt}\n` });
+    expect(await entry(["wait", "selftest"], { CAMPAIGN_BOARD_PROC_ROOT: proc })).toMatchObject({ code: 30, stdout: expect.stringContaining("WORKER_ORPHANED") });
+    // The fake unloads the label but deliberately does not terminate jobs.
+    // Its worker retains the lock while waiting for terminal publication.
+    expect(await entry(["start", "selftest"], { CAMPAIGN_BOARD_KILL: hook, CAMPAIGN_BOARD_PROC_ROOT: proc })).toMatchObject({ code: 20, stdout: expect.stringContaining("WORKER_STUCK") });
+    expect(await fs.readFile(path.join(state, "launchctl.calls"), "utf8")).toContain(`bootout gui/${process.getuid!()}/${labelFor(first.attempt)}`);
     expect(await fs.readFile(path.join(state, "kill.calls"), "utf8").catch(() => "")).toBe("");
-  }, 15000);
+  }, 30000);
 
   it("rejects an env file that redirects the worker state root", async () => {
     const other = path.join(state, "redirected");

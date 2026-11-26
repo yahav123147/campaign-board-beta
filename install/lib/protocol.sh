@@ -1,5 +1,6 @@
 # Shared worker protocol. Source this file with bash 3.2 or later.
 # Functions return except the documented worker signal termination path.
+cb_protocol_dir=$(CDPATH= cd -- "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 2
 
 cb_home() {
     local cb_user cb_base cb_record LC_ALL=C
@@ -62,6 +63,107 @@ cb_line() {
 cb__valid_line() {
     local LC_ALL=C cb_re='^@@board step=[a-z0-9][a-z0-9-]{0,39} status=(start|ok|skip|need-user|fail|running|lost) code=[A-Z][A-Z0-9_]{0,39}( attempt=[a-f0-9]{32})?$'
     [ "$#" -eq 1 ] && [[ $1 =~ $cb_re ]]
+}
+
+# Catalog-only notices. Worker context is passed explicitly to each step.
+# Never evaluate note contents as shell code or copy arbitrary log output.
+cb__notes() {
+    local cb_root=''
+    if [ "$1" != render ]; then cb_root=$(cb_home) || return 2; fi
+    /usr/bin/perl -MJSON::PP -MFcntl=:flock -MFile::Temp=tempfile -e '
+        use strict; use warnings;
+        my ($mode, $root, $catalog, $step, $attempt, @args) = @ARGV;
+        umask 0077;
+        sub read_file {
+            open my $in, "<", $_[0] or die "read";
+            my $limit = $_[1] // 65536;
+            my $text = "";
+            while (1) {
+                my $count = read($in, my $chunk, $limit + 1 - length($text));
+                die "read" unless defined $count;
+                last unless $count;
+                $text .= $chunk;
+                die "size" if length($text) > $limit;
+            }
+            close $in or die "close";
+            return $text;
+        }
+        eval {
+            my $messages = decode_json(read_file($catalog, 1048576));
+            sub render {
+                my ($messages, @fields) = @_;
+                my $key = shift @fields;
+                die "key" unless defined($key) && $key =~ /\A[A-Za-z0-9_.-]{1,160}\z/ &&
+                    exists($messages->{$key}) && defined($messages->{$key}) && !ref($messages->{$key});
+                my $text = $messages->{$key};
+                my %values;
+                for (@fields) {
+                    die "value" unless /\A([A-Za-z][A-Za-z0-9_]{0,39})=([A-Za-z0-9_.:\/+\-]{1,200})\z/;
+                    my ($name, $value) = ($1, $2);
+                    die "placeholder" if exists($values{$name}) || index($text, "{$name}") < 0;
+                    $values{$name} = $value;
+                }
+                $text =~ s/\{([A-Za-z][A-Za-z0-9_]*)\}/exists($values{$1}) ? $values{$1} : die "missing"/ge;
+                die "line" if $text =~ /[\r\n\x00-\x1f\x7f]/;
+                return "$text\n";
+            }
+            binmode STDOUT, ":encoding(UTF-8)";
+            if ($mode eq "render") { print render($messages, @args); exit 0; }
+            die "context" unless $step =~ /\A[a-z0-9][a-z0-9-]{0,39}\z/ && $attempt =~ /\A[a-f0-9]{32}\z/;
+            my $file = "$root/phases/$step.notes";
+            my $current = "$root/phases/$step.current";
+            my $lock;
+            if ($mode eq "write") {
+                open $lock, ">>", "$file.lock" or die "lock";
+                alarm 2; flock($lock, LOCK_EX) or die "lock"; alarm 0;
+            }
+            my $id = read_file($current); chomp $id;
+            if ($id ne $attempt) { exit 0 if $mode eq "read"; die "stale"; }
+            my @records;
+            if (-e $file) {
+                die "symlink" if -l $file;
+                my @lines = split /\n/, read_file($file);
+                my $saved = shift @lines;
+                @records = @lines if defined($saved) && $saved eq $attempt;
+            }
+            if ($mode eq "write") {
+                my $line = render($messages, @args);
+                push @records, join(" ", @args);
+                die "count" if @records > 128;
+                my $body = join("\n", $attempt, @records) . "\n";
+                die "size" if length($body) > 65536;
+                my ($out, $tmp) = tempfile(".$step.notes.XXXXXX", DIR => "$root/phases", UNLINK => 1);
+                chmod 0600, $tmp or die "mode";
+                print $out $body or die "write"; close $out or die "close";
+                rename $tmp, $file or die "rename";
+                print $line;
+            } elsif ($mode eq "read") {
+                die "count" if @records > 128;
+                my $text = join "", map { render($messages, split / /, $_) } @records;
+                my $check = read_file($current); chomp $check;
+                print $text if $check eq $attempt;
+            } else { die "mode"; }
+        };
+        exit($@ ? 2 : 0);
+    ' "$1" "$cb_root" "$cb_protocol_dir/../messages-he.json" "$2" "$3" "${@:4}" || return 2
+}
+
+cb_note() {
+    [ "$#" -ge 1 ] || return 2
+    cb__notes write "${CB_NOTE_STEP-}" "${CB_NOTE_ATTEMPT-}" "$@"
+}
+
+cb_message() {
+    if [ -n "${CB_NOTE_STEP-}" ]; then cb_note "$@"
+    else cb__notes render '' '' "$@"; fi
+}
+
+cb_print_notes() {
+    [ "$#" -eq 2 ] && cb_valid_step "$1" && cb_valid_attempt "$2" || return 2
+    local cb_root
+    cb_root=$(cb_home) || return 2
+    [ -e "$cb_root/phases/$1.notes" ] || return 0
+    cb__notes read "$1" "$2"
 }
 
 cb_new_attempt() {
@@ -377,6 +479,12 @@ cb__wait_op() {
     "$@"
 }
 
+cb__wait_cache_notes() {
+    local cb_next_notes
+    cb_next_notes=$(cb__wait_op cb_print_notes "$cb_step" "$cb_id") || return $?
+    cb_notes=$cb_next_notes
+}
+
 cb__wait_snapshot() {
     local cb_check cb_probe cb_result cb_missing=no cb_now_value cb_last cb_start=null
     cb_id=$(cb__wait_op cb_get_current "$cb_step") || {
@@ -384,6 +492,9 @@ cb__wait_snapshot() {
         [ "$cb_result" -ne 30 ] || return 30
         cb_line "$cb_step" fail WORKER_LOST; return 20
     }
+    if [ "$cb_notes_attempt" != "$cb_id" ]; then
+        cb_notes=''; cb_notes_attempt=$cb_id
+    fi
     if cb__wait_op cb__load_status "$cb_step"; then
         if [ "$cb_s_attempt" = "$cb_id" ]; then
             case "$cb_s_status" in
@@ -391,11 +502,22 @@ cb__wait_snapshot() {
                     cb_check=$(cb__wait_op cb_get_current "$cb_step") || return $?
                     [ "$cb_check" = "$cb_id" ] || return 30
                     if [ -z "$cb_s_last" ]; then cb_line "$cb_step" fail STEP_NO_RESULT "$cb_id"; return 20; fi
+                    cb_note_result=0
+                    cb__wait_cache_notes || cb_note_result=$?
+                    [ "$cb_note_result" -ne 30 ] || return 30
+                    [ -z "$cb_notes" ] || printf '%s\n' "$cb_notes"
                     printf '%s\n' "$cb_s_last"
+                    [ "$cb_note_result" -eq 0 ] || return 2
                     case "$cb_s_status" in ok) return 0 ;; need-user) return 10 ;; *) return 20 ;; esac ;;
             esac
         fi
     else [ "$?" -ne 30 ] || return 30; fi
+    if cb__wait_cache_notes; then :; else
+        cb_note_result=$?
+        [ "$cb_note_result" -ne 30 ] || return 30
+        cb_line "$cb_step" running "$cb_running_code" "$cb_id"
+        return 2
+    fi
     if cb__wait_op cb_lock_probe "$cb_step"; then :; else
         cb_probe=$?
         if [ "$cb_probe" -eq 30 ] && declare -F cb_platform_running_code >/dev/null; then
@@ -433,6 +555,7 @@ cb__wait_snapshot() {
         cb_last=$(cb_line "$cb_step" fail WORKER_LOST "$cb_id") || return 2
         cb__wait_op cb_write_status "$cb_step" "$cb_id" lost 20 "$cb_start" "$cb_now_value" "$cb_last" || return $?
     fi
+    [ -z "$cb_notes" ] || printf '%s\n' "$cb_notes"
     cb_line "$cb_step" fail WORKER_LOST "$cb_id"
     return 20
 }
@@ -445,7 +568,7 @@ cb_wait() {
     [[ $cb_max =~ $cb_re ]] && [ "$cb_max" -le 110 ] || return 2
     cb_re='^(0\.[1-9][0-9]*|1(\.[0-9]+)?|2(\.0+)?)$'
     [[ $cb_poll =~ $cb_re ]] || return 2
-    local cb_running_code=WORKER_RUNNING
+    local cb_running_code=WORKER_RUNNING cb_notes='' cb_notes_attempt='' cb_note_result=0
     local cb_step=$1 cb_root cb_id='' cb_result cb_paused=no cb_sleep cb_remaining cb_state_locked=no
     local cb_s_attempt cb_s_status cb_s_exit cb_s_start cb_s_end cb_s_last cb_mutex_step=''
     local cb_absolute_deadline=$((SECONDS + cb_max))
@@ -458,6 +581,7 @@ cb_wait() {
         [ -z "$cb_mutex_step" ] || cb__mutex_release
         [ "$cb_result" -eq 30 ] || return "$cb_result"
         if [ "$cb_running_code" = WORKER_ORPHANED ]; then
+            [ -z "$cb_notes" ] || printf '%s\n' "$cb_notes"
             cb_line "$cb_step" running "$cb_running_code" "$cb_id"
             return 30
         fi
@@ -468,7 +592,9 @@ cb_wait() {
         case "$cb_poll" in 2*|1.*) [ "$cb_remaining" -gt 1 ] || cb_sleep=1 ;; esac
         /bin/sleep "$cb_sleep"
     done
-    # Timeout is output only: never start a helper or report a stale attempt.
+    # Only print notes cached during polling; no reads start after the deadline.
+    [ -z "$cb_notes" ] || printf '%s\n' "$cb_notes"
+    # Never attach a potentially stale attempt to a timeout result.
     cb_line "$cb_step" running "$cb_running_code"
     return 30
 }
@@ -570,7 +696,7 @@ cb__worker_body() {
     (
         trap ':' TERM INT HUP
         [ -z "$cb_pending" ] || return 20
-        if "$@" </dev/null 2>> "$cb_log" | /usr/bin/tee -a "$cb_log" "$cb_capture" >/dev/null; then
+        if CB_NOTE_STEP=$cb_step CB_NOTE_ATTEMPT=$cb_attempt "$@" </dev/null 2>> "$cb_log" | /usr/bin/tee -a "$cb_log" "$cb_capture" >/dev/null; then
             cb_pipe=("${PIPESTATUS[@]}")
         else
             cb_pipe=("${PIPESTATUS[@]}")
@@ -622,7 +748,7 @@ cb__worker_body() {
 # even if the restored caller trap returns. Real PID also works in subshells.
 cb_run_attempt() {
     [ "$#" -ge 4 ] && cb_valid_step "$1" && cb_valid_attempt "$2" && [ "$3" = -- ] && [ -n "$4" ] || return 2
-    source "${BASH_SOURCE[0]%/*}/worker-signals.sh" || return 2
+    source "$cb_protocol_dir/worker-signals.sh" || return 2
     local cb_step=$1 cb_attempt=$2 cb_root cb_started=null cb_ended cb_capture='' cb_log cb_last='' cb_child=''
     local cb_traps cb_result cb_pending='' cb_deferred=yes cb_terminal=no cb_owned=no cb_self
     local cb_lock_step='' cb_lock_attempt='' cb_mutex_step=''

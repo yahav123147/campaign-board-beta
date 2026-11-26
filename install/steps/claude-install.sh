@@ -1,13 +1,13 @@
 #!/bin/bash
 set -u
-source "$(/usr/bin/dirname "${BASH_SOURCE[0]}")/../lib/tools.sh"
+source "$(/usr/bin/dirname "${BASH_SOURCE[0]}")/../lib/mac-steps.sh"
 
 cb_claude_current() {
     local cb_candidate cb_version cb_min cb_path cb_curl cb_first cb_re='^[0-9]+\.[0-9]+\.[0-9]+$'
     cb_min=$(/usr/bin/plutil -extract claude.minVersion raw -o - "$cb_board_root/install/rules.json") || return 2
     [[ $cb_min =~ $cb_re ]] || return 2
     cb_path=$(command -v claude) || cb_path=''
-    for cb_candidate in "$cb_path" "$cb_account_home/.local/bin/claude"; do
+    for cb_candidate in "${CAMPAIGN_COUNCIL_CLAUDE_BIN-}" "$cb_path" "$cb_account_home/.local/bin/claude"; do
         case "$cb_candidate" in /*) ;; *) continue ;; esac
         [ -x "$cb_candidate" ] || continue
         # Only the test curl serving a fake script can bypass native code signing.
@@ -16,7 +16,7 @@ cb_claude_current() {
         if [ "${CAMPAIGN_BOARD_TEST-}" = 1 ] && [ "$cb_curl" != /usr/bin/curl ] && [ "$cb_first" = '#!' ]; then
             :
         else
-            /usr/bin/codesign --verify --strict "$cb_candidate" || continue
+            /usr/bin/codesign --verify --strict -R='anchor apple generic and certificate leaf[subject.OU] = "Q6L2SF6YDW"' "$cb_candidate" || continue
         fi
         cb_version=$("$cb_candidate" --version) || continue
         printf '%s\n' "$cb_version"
@@ -26,7 +26,12 @@ cb_claude_current() {
             split(version, v, "."); split(minimum, m, ".");
             for (i=1; i<=3; i++) { if (v[i]+0 > m[i]+0) exit 0; if (v[i]+0 < m[i]+0) exit 1; }
             exit 0;
-        }'; then cb_claude=$cb_candidate; return 0; fi
+        }'; then
+            cb_claude=$cb_candidate
+            cb_mac_env_block claude "export CAMPAIGN_COUNCIL_CLAUDE_BIN=$(cb_mac_quote "$cb_claude")" || return 2
+            printf 'Board Claude executable: %s\n' "$cb_claude"
+            return 0
+        fi
     done
     return 1
 }

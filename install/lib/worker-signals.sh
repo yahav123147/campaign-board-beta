@@ -30,4 +30,3 @@ cb__worker_hook() {
         kill -TERM "$cb_self"
     fi
 }
-

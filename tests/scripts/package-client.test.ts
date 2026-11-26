@@ -15,6 +15,15 @@ import {
 const execFileAsync = promisify(execFile);
 const temporaryRoots: string[] = [];
 
+const macInstallerFiles = [
+  "board.sh", "orchestrator/claudeBin.mjs", "requirements-image-core.lock.txt",
+  "install/mac/launch.sh", "install/mac/worker.sh", "install/mac/claude.sh",
+  "install/lib/worker-signals.sh", "install/lib/tools.sh", "install/lib/mac-steps.sh", "install/lib/inspection.sh",
+  "install/steps/selftest.sh", "install/steps/platform.sh", "install/steps/clt.sh", "install/steps/node.sh",
+  "install/steps/python.sh", "install/steps/claude-install.sh", "install/steps/deps.sh", "install/steps/browser.sh",
+  "install/tools.lock.json",
+];
+
 async function write(root: string, relative: string, contents: string | Buffer) {
   const target = path.join(root, relative);
   await fs.mkdir(path.dirname(target), { recursive: true });
@@ -77,6 +86,7 @@ async function createRepository() {
   // חייב להכיר, אחרת שבירת אריזה אמיתית עוברת מתחת לרדאר (F101).
   await write(root, "vitest.config.mts", "export default {};\n");
   for (const required of [
+    ...macInstallerFiles,
     "config/clientProfile.ts",
     "config/standards/copy-standard.default.md",
     "config/standards/ads-standard.default.md",
@@ -292,7 +302,7 @@ describe("packageClient", () => {
     expect(listing).toContain("campaign-council/app/api/runs/route.ts");
     expect(listing).toContain("campaign-council/install/PROTOCOL.md");
     expect(listing).toContain("campaign-council/install/lib/protocol.sh");
-    for (const required of ["install/PROTOCOL.md", "install/lib/protocol.sh"]) {
+    for (const required of ["install/PROTOCOL.md", "install/lib/protocol.sh", ...macInstallerFiles]) {
       const entries = listing.trim().split("\n").filter((entry) => entry !== `campaign-council/${required}`);
       expect(() => validateArchiveEntries(entries)).toThrow(`missing required file: ${required}`);
     }
@@ -466,6 +476,8 @@ it("golden-hash fixture is portable across native platforms", async () => {
   // output format changes (then update both hashes below).
   await fs.rm(path.join(root, "install"), { recursive: true, force: true });
   await fs.cp(path.resolve("tests/fixtures/golden-install"), path.join(root, "install"), { recursive: true });
+  // Keep the new required installer entries fixed too, independent of edits.
+  for (const file of macInstallerFiles) await write(root, file, "fixture\n");
   await execFileAsync("git", ["config", "core.autocrlf", "true"], { cwd: root });
   await write(root, "שלום.txt", "portable content\n$Id$\n");
   await execFileAsync("git", ["add", "."], { cwd: root });
@@ -476,9 +488,9 @@ it("golden-hash fixture is portable across native platforms", async () => {
   const result = await packageClient({ root });
   const { gunzipSync } = await import("node:zlib");
   const digest = (data: Buffer) => createHash("sha256").update(data).digest("hex");
-  expect(digest(await fs.readFile(result.zip))).toBe("e5820cb9f10db4a6331240d53a15036fca0958d2146abc625bd3d6a798b9ed08");
+  expect(digest(await fs.readFile(result.zip))).toBe("32d456f160540f532f97796da8567a10102411430e57141cc77d5a8deb04e6f3");
   const tarHash = digest(gunzipSync(await fs.readFile(result.archive)));
-  expect(tarHash).toBe("cb2816ab16eb8f6c53ffe386fc2d1424d2e5da21754fb0ea713bb6e3dd6ca40f");
+  expect(tarHash).toBe("05f0f0c9a2166c001c50e30cd7fe1b9168aa4e4222f8399b61c98189aa674b40");
   expect(await fs.readFile(result.checksum.replace(/\.sha256$/, '.info'), 'utf8'))
     .toBe(`# tar ${tarHash}\n# zlib ${process.versions.zlib}\n`);
   try { await execFileAsync("unzip", ["-tq", result.zip]); }

@@ -279,7 +279,7 @@ cb_tools_message() {
         PLATFORM_UNSUPPORTED) cb_key=install.platform.unsupported ;;
         *) return 2 ;;
     esac
-    /usr/bin/plutil -extract "${cb_key//./\\.}" raw -o - "$cb_board_root/install/messages-he.json"
+    cb_message "$cb_key"
 }
 
 cb_tools_account_home() {
@@ -309,7 +309,7 @@ cb_tools_clean_env() {
     while IFS= read -r cb_name; do
         case "$cb_name" in
             [nN][pP][mM]_[cC][oO][nN][fF][iI][gG]_[cC][aA][fF][iI][lL][eE]) ;;
-            UV_*|PIP_*|[nN][pP][mM]_[cC][oO][nN][fF][iI][gG]_*) unset "$cb_name" ;;
+            UV_*|PIP_*|[nN][pP][mM]_[cC][oO][nN][fF][iI][gG]_*) unset "$cb_name" 2>/dev/null || : ;;
         esac
     done < <(compgen -v)
 }
@@ -322,7 +322,7 @@ cb_tools_run() {
     if cb_tools_init 2>/dev/null; then
         "$2" >> "$cb_log" 2>&1 || cb_status=fail
     fi
-    cb_tools_message "$cb_code" 2>/dev/null
+    cb_tools_message "$cb_code" 2>/dev/null || return 2
     cb_line "$cb_step" "$cb_status" "$cb_code"
     [ "$cb_status" != fail ] || return 20
 }
