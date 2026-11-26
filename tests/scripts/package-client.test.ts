@@ -585,7 +585,7 @@ function tarMembers(tar: Buffer) {
   const members: { offset: number; header: Buffer; name: string; size: number }[] = [];
   for (let offset = 0; tar[offset];) {
     const header = tar.subarray(offset, offset + 512);
-    const name = header.subarray(0, 100).toString("utf8").replace(/\0.*$/s, "");
+    const name = header.subarray(0, 100).toString("utf8").replace(/\0[\s\S]*$/, "");
     const size = Number.parseInt(header.subarray(124, 136).toString("ascii"), 8);
     members.push({ offset, header, name, size });
     offset += 512 + Math.ceil(size / 512) * 512;

@@ -162,7 +162,7 @@ cb__load_status() {
     local cb_root cb_data cb_re
     cb_root=$(cb_home) || return 2
     cb_data=$(/bin/cat "$cb_root/phases/$1.json" 2>/dev/null) || return 2
-    cb_re=$'^{\n  "attempt": "([^"\\]*)",\n  "status": "([^"\\]*)",\n  "exitCode": (null|0|-?[1-9][0-9]*),\n  "startedAt": (null|"[0-9][^"]*"),\n  "endedAt": (null|"[0-9][^"]*"),\n  "last": "([^"\\]*)"\n}$'
+    cb_re=$'^\\{\n  "attempt": "([^"\\]*)",\n  "status": "([^"\\]*)",\n  "exitCode": (null|0|-?[1-9][0-9]*),\n  "startedAt": (null|"[0-9][^"]*"),\n  "endedAt": (null|"[0-9][^"]*"),\n  "last": "([^"\\]*)"\n\\}$'
     [[ $cb_data =~ $cb_re ]] || return 2
     cb_s_attempt=${BASH_REMATCH[1]}; cb_s_status=${BASH_REMATCH[2]}; cb_s_exit=${BASH_REMATCH[3]}
     cb_s_start=${BASH_REMATCH[4]}; cb_s_end=${BASH_REMATCH[5]}; cb_s_last=${BASH_REMATCH[6]}

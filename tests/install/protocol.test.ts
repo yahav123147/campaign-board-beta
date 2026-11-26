@@ -2,7 +2,11 @@ import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe as baseDescribe, expect, it } from "vitest";
+
+// The Bash protocol library serves Mac and Linux (inside WSL) only. On a
+// Windows host bash is Git Bash, which the installer never uses.
+const describe = process.platform === "win32" ? baseDescribe.skip : baseDescribe;
 
 const library = path.resolve("install/lib/protocol.sh");
 const a = "a".repeat(32);
