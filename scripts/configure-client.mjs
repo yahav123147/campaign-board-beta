@@ -2,7 +2,7 @@
 import fs from "node:fs/promises";
 import { constants, realpathSync } from "node:fs";
 import net from "node:net";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
@@ -36,7 +36,7 @@ function suggestedClientId(name) {
   return id === "client" ? `client-${date}-${randomBytes(2).toString("hex")}` : id;
 }
 
-async function readAnswers(file) {
+export async function readAnswers(file) {
   let handle;
   try {
     if (typeof file !== "string" || !path.isAbsolute(file)) throw new Error();
@@ -342,7 +342,124 @@ function inside(root, target) {
   return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
 }
 
-async function validateNewDirectory(directory, projectRoot, home) {
+// Markers bind unfinished answers installs to this checkout and these answers.
+// The digest avoids leaving business text in the marker itself.
+async function incompleteDirectory(directory, marker) {
+  if (!marker) return false;
+  let handle;
+  try {
+    const dir = await fs.lstat(directory);
+    if (!dir.isDirectory() || dir.uid !== process.getuid()) return false;
+    handle = await fs.open(path.join(directory, ".incomplete"), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.uid !== process.getuid() || stat.nlink !== 1 || (stat.mode & 0o077) !== 0 || stat.size !== marker.length) return false;
+    return await handle.readFile("utf8") === marker ? dir : false;
+  } catch (error) {
+    if (["ENOENT", "ELOOP", "ENOTDIR"].includes(error.code)) return false;
+    throw error;
+  } finally { await handle?.close(); }
+}
+
+function incompleteMarker(projectRoot, name, fact) {
+  return createHash("sha256").update(JSON.stringify([projectRoot, name, fact])).digest("hex") + "\n";
+}
+
+// Claimed names survive partial recursive deletion, including loss of the marker.
+// Call only while holding the configuration lock; never follow a claimed symlink.
+async function removeClaimedDirectories(base) {
+  let entries;
+  try {
+    const parent = await fs.lstat(base);
+    if (!parent.isDirectory() || parent.uid !== process.getuid()) return;
+    entries = await fs.readdir(base);
+  } catch (error) { if (error.code === "ENOENT") return; throw error; }
+  for (const entry of entries) {
+    const match = /^\.([a-z0-9](?:[a-z0-9-]*[a-z0-9])?)\.removing-[0-9a-f]{16}$/.exec(entry);
+    if (!match || match[1].length > 63) continue;
+    const claimed = path.join(base, entry);
+    let stat;
+    try { stat = await fs.lstat(claimed); }
+    catch (error) { if (error.code === "ENOENT") continue; throw error; }
+    // Delete only a claim this configure verified: its record, outside the tree,
+    // names this exact directory. Anything else is preserved.
+    if (!stat.isDirectory() || stat.uid !== process.getuid()) continue;
+    const record = await readClaimRecord(claimed);
+    if (record !== claimRecord(stat)) continue;
+    // Move it to a fresh unpredictable name, then confirm it is still the recorded
+    // directory before deleting; a mismatch is kept under the .purging- name,
+    // which nothing ever sweeps.
+    const purging = path.join(base, `.${match[1]}.purging-${randomBytes(8).toString("hex")}`);
+    await fs.rename(claimed, purging);
+    let moved;
+    try { moved = await fs.lstat(purging); } catch { continue; }
+    if (!moved.isDirectory() || moved.uid !== process.getuid() || claimRecord(moved) !== record) continue;
+    await fs.rm(purging, { recursive: true });
+    await fs.rm(`${claimed}.verified`, { force: true });
+  }
+}
+
+function claimRecord(stat) {
+  return `${stat.dev}:${stat.ino}\n`;
+}
+
+async function readClaimRecord(claimed) {
+  let handle;
+  try {
+    handle = await fs.open(`${claimed}.verified`, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.uid !== process.getuid() || stat.nlink !== 1 || stat.size > 64) return null;
+    return await handle.readFile("utf8");
+  } catch (error) {
+    if (["ENOENT", "ELOOP", "ENOTDIR"].includes(error.code)) return null;
+    throw error;
+  } finally { await handle?.close(); }
+}
+
+async function hasNoClientData(directory) {
+  const data = path.join(directory, "data");
+  try {
+    const stat = await fs.lstat(data);
+    return stat.isDirectory() && (await fs.readdir(data)).length === 0;
+  } catch (error) { if (error.code === "ENOENT") return true; throw error; }
+}
+
+async function removeIncompleteDirectory(target, projectRoot, marker, id) {
+  const identity = await incompleteDirectory(target, marker);
+  if (!identity || await exists(path.join(projectRoot, ".env.local"))) return;
+  // Two phases: an unverified claim is named .claiming- (never swept); only a
+  // verified claim becomes .removing-, the only name the sweep deletes.
+  const suffix = randomBytes(8).toString("hex");
+  const claimed = path.join(path.dirname(target), `.${id}.claiming-${suffix}`);
+  const removing = path.join(path.dirname(target), `.${id}.removing-${suffix}`);
+  await fs.rename(target, claimed);
+  let verified = false;
+  try {
+    const current = await incompleteDirectory(claimed, marker);
+    verified = current && sameIdentity(identity, current) && await hasNoClientData(claimed)
+      && !await exists(path.join(projectRoot, ".env.local"));
+  } catch { /* Unverifiable claims must be preserved, including on I/O errors. */ }
+  if (!verified) {
+    try { if (!await exists(target)) await fs.rename(claimed, target); }
+    catch { /* Keep the claimed tree if restoring its original name fails. */ }
+    throw failure("CONFIGURE_EXISTS");
+  }
+  // The record lives beside the tree, so it survives an interrupted deletion.
+  await fs.writeFile(`${removing}.verified`, claimRecord(identity), { flag: "wx", mode: 0o600 });
+  await fs.rename(claimed, removing);
+  const moved = await fs.lstat(removing);
+  if (!moved.isDirectory() || !sameIdentity(identity, moved)) throw failure("CONFIGURE_EXISTS");
+  await fs.rm(removing, { recursive: true });
+  await fs.rm(`${removing}.verified`, { force: true });
+}
+
+// Call only under the configuration lock after the published profile is valid.
+export async function clearIncompleteMarker(directory, projectRoot, name, fact) {
+  if (await incompleteDirectory(directory, incompleteMarker(projectRoot, name, fact))) {
+    await fs.unlink(path.join(directory, ".incomplete"));
+  }
+}
+
+async function validateNewDirectory(directory, projectRoot, home, marker, id) {
   if (!path.isAbsolute(directory) || /[\r\n\0$"\\]/.test(directory)) {
     throw new Error("Use an absolute installation directory without quotes, $, backslashes or control characters.");
   }
@@ -357,6 +474,11 @@ async function validateNewDirectory(directory, projectRoot, home) {
       if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error(`Directory path contains a symlink or non-directory: ${current}`);
     }
     if (path.dirname(current) === current) break;
+  }
+  if (marker) {
+    // Leftover claims are swept only in the default clients folder (at the start of
+    // an answers run); never in the parent of an explicit destination.
+    await removeIncompleteDirectory(target, projectRoot, marker, id);
   }
   if (await exists(target)) throw failure("CONFIGURE_EXISTS", `Installation directory already exists; nothing was overwritten: ${target}`);
   return target;
@@ -384,6 +506,7 @@ async function configureClientLocked(options, dependencies) {
   if (platform !== "darwin" && platform !== "linux") throw failure("CONFIGURE_PLATFORM", "Use macOS or Ubuntu inside WSL2. Native Windows is not supported.");
   const linuxAccepted = dependencies.linuxAccepted ?? linuxLandingAccepted();
   if (options.answers !== undefined) {
+    await removeClaimedDirectories(path.dirname(defaultClientDirectory("client", { ...dependencies, platform, home })));
     options = {
       ...options, ...await readAnswers(options.answers),
       locale: options.locale ?? "he-IL",
@@ -394,7 +517,7 @@ async function configureClientLocked(options, dependencies) {
   }
   const name = options.name?.trim();
   const fact = options.fact?.trim();
-  const id = options.id ?? suggestedClientId(name ?? "");
+  let id = options.id ?? suggestedClientId(name ?? "");
   if (!name || name.length > 160) throw new Error("Provide a client name (1-160 characters).");
   if (!fact || fact.length > 1_000) throw new Error("Provide one verified business fact (1-1000 characters).");
   if (!ID_PATTERN.test(id) || id.length > 63) throw new Error("Client ID must use lowercase letters, digits and internal hyphens (maximum 63 characters).");
@@ -410,7 +533,19 @@ async function configureClientLocked(options, dependencies) {
   const envPath = path.join(projectRoot, ".env.local");
   if (await exists(envPath)) throw failure("CONFIGURE_EXISTS", ".env.local already exists; existing installation preserved. Use a separate application clone for another client.");
   const previewPort = await previewPortFor(options);
-  const directory = await validateNewDirectory(options.directory ?? defaultClientDirectory(id, { ...dependencies, platform, home }), projectRoot, home);
+  const marker = options.answers === undefined ? undefined
+    : incompleteMarker(projectRoot, name, fact);
+  // Non-Latin names get a random id. Reuse a matching interrupted attempt so
+  // retrying cannot strand its directory when a new random id is generated.
+  if (marker && options.directory === undefined && options.id === undefined && clientIdFromName(name) === "client") {
+    const base = path.dirname(defaultClientDirectory(id, { ...dependencies, platform, home }));
+    let entries = [];
+    try { entries = await fs.readdir(base); } catch (error) { if (error.code !== "ENOENT") throw error; }
+    for (const entry of entries) {
+      if (/^client-[0-9]{8}-[a-f0-9]{4}$/.test(entry) && await incompleteDirectory(path.join(base, entry), marker)) { id = entry; break; }
+    }
+  }
+  const directory = await validateNewDirectory(options.directory ?? defaultClientDirectory(id, { ...dependencies, platform, home }), projectRoot, home, marker, id);
   const workspacePath = path.join(directory, "landing");
   const profilePath = path.join(directory, "profile.json");
   const standards = path.join(directory, "standards");
@@ -419,7 +554,9 @@ async function configureClientLocked(options, dependencies) {
 
   await fs.mkdir(path.dirname(directory), { recursive: true, mode: 0o700 });
   await fs.mkdir(directory, { mode: 0o700 });
+  let published = false;
   try {
+    if (marker) await fs.writeFile(path.join(directory, ".incomplete"), marker, { flag: "wx", mode: 0o600 });
     const privateDirectory = await fs.stat(directory);
     if ((privateDirectory.mode & 0o077) !== 0) {
       throw new Error("The destination does not support private directory permissions. In WSL2, choose a directory inside the Linux home filesystem.");
@@ -469,11 +606,13 @@ async function configureClientLocked(options, dependencies) {
       LANDING_PAGES_DIR: workspacePath,
       PREVIEW_PORT: String(previewPort),
     });
+    published = true;
+    if (marker) await fs.unlink(path.join(directory, ".incomplete"));
     return { directory, workspacePath, profilePath, dataDirectory, envPath, landingEnabled: Boolean(options.enableLanding) };
   } catch (error) {
     // This directory was exclusively created by this invocation. Nothing in a
     // previously existing installation is removed, including a concurrent env.
-    await fs.rm(directory, { recursive: true, force: true });
+    if (!published) await fs.rm(directory, { recursive: true, force: true });
     throw error;
   }
 }

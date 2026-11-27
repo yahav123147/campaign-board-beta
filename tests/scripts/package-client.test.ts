@@ -18,6 +18,7 @@ const temporaryRoots: string[] = [];
 const macInstallerFiles = [
   "board.sh", "orchestrator/claudeBin.mjs", "requirements-image-core.lock.txt",
   "install/mac/launch.sh", "install/mac/worker.sh", "install/mac/claude.sh",
+  "install/mac/finish.sh", "install/mac/launcher.template.sh", "install/lib/finish.mjs", "install/lib/install-state.sh", "install/steps/configure.sh",
   "install/lib/worker-signals.sh", "install/lib/tools.sh", "install/lib/mac-steps.sh", "install/lib/inspection.sh",
   "install/steps/selftest.sh", "install/steps/platform.sh", "install/steps/clt.sh", "install/steps/node.sh",
   "install/steps/python.sh", "install/steps/claude-install.sh", "install/steps/deps.sh", "install/steps/browser.sh",
@@ -488,9 +489,9 @@ it("golden-hash fixture is portable across native platforms", async () => {
   const result = await packageClient({ root });
   const { gunzipSync } = await import("node:zlib");
   const digest = (data: Buffer) => createHash("sha256").update(data).digest("hex");
-  expect(digest(await fs.readFile(result.zip))).toBe("32d456f160540f532f97796da8567a10102411430e57141cc77d5a8deb04e6f3");
+  expect(digest(await fs.readFile(result.zip))).toBe("10763dd2e2b1ea4ce047bea0a5b64135329e10f045cf019fbbeb7baefa601a94");
   const tarHash = digest(gunzipSync(await fs.readFile(result.archive)));
-  expect(tarHash).toBe("05f0f0c9a2166c001c50e30cd7fe1b9168aa4e4222f8399b61c98189aa674b40");
+  expect(tarHash).toBe("8cdc12168103fd1661a5ff0bee58b5d415c24790ce23b11e3be611183fa7a1b4");
   expect(await fs.readFile(result.checksum.replace(/\.sha256$/, '.info'), 'utf8'))
     .toBe(`# tar ${tarHash}\n# zlib ${process.versions.zlib}\n`);
   try { await execFileAsync("unzip", ["-tq", result.zip]); }

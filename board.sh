@@ -3,10 +3,11 @@ set -u
 
 cb_board_root=$(CDPATH= cd -- "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || exit 20
 source "$cb_board_root/install/lib/protocol.sh" || exit 20
+source "$cb_board_root/install/lib/install-state.sh" || exit 20
 
 cb_usage() {
-    printf '%s\n' 'Usage: board.sh {start|wait|status} <step> | claude-find | claude-login | claude-status | help' \
-        'Steps: selftest platform clt node python claude-install deps browser'
+    printf '%s\n' 'Usage: board.sh {start|wait|status} <step> | claude-find | claude-login | claude-status | doctor | launcher | first-start | help' \
+        'Steps: selftest platform clt node python claude-install deps browser configure'
 }
 
 cb_status() {
@@ -27,7 +28,7 @@ cb_status() {
 cb_command=${1-}
 cb_step=${2-board}
 if [ "$(/usr/bin/id -u)" = 0 ]; then
-    case "$cb_command" in claude-find|claude-login|claude-status) cb_step=$cb_command ;; esac
+    case "$cb_command" in claude-find|claude-login|claude-status|doctor|launcher|first-start) cb_step=$cb_command ;; esac
     cb_valid_step "$cb_step" || cb_step=board
     /usr/bin/plutil -extract 'install\.mac\.RUN_AS_ROOT' raw -o - "$cb_board_root/install/messages-he.json" 2>/dev/null
     cb_line "$cb_step" fail RUN_AS_ROOT
@@ -42,8 +43,8 @@ case "$cb_command" in
         exit 0 ;;
     start|wait|status)
         [ "$#" -eq 2 ] || { cb_usage >&2; exit 2; }
-        case "$cb_step" in selftest|platform|clt|node|python|claude-install|deps|browser) ;; *) cb_usage >&2; exit 2 ;; esac ;;
-    claude-find|claude-login|claude-status)
+        case "$cb_step" in selftest|platform|clt|node|python|claude-install|deps|browser|configure) ;; *) cb_usage >&2; exit 2 ;; esac ;;
+    claude-find|claude-login|claude-status|doctor|launcher|first-start)
         [ "$#" -eq 1 ] || { cb_usage >&2; exit 2; }
         cb_step=$cb_command ;;
     *) cb_usage >&2; exit 2 ;;
@@ -62,9 +63,22 @@ case "$cb_command" in
         esac ;;
     claude-find|claude-login|claude-status)
         source "$cb_board_root/install/mac/claude.sh" || exit 20
-        cb_claude_foreground "$cb_command" ;;
-    wait) cb_wait "$cb_step" ;;
-    status) cb_status "$cb_step" ;;
+        cb_output=$(cb_claude_foreground "$cb_command"); cb_result=$?
+        if [ "$cb_result" -eq 0 ]; then cb_install_record "$cb_step" || cb_result=2; fi
+        [ "$cb_result" -eq 2 ] || printf '%s\n' "$cb_output"
+        (exit "$cb_result") ;;
+    doctor|launcher|first-start)
+        source "$cb_board_root/install/mac/finish.sh" || exit 20
+        cb_output=$(cb_finish_foreground "$cb_command"); cb_result=$?
+        if [ "$cb_result" -eq 0 ]; then cb_install_record "$cb_step" || cb_result=2; fi
+        [ "$cb_result" -eq 2 ] || printf '%s\n' "$cb_output"
+        (exit "$cb_result") ;;
+    wait|status)
+        if [ "$cb_command" = wait ]; then cb_output=$(cb_wait "$cb_step"); else cb_output=$(cb_status "$cb_step"); fi
+        cb_result=$?
+        if [ "$cb_result" -eq 0 ]; then cb_install_record_stored "$cb_step" || cb_result=2; fi
+        [ "$cb_result" -eq 2 ] || printf '%s\n' "$cb_output"
+        (exit "$cb_result") ;;
 esac
 cb_result=$?
 case "$cb_result" in

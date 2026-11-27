@@ -5,8 +5,9 @@ exec 7>&- 8>&- 9>&-
 cb_board_root=$(CDPATH= cd -- "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P) || exit 20
 source "$cb_board_root/install/lib/protocol.sh" || exit 20
 source "$cb_board_root/install/mac/launch.sh" || exit 20
+source "$cb_board_root/install/lib/install-state.sh" || exit 20
 [ "$#" -eq 2 ] && cb_valid_attempt "$2" || exit 2
-case "$1" in selftest|platform|clt|node|python|claude-install|deps|browser) ;; *) exit 2 ;; esac
+case "$1" in selftest|platform|clt|node|python|claude-install|deps|browser|configure) ;; *) exit 2 ;; esac
 [ "$(/usr/bin/id -u)" != 0 ] || { cb_line "$1" fail RUN_AS_ROOT; exit 20; }
 cb_worker_root=$(cb_home) || exit 20
 /bin/mkdir -p "$cb_worker_root" || exit 20
@@ -32,8 +33,15 @@ cb_worker_pgid=$(/usr/bin/perl -e 'print getpgrp(0)') || exit 20
 cb_worker_uid=$(/usr/bin/id -u) || exit 20
 cb_worker_label="il.campaign-board.$1.$2"
 cb_worker_launchd=yes
-if cb_run_attempt "$1" "$2" -- /bin/bash "$cb_board_root/install/steps/$1.sh"; then cb_worker_result=0
+cb_worker_step() {
+    cb_install_attempt_identity "$1" "$2" || return 20
+    /bin/bash "$cb_board_root/install/steps/$1.sh"
+}
+if cb_run_attempt "$1" "$2" -- cb_worker_step "$1" "$2"; then cb_worker_result=0
 else cb_worker_result=$?; fi
+if [ "$cb_worker_result" -eq 0 ]; then
+    source "$cb_board_root/install/lib/install-state.sh" && cb_install_record_stored "$1" || cb_worker_result=20
+fi
 # Terminal state is already committed before launchd can kill this process.
 "$cb_launchctl" bootout "gui/$cb_worker_uid/$cb_worker_label" >/dev/null 2>&1 || :
 exit "$cb_worker_result"

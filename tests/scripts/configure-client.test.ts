@@ -5,6 +5,7 @@ import path from "node:path";
 import net from "node:net";
 import { pathToFileURL } from "node:url";
 import { EventEmitter, once } from "node:events";
+import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi, type TestContext } from "vitest";
 import { configureClient, defaultClientDirectory, clientIdFromName, landingQuestionOffered, runConfigure, withConfigurationLock } from "../../scripts/configure-client.mjs";
 import { getClientFeatureReadiness, validateClientProfile } from "../../config/clientProfile";
@@ -946,6 +947,186 @@ describe("configure round two regressions", () => {
     await fs.writeFile(envPath, "NO_PORT=1\n");
     await machine(["--repair-port"], "CONFIGURE_FAILED");
     expect(await fs.readFile(logPath, "utf8")).not.toContain(reminder);
+  });
+});
+
+describe("claimed incomplete directory recovery (round 3)", () => {
+  async function interruptedClient() {
+    const target = defaultClientDirectory("confidential-buyer", dependencies());
+    const marker = createHash("sha256").update(JSON.stringify([projectRoot, buyer.name, buyer.fact])).digest("hex") + "\n";
+    await fs.mkdir(target, { recursive: true, mode: 0o700 });
+    await fs.writeFile(path.join(target, ".incomplete"), marker, { mode: 0o600 });
+    await fs.mkdir(path.join(target, "data"));
+    await fs.writeFile(path.join(target, "sentinel"), "original");
+    return { target, base: path.dirname(target), marker, answers: await answersFile() };
+  }
+
+  it("preserves a replacement swapped in after marker validation and before claim", async () => {
+    const { target, base, marker, answers } = await interruptedClient();
+    const moved = path.join(base, "saved-original");
+    const open = fs.open.bind(fs);
+    let swapped = false;
+    vi.spyOn(fs, "open").mockImplementation(async (...args) => {
+      const handle = await open(...args);
+      if (String(args[0]) === path.join(target, ".incomplete") && !swapped) {
+        const read = handle.readFile.bind(handle);
+        vi.spyOn(handle, "readFile").mockImplementation(async (...readArgs) => {
+          const content = await read(...readArgs);
+          swapped = true;
+          await fs.rename(target, moved);
+          await fs.mkdir(target, { mode: 0o700 });
+          // Even a copied valid marker cannot authorize deleting a new inode.
+          await fs.writeFile(path.join(target, ".incomplete"), marker, { mode: 0o600 });
+          await fs.writeFile(path.join(target, "sentinel"), "replacement");
+          return content;
+        });
+      }
+      return handle;
+    });
+    await machine(["--answers", answers], "CONFIGURE_EXISTS");
+    expect(swapped).toBe(true);
+    expect(await fs.readFile(path.join(target, "sentinel"), "utf8")).toBe("replacement");
+    expect(await fs.readFile(path.join(moved, "sentinel"), "utf8")).toBe("original");
+    expect((await fs.readdir(base)).filter(name => name.includes(".removing-"))).toEqual([]);
+  });
+
+  it.each(["marker", "data", "occupied original"])("revalidates the claimed directory and preserves it on %s mismatch", async kind => {
+    const { target, answers } = await interruptedClient();
+    const rename = fs.rename.bind(fs);
+    let claimed = "";
+    vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
+      await rename(from, to);
+      if (String(from) !== target) return;
+      claimed = String(to);
+      if (kind === "data") await fs.writeFile(path.join(claimed, "data", "buyer.json"), "private");
+      else await fs.writeFile(path.join(claimed, ".incomplete"), "changed");
+      if (kind === "occupied original") {
+        await fs.mkdir(target);
+        await fs.writeFile(path.join(target, "sentinel"), "unrelated");
+      }
+    });
+    await machine(["--answers", answers], "CONFIGURE_EXISTS");
+    expect(claimed).toMatch(/\.confidential-buyer\.claiming-[0-9a-f]{16}$/);
+    const preserved = kind === "occupied original" ? claimed : target;
+    expect(await fs.readFile(path.join(preserved, "sentinel"), "utf8")).toBe("original");
+    if (kind === "data") expect(await fs.readFile(path.join(preserved, "data", "buyer.json"), "utf8")).toBe("private");
+    if (kind === "occupied original") {
+      expect(await fs.readFile(path.join(target, "sentinel"), "utf8")).toBe("unrelated");
+      // An unverified claim is never swept by a later run.
+      vi.restoreAllMocks();
+      await fs.rm(target, { recursive: true });
+      await machine(["--answers", answers], "CONFIGURE_OK");
+      expect(await fs.readFile(path.join(claimed, "sentinel"), "utf8")).toBe("original");
+    }
+  });
+
+  it.each(["entries", "symlink", "file"])("preserves buyer data when data contains %s", async kind => {
+    const { target, answers } = await interruptedClient();
+    const data = path.join(target, "data");
+    if (kind === "entries") await fs.writeFile(path.join(data, "buyer.json"), "private");
+    else {
+      await fs.rmdir(data);
+      if (kind === "file") await fs.writeFile(data, "private");
+      else await fs.symlink(fixture, data);
+    }
+    const remove = vi.spyOn(fs, "rm");
+    await machine(["--answers", answers], "CONFIGURE_EXISTS");
+    expect(remove).not.toHaveBeenCalled();
+    expect(await fs.readFile(path.join(target, "sentinel"), "utf8")).toBe("original");
+    expect(await fs.readFile(answers, "utf8")).toBe(JSON.stringify(buyer));
+  });
+
+  it("retries after claimed deletion lost its marker and then failed", async () => {
+    const { target, base, answers } = await interruptedClient();
+    const rm = fs.rm.bind(fs);
+    let claimed = "";
+    const remove = vi.spyOn(fs, "rm").mockImplementation(async (file, opts) => {
+      if (String(file) === target || String(file).includes(".removing-")) {
+        claimed = String(file);
+        await fs.unlink(path.join(claimed, ".incomplete"));
+        throw Object.assign(new Error("interrupted removal"), { code: "EACCES" });
+      }
+      return rm(file, opts);
+    });
+    await machine(["--answers", answers], "CONFIGURE_FAILED");
+    expect(claimed).toMatch(/\.confidential-buyer\.removing-[0-9a-f]{16}$/);
+    await expect(fs.lstat(target)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await fs.readFile(path.join(claimed, "sentinel"), "utf8")).toBe("original");
+    remove.mockRestore();
+    await machine(["--answers", answers], "CONFIGURE_OK");
+    expect(await fs.readdir(base)).toEqual(["confidential-buyer"]);
+  });
+
+  it("never sweeps claim-shaped siblings in the parent of an explicit destination", async () => {
+    const answers = await answersFile();
+    const sibling = path.join(path.dirname(directory), ".backup.removing-0123456789abcdef");
+    await fs.mkdir(sibling, { mode: 0o700 });
+    await fs.writeFile(path.join(sibling, "sentinel"), "unrelated");
+    await machine(["--answers", answers, "--directory", directory], "CONFIGURE_OK");
+    expect(await fs.readFile(path.join(sibling, "sentinel"), "utf8")).toBe("unrelated");
+  });
+
+  it("keeps a recorded claim that is replaced while its record is read", async () => {
+    const { base, answers } = await interruptedClient();
+    const claim = path.join(base, ".a.removing-0123456789abcdef");
+    await fs.mkdir(claim);
+    await fs.writeFile(path.join(claim, "sentinel"), "verified");
+    const stat = await fs.lstat(claim);
+    await fs.writeFile(`${claim}.verified`, `${stat.dev}:${stat.ino}\n`, { mode: 0o600 });
+    const open = fs.open.bind(fs);
+    vi.spyOn(fs, "open").mockImplementation(async (file, ...rest) => {
+      const handle = await open(file, ...rest);
+      if (String(file) === `${claim}.verified`) {
+        await fs.rename(claim, path.join(base, "saved-verified"));
+        await fs.mkdir(claim);
+        await fs.writeFile(path.join(claim, "sentinel"), "replacement");
+      }
+      return handle;
+    });
+    await machine(["--answers", answers], "CONFIGURE_OK");
+    vi.restoreAllMocks();
+    const purging = (await fs.readdir(base)).filter(name => name.startsWith(".a.purging-"));
+    expect(purging).toHaveLength(1);
+    expect(await fs.readFile(path.join(base, purging[0], "sentinel"), "utf8")).toBe("replacement");
+  });
+
+  it("sweeps only owned real directories with the exact bounded claim name", async () => {
+    const { base, answers } = await interruptedClient();
+    const suffix = ".removing-0123456789abcdef";
+    const valid = [`.a${suffix}`, `.${"a".repeat(63)}${suffix}`];
+    const ignored = [`.bad_id${suffix}`, `.a${suffix}0`, ".uppercase.removing-0123456789abcdeF", `.a-${suffix}`, `.${"a".repeat(64)}${suffix}`, `.link${suffix}`, `.file${suffix}`, `.foreign${suffix}`];
+    for (const name of [...valid, ...ignored.filter(name => !name.startsWith(".link") && !name.startsWith(".file"))]) {
+      await fs.mkdir(path.join(base, name));
+      await fs.writeFile(path.join(base, name, "sentinel"), name);
+    }
+    // Valid claims carry the verification record configure writes beside them.
+    for (const name of valid) {
+      const stat = await fs.lstat(path.join(base, name));
+      await fs.writeFile(path.join(base, `${name}.verified`), `${stat.dev}:${stat.ino}\n`, { mode: 0o600 });
+    }
+    // Same exact name pattern but no record, or a record naming another directory: preserved.
+    const unrecorded = `.norecord${suffix}`;
+    const mismatched = `.mismatch${suffix}`;
+    for (const name of [unrecorded, mismatched]) {
+      await fs.mkdir(path.join(base, name));
+      await fs.writeFile(path.join(base, name, "sentinel"), name);
+    }
+    await fs.writeFile(path.join(base, `${mismatched}.verified`), "1:2\n", { mode: 0o600 });
+    ignored.push(unrecorded, mismatched, `${mismatched}.verified`);
+    await fs.symlink(fixture, path.join(base, `.link${suffix}`));
+    await fs.writeFile(path.join(base, `.file${suffix}`), "keep");
+    const lstat = fs.lstat.bind(fs);
+    vi.spyOn(fs, "lstat").mockImplementation(async (...args) => {
+      const stat = await lstat(...args);
+      if (String(args[0]) === path.join(base, `.foreign${suffix}`)) Object.assign(stat, { uid: process.getuid!() + 1 });
+      return stat;
+    });
+    await machine(["--answers", answers], "CONFIGURE_OK");
+    expect((await fs.readdir(base)).sort()).toEqual([...ignored, "confidential-buyer"].sort());
+    expect((await fs.lstat(path.join(base, `.link${suffix}`))).isSymbolicLink()).toBe(true);
+    for (const name of ignored.filter(name => !name.startsWith(".link") && !name.startsWith(".file") && !name.endsWith(".verified"))) {
+      expect(await fs.readFile(path.join(base, name, "sentinel"), "utf8")).toBe(name);
+    }
   });
 });
 

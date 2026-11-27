@@ -247,6 +247,12 @@ describe.skipIf(process.platform !== "darwin" || process.getuid?.() === 0)("Mac 
     expect(await entry(["wait", "selftest"])).toMatchObject({ code: 0, stdout: terminal });
     expect(await entry(["status", "selftest"])).toMatchObject({ code: 0, stdout: terminal });
     expect(await phase()).toMatchObject({ attempt: first.attempt, status: "ok", exitCode: 0 });
+    const identity = JSON.parse(await fs.readFile(path.join(state, `phases/selftest.${first.attempt}.identity.json`), "utf8"));
+    expect(identity.boardRoot).toBe(await fs.realpath(repo));
+    expect(identity.releaseCommit).toMatch(/^(?:unknown|[a-f0-9]{40,64})$/);
+    const completed = JSON.parse(await fs.readFile(path.join(state, "install-state.json"), "utf8"));
+    expect(completed).toMatchObject(identity);
+    expect(completed.completedSteps).toEqual([{step:"selftest", completedAt:expect.any(String)}]);
     await eventually(async () => (await run(fake, ["list", labelFor(first.attempt)])).code !== 0);
     expect(await fs.readFile(path.join(state, "env"), "utf8")).toBe("export PATH=/usr/bin:/bin:/usr/sbin:/sbin\n");
     expect((await fs.stat(path.join(state, "env"))).mode & 0o777).toBe(0o600);

@@ -446,8 +446,8 @@ tests are opt-in via
 ## Mac platform and account steps
 
 `board.sh start` / `wait` / `status` accept `selftest`, `platform`, `clt`,
-`node`, `python`, `claude-install`, `deps` and `browser`. `claude-find`,
-`claude-login` and `claude-status` are short foreground commands with one
+`node`, `python`, `claude-install`, `deps`, `browser` and `configure`. `claude-find`,
+`claude-login`, `claude-status`, `doctor`, `launcher` and `first-start` are foreground commands with one
 result line and exit 0, 10 or 20. Unknown command and step names are refused.
 
 `platform` reads the shared version, chip, memory (including tolerance) and
@@ -507,3 +507,89 @@ a ten-second bound. Before `auth login`, the script exports the discovery PATH
 and the five saved CA variables from the owned CA env block, each quoted with
 Bash `printf %q`, so an already-running Terminal does not need to inherit them.
 The login remains interactive; the caller polls status.
+
+## Mac completion commands
+
+`configure` is a worker step (`board.sh start configure`, then `wait configure`).
+It reads only `<state>/answers.json`, passes that filename to the pinned Node
+configuration script, and maps its fixed result codes and catalog messages.
+The clean child environment excludes caller Node options, API credentials and
+npm settings, retains saved CA settings, and disables npm lifecycle scripts.
+Before configuration changes, the Claude path must exclude dollar signs,
+quotes, backticks, backslashes and control characters. It is always saved with
+single quotes so Next and the doctor read the same value. As soon as configuration succeeds, it removes the
+answers file, then atomically saves the Claude executable in `.env.local`
+under the configuration lock. A retry without answers validates the existing
+profile through the application's profile loader and ensures the Claude line.
+An interrupted run with answers and `.env.local` accepts `CONFIGURE_EXISTS`
+only after profile validation and matching the retained name and fact. It then
+removes answers before writing the Claude line. Both resume paths return
+`CONFIGURE_PRESENT`. Failures before successful profile creation or validation
+retain answers. Resume parsing uses an isolated environment, and lock contention
+on either resume path returns `need-user/CONFIGURE_BUSY`. Under the configuration
+lock, resume removes owned staging hard links to the published environment
+before requiring a single link. After profile validation it also clears a matching
+unfinished marker. Unrelated files and links are preserved.
+
+An answers install creates a mode 600 `.incomplete` marker immediately after
+creating its private client directory and removes it after publishing the
+environment. The marker binds the checkout and answers using a digest. With no
+`.env.local`, a retry may remove and rebuild only an owned real directory with
+a matching private regular marker. Random client ids reuse the matching
+interrupted directory. The existing configure script owns reuse and port repair.
+
+| Command | Execution | Success | User action | Failure |
+| --- | --- | --- | --- | --- |
+| `configure` | Worker | `CONFIGURE_OK`, `CONFIGURE_PRESENT` | `CONFIGURE_BUSY`, `CONFIGURE_MANY`, `CONFIGURE_PORTS_BUSY` | `CONFIGURE_FAILED`, `CONFIGURE_ANSWERS_INVALID`, `CONFIGURE_EXISTS`, `CONFIGURE_NONE`, `CONFIGURE_PLATFORM` |
+| `doctor` | Foreground | `DOCTOR_OK` | None | `DOCTOR_FAIL` |
+| `launcher` | Foreground | `LAUNCHER_OK`, `LAUNCHER_HOME` | None | `PROTOCOL_ERROR` |
+| `first-start` | Foreground | `FIRST_START_OK` | `FIRST_START_MANUAL` | `PROTOCOL_ERROR` |
+
+Foreground platform rejection uses `PLATFORM_UNSUPPORTED`; root execution uses
+`RUN_AS_ROOT`. Other entry-point infrastructure failures use `PROTOCOL_ERROR`.
+
+`board.sh doctor` is foreground and bounded to 90 seconds. It chooses a free
+loopback app port in 4310 through 4319, reads the preview port from `.env.local`
+as data, and runs the pinned Node doctor with `--json` in a clean environment.
+Only `DOCTOR_OK`, `DOCTOR_FAIL` and `doctor.fail` catalog notes with validated
+check ids reach the caller. Doctor summaries, actions and filesystem diagnostics
+are discarded. Creation and cleanup failures return `DOCTOR_FAIL`; an exit
+trap removes the temporary report on normal, failed and catchable signal exits.
+
+`board.sh launcher` generates the one catalog-named `.command` file on the
+account Desktop, or in the account home if that write fails (`LAUNCHER_HOME`
+and `launcher.home`). It is mode 700, with shell-quoted values and a fixed
+body. `<state>/launcher.path` records its location for `board.sh first-start`.
+First start hands it to `open -a Terminal <launcher>`, or returns
+`need-user/FIRST_START_MANUAL` with the catalog instruction.
+
+The launcher sources the saved environment while preserving the caller PATH,
+then prepends pinned Node and the Claude folder. It selects a free app port,
+passes the same app and preview ports to the doctor and server, checks the
+doctor before starting Next on 127.0.0.1, keeps the computer awake with
+`caffeinate -i -w`, and waits up to 90 seconds for HTTP 200 before opening the
+browser. An unsuccessful start stops its server; a successful start waits for
+that server in the Terminal window. Launcher messages come from the catalog.
+
+`<state>/install-state.json` is a mode 600 completion marker containing exactly
+`boardRoot`, `releaseCommit` (or `unknown` when unverified), and `completedSteps`.
+Release lookup reads the board's own `.git/HEAD`, following a `gitdir:` file
+and worktree `commondir` when present, then loose refs or `packed-refs`.
+Only a resolved 40- or 64-hex id is accepted; otherwise identity is `unknown`.
+It never invokes Git or `xcode-select`, discovers a containing repository, or
+depends on Command Line Tools installation.
+Each completed entry contains `step` and `completedAt` (UTC). A kernel lock
+serializes updates; a same-directory temporary file is atomically renamed.
+Entries are unique per step and retained for the same root and release. No
+answers, environment values or doctor output enter the marker. Successful
+foreground results are recorded before publication. Workers reconcile their
+stored successful result after terminal publication. Before executing a step,
+the worker saves its root and release in a mode 600 atomic
+`phases/<step>.<attempt>.identity.json` file under the step lock and prunes
+identities of other attempts for that step. `wait` and
+`status` also reconcile successful stored results only when both identities
+match the current checkout, without changing phase state. Legacy results with
+no identity do not enter the completion marker.
+Thus their phase snapshot remains read-only, but the completion marker may be
+created or refreshed. Running, failed, stale and user-action results do not
+complete a step. An I/O failure is surfaced as `PROTOCOL_ERROR` by board.sh.
