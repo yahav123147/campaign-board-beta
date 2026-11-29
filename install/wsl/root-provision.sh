@@ -30,7 +30,7 @@ if [ "${CAMPAIGN_BOARD_CLEAN:-}" != 1 ]; then
 fi
 step=root-usage
 case "${1:-}" in
-    packages|user|wslconf|ca|uninstall-user|uninstall-ca) step=root-$1 ;;
+    packages|owner|user|wslconf|ca|uninstall-user|uninstall-ca) step=root-$1 ;;
 esac
 fail() {
     printf '@@board step=%s status=fail code=%s\n' "$step" "$1"
@@ -300,6 +300,43 @@ def mail_directory(root):
     except Refused:
         raise Refused("USER_CONFLICT")
 
+def read_owner_marker():
+    # Unlike read()/parent(), this ownership query never creates or chmods paths.
+    root = absolute(override("ROOT", "/"))
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in MARKER.strip("/").split("/")[:-1]:
+            info = os.fstat(fd)
+            if info.st_uid != os.getuid() or info.st_mode & 0o022:
+                raise ValueError("unsafe directory")
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise ValueError("unsafe directory")
+        leaf = os.open(MARKER.rsplit("/", 1)[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        with os.fdopen(leaf, "rb") as stream:
+            regular(stream.fileno())
+            data = stream.read(1024 * 1024 + 1)
+            if len(data) > 1024 * 1024:
+                raise ValueError("oversize file")
+            return data
+    except FileNotFoundError:
+        return None
+    finally:
+        os.close(fd)
+
+def owner(name):
+    try:
+        entry = account(name)
+    except Refused:
+        return "need-user", "USER_NOT_OURS"
+    record = user_record(read_owner_marker() or b"", name)
+    if record and record[0] != "pending" and owns(entry, record):
+        return "ok", "USER_OURS"
+    return "need-user", "USER_NOT_OURS"
+
 def user(name):
     import grp
     entry = account(name)
@@ -308,6 +345,8 @@ def user(name):
     if entry:
         if not os.path.isdir(entry.pw_dir):
             raise Refused("USER_CONFLICT")
+        if record is None:
+            return "skip", "USER_NOT_OURS"
         if record is not None:
             if not owns(entry, record):
                 return "skip", "USER_NOT_OURS"
@@ -715,6 +754,54 @@ def packages():
     return "ok", "PACKAGES_INSTALLED"
 
 @contextlib.contextmanager
+def owner_lock():
+    # Open existing state only. Never repair permissions or create lock paths.
+    import fcntl
+    limit = float(override("ACTION_LOCK_WAIT", "60"))
+    if not 0 < limit <= 60:
+        raise Refused("ROOT_USAGE")
+    fd = None
+    try:
+        directory = os.open(absolute(override("ROOT", "/")), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            for part in ("var", "lib", "campaign-board"):
+                info = os.fstat(directory)
+                if info.st_uid != os.getuid() or info.st_mode & 0o022:
+                    raise ValueError("unsafe directory")
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+                os.close(directory)
+                directory = child
+            info = os.fstat(directory)
+            if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                raise ValueError("unsafe lock parent")
+            fd = os.open("lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        finally:
+            os.close(directory)
+    except FileNotFoundError:
+        yield False
+        return
+    try:
+        regular(fd)
+        if stat.S_IMODE(os.fstat(fd).st_mode) != 0o600:
+            raise ValueError("unsafe lock mode")
+        deadline = time.monotonic() + limit
+        while True:
+            checkpoint()
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as error:
+                if error.errno not in (errno.EACCES, errno.EAGAIN):
+                    raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise Refused("ROOT_BUSY")
+            time.sleep(min(0.1, remaining))
+        yield True
+    finally:
+        os.close(fd)
+
+@contextlib.contextmanager
 def action_lock():
     import fcntl
     limit = float(override("ACTION_LOCK_WAIT", "60"))
@@ -743,7 +830,7 @@ def action_lock():
         os.close(fd)
 
 def arguments(args):
-    counts = {"packages": 1, "user": 2, "wslconf": 2, "ca": 1, "uninstall-user": 2, "uninstall-ca": 1}
+    counts = {"packages": 1, "owner": 2, "user": 2, "wslconf": 2, "ca": 1, "uninstall-user": 2, "uninstall-ca": 1}
     if not args or args[0] not in counts or len(args) != counts[args[0]]:
         raise Refused("ROOT_USAGE")
     if len(args) == 2:
@@ -765,14 +852,17 @@ def install_signal_handlers():
 def main(args):
     install_signal_handlers()
     os.chdir("/")
-    step = "root-" + args[0] if args and args[0] in ("packages", "user", "wslconf", "ca", "uninstall-user", "uninstall-ca") else "root-usage"
+    step = "root-" + args[0] if args and args[0] in ("packages", "owner", "user", "wslconf", "ca", "uninstall-user", "uninstall-ca") else "root-usage"
     status, code = "fail", "ROOT_FAILED"
     try:
         arguments(args)
         progress(step, "start", "ROOT_STARTED")
-        actions = {"packages": packages, "user": user, "wslconf": wslconf, "ca": ca, "uninstall-user": uninstall_user, "uninstall-ca": uninstall_ca}
-        with action_lock():
-            status, code = actions[args[0]](*args[1:])
+        actions = {"packages": packages, "owner": owner, "user": user, "wslconf": wslconf, "ca": ca, "uninstall-user": uninstall_user, "uninstall-ca": uninstall_ca}
+        with (owner_lock() if args[0] == "owner" else action_lock()) as locked:
+            if args[0] == "owner" and not locked:
+                status, code = "need-user", "USER_NOT_OURS"
+            else:
+                status, code = actions[args[0]](*args[1:])
             checkpoint()
     except Refused as error:
         status, code = "fail", str(error)
@@ -785,7 +875,7 @@ def main(args):
         # after the caller closes its pipe.
         with open(os.devnull, "w") as sink:
             os.dup2(sink.fileno(), sys.stdout.fileno())
-    return 20 if status == "fail" else 0
+    return 20 if status == "fail" else 10 if status == "need-user" else 0
 
 # ROOT_MAIN
 sys.exit(main(sys.argv[1:]))

@@ -27,6 +27,10 @@ with patch.object(signal, "SIGHUP", getattr(signal, "SIGHUP", 1), create=True):
     exec(compile(PYTHON.split("# ROOT_MAIN\n")[0], str(SCRIPT), "exec"), LIB)
 
 
+def filesystem_snapshot(root):
+    return {str(path.relative_to(root)): (path.lstat().st_mode, path.lstat().st_mtime_ns)
+            for path in [root, *root.rglob("*")]}
+
 class PureTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -81,6 +85,119 @@ class PureTests(unittest.TestCase):
                 self.assertEqual(self.write_owned_config("board2"), ("skip", "WSLCONF_PRESENT"))
                 self.assertEqual(target.stat().st_mode & 0o777, 0o644)
 
+    def test_owner_is_read_only_and_requires_completed_uid_token_record(self):
+        entry = SimpleNamespace(pw_uid=1001, pw_gecos="campaign-board-T", pw_dir=str(self.root))
+        for marker, candidate, expected in [
+            (b"board:1001:T\n", entry, ("ok", "USER_OURS")),
+            (None, entry, ("need-user", "USER_NOT_OURS")),
+            (b"board:1002:T\n", entry, ("need-user", "USER_NOT_OURS")),
+            (b"board:1001:X\n", entry, ("need-user", "USER_NOT_OURS")),
+            (b"board:pending:T\n", entry, ("need-user", "USER_NOT_OURS")),
+            (b"board:1001:T\n", None, ("need-user", "USER_NOT_OURS")),
+        ]:
+            with self.subTest(marker=marker, candidate=candidate), patch.dict(LIB, read_owner_marker=lambda: marker,
+                    account=lambda name: candidate, atomic=lambda *args: self.fail("owner wrote"),
+                    run=lambda *args: self.fail("owner ran a command")):
+                self.assertEqual(LIB["owner"]("board"), expected)
+        self.assertEqual(LIB["arguments"](["owner", "board"]), ["owner", "board"])
+        with self.assertRaisesRegex(LIB["Refused"], "ROOT_USAGE"):
+            LIB["arguments"](["owner", "root"])
+
+    def test_owner_reads_without_creating_or_chmodding_state(self):
+        entry = SimpleNamespace(pw_uid=1001, pw_gecos="campaign-board-T", pw_dir=str(self.root))
+        with patch.dict(LIB, account=lambda name: entry):
+            with patch("os.mkdir", side_effect=AssertionError("owner mkdir")), patch("os.fchmod", side_effect=AssertionError("owner chmod")):
+                self.assertEqual(LIB["owner"]("board"), ("need-user", "USER_NOT_OURS"))
+            LIB["atomic"](LIB["MARKER"], b"board:1001:T\n", 0o600)
+            marker = self.root / LIB["MARKER"].lstrip("/")
+            before = marker.stat()
+            with patch("os.mkdir", side_effect=AssertionError("owner mkdir")), patch("os.fchmod", side_effect=AssertionError("owner chmod")):
+                self.assertEqual(LIB["owner"]("board"), ("ok", "USER_OURS"))
+            self.assertEqual(marker.stat().st_mtime_ns, before.st_mtime_ns)
+            self.assertEqual(marker.read_bytes(), b"board:1001:T\n")
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX file locking")
+    def test_owner_complete_dispatch_never_mutates_filesystem(self):
+        entry = SimpleNamespace(pw_uid=1001, pw_gecos="campaign-board-T", pw_dir=str(self.root))
+        state = self.root / "var/lib/campaign-board"
+        for kind, expected in [("absent", "USER_NOT_OURS"), ("ours", "USER_OURS"), ("foreign", "USER_NOT_OURS"), ("missing-lock", "USER_NOT_OURS")]:
+            with self.subTest(kind=kind):
+                if state.exists():
+                    shutil.rmtree(state)
+                if kind != "absent":
+                    state.mkdir(parents=True, mode=0o700)
+                    (state / "created-users").write_bytes(b"board:1001:T\n" if kind != "foreign" else b"board:1002:T\n")
+                    (state / "created-users").chmod(0o600)
+                    if kind != "missing-lock":
+                        (state / "lock").touch(mode=0o600)
+                before = filesystem_snapshot(self.root)
+                lines = []
+                with patch.dict(LIB, account=lambda name: entry, install_signal_handlers=lambda: None,
+                                interrupted_signal=None, progress=lambda *args: lines.append(args)), patch("os.chdir"), \
+                        patch("os.mkdir", side_effect=AssertionError("owner mkdir")), \
+                        patch("os.fchmod", side_effect=AssertionError("owner chmod")):
+                    self.assertEqual(LIB["main"](["owner", "board"]), 0 if kind == "ours" else 10)
+                self.assertEqual(lines[-1], ("root-owner", "ok" if kind == "ours" else "need-user", expected))
+                self.assertEqual(filesystem_snapshot(self.root), before)
+
+    def test_owner_prologue_and_dispatch_action_lists_agree(self):
+        import ast
+        prologue = set(re.search(r"    ([a-z|\-]+)\) step=root-", SOURCE).group(1).split("|"))
+        module = ast.parse(PYTHON)
+        main = next(node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+        actions = next(node.value for node in ast.walk(main) if isinstance(node, ast.Assign) and
+                       any(isinstance(target, ast.Name) and target.id == "actions" for target in node.targets))
+        self.assertEqual(prologue, {key.value for key in actions.keys})
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX file locking")
+    def test_owner_lock_refuses_unsafe_paths_and_contention_without_repairs(self):
+        import fcntl
+        state = self.root / "var/lib/campaign-board"
+        state.mkdir(parents=True, mode=0o700)
+        lock = state / "lock"
+        def dispatch():
+            lines = []
+            with patch.dict(LIB, install_signal_handlers=lambda: None, interrupted_signal=None,
+                            progress=lambda *args: lines.append(args)), patch("os.chdir"):
+                self.assertEqual(LIB["main"](["owner", "board"]), 20)
+            return lines[-1][2]
+        for kind in ("mode", "parent-mode", "symlink", "hardlink", "fifo", "parent-link", "uid"):
+            with self.subTest(kind=kind):
+                lock.touch(mode=0o600)
+                if kind == "mode": lock.chmod(0o644)
+                if kind == "parent-mode": state.chmod(0o755)
+                if kind == "hardlink": os.link(lock, state / "other")
+                if kind in ("symlink", "fifo"):
+                    lock.unlink()
+                    if kind == "symlink": lock.symlink_to("missing")
+                    else: os.mkfifo(lock)
+                if kind == "parent-link":
+                    state.rename(state.with_name("saved"))
+                    state.symlink_to("saved")
+                before = filesystem_snapshot(self.root)
+                if kind == "uid":
+                    real_fstat = os.fstat
+                    def wrong_uid(fd):
+                        info = real_fstat(fd)
+                        return SimpleNamespace(st_mode=info.st_mode, st_uid=info.st_uid + 1, st_nlink=info.st_nlink)
+                    with patch("os.fstat", side_effect=wrong_uid):
+                        self.assertEqual(dispatch(), "ROOT_FAILED")
+                else:
+                    self.assertEqual(dispatch(), "ROOT_FAILED")
+                self.assertEqual(filesystem_snapshot(self.root), before)
+                if kind == "parent-link":
+                    state.unlink()
+                    state.with_name("saved").rename(state)
+                lock.unlink()
+                if kind == "hardlink": (state / "other").unlink()
+                state.chmod(0o700)
+        lock.touch(mode=0o600)
+        with lock.open("rb") as held, patch.dict(os.environ, CAMPAIGN_BOARD_ACTION_LOCK_WAIT="0.05"):
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            before = filesystem_snapshot(self.root)
+            self.assertEqual(dispatch(), "ROOT_BUSY")
+            self.assertEqual(filesystem_snapshot(self.root), before)
+
     def test_test_overrides_are_gated(self):
         with patch.dict(os.environ, {"CAMPAIGN_BOARD_TEST": "0", "CAMPAIGN_BOARD_APT_GET": "/bad/tool"}):
             self.assertEqual(LIB["command"]("apt-get"), "/usr/bin/apt-get")
@@ -117,7 +234,7 @@ class PureTests(unittest.TestCase):
     def test_existing_user_and_ubuntu(self):
         from types import SimpleNamespace
         with patch.dict(LIB, read=lambda path: None, account=lambda name: SimpleNamespace(pw_uid=1000, pw_gecos="campaign-board-T", pw_dir=str(self.root))):
-            self.assertEqual(LIB["user"]("ubuntu"), ("skip", "USER_PRESENT"))
+            self.assertEqual(LIB["user"]("ubuntu"), ("skip", "USER_NOT_OURS"))
         with patch.dict(LIB, read=lambda path: None, account=lambda name: None), self.assertRaises(LIB["Refused"]) as raised:
             LIB["user"]("ubuntu")
         self.assertEqual(str(raised.exception), "USER_CONFLICT")
@@ -1354,6 +1471,28 @@ class LinuxTests(CommandTests):
         self.assertEqual(sys.platform, "linux")
         self.assertEqual(os.getuid(), 0)
         super().setUp()
+
+    def test_owner_shell_dispatch_is_read_only(self):
+        import pwd
+        name = "cbowner_" + str(os.getpid())
+        subprocess.run(["useradd", "-M", "-c", "campaign-board-T", name], check=True)
+        self.addCleanup(lambda: subprocess.run(["userdel", name], capture_output=True))
+        uid = pwd.getpwnam(name).pw_uid
+        state = self.root / "var/lib/campaign-board"
+        for kind in ("absent", "ours", "foreign", "missing-lock"):
+            with self.subTest(kind=kind):
+                if state.exists(): shutil.rmtree(state)
+                if kind != "absent":
+                    state.mkdir(parents=True, mode=0o700)
+                    (state / "created-users").write_text(f"{name}:{uid}:{'T' if kind != 'foreign' else 'X'}\n")
+                    (state / "created-users").chmod(0o600)
+                    if kind != "missing-lock": (state / "lock").touch(mode=0o600)
+                before = filesystem_snapshot(self.root)
+                value = subprocess.run(self.invocation("owner", name), input=b"", env=self.env, capture_output=True, timeout=10)
+                self.assertEqual(value.stderr, b"")
+                self.assertEqual(value.returncode, 0 if kind == "ours" else 10, value.stdout)
+                self.assertIn(b"status=ok code=USER_OURS" if kind == "ours" else b"status=need-user code=USER_NOT_OURS", value.stdout)
+                self.assertEqual(filesystem_snapshot(self.root), before)
 
     def test_leftover_home_and_mail_are_preserved(self):
         import pwd

@@ -3,6 +3,7 @@ $OutputEncoding = New-Object Text.UTF8Encoding $false
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib/native.ps1')
 . (Join-Path $PSScriptRoot 'lib/entry.ps1')
+. (Join-Path $PSScriptRoot 'lib/phases.ps1')
 $phase = if ($args.Count -eq 1 -and $args[0] -cin @('status', 'enable-wsl', 'wait-enable-wsl', 'distro')) { $args[0] } else { 'board' }
 
 function Complete-Board {
@@ -12,6 +13,13 @@ function Complete-Board {
     if ($Attempt -cmatch '\A[0-9a-f]{32}\z') { $line += " attempt=$Attempt" }
     Write-Output $line
     exit $ExitCode
+}
+
+if ($args.Count -gt 0 -and $args[0] -ceq 'source') {
+    $phase = 'source'
+    if ($args.Count -ne 3) { Complete-Board 'fail' 'USAGE' 20 }
+    $result = Save-PhaseSource $args[1] $args[2]
+    Complete-Board $result.Status $result.Code $result.ExitCode
 }
 
 if ($args.Count -ne 1 -or $args[0] -cnotin @('status', 'enable-wsl', 'wait-enable-wsl', 'distro')) { Complete-Board 'fail' 'USAGE' 2 }
@@ -24,6 +32,12 @@ try {
     $currentPath = Join-Path $phases 'enable-wsl.current'
     $pointer = Read-EntryJson (Join-Path $state 'current.json')
     if ($pointer -and ($pointer.commit -cnotmatch '\A[0-9a-fA-F]{40}\z' -or $pointer.zipSha256 -cnotmatch '\A[0-9a-f]{64}\z')) { throw 'ENTRY_STATE' }
+
+    if ($pointer) {
+        if ($null -eq $pointer.PSObject.Properties['manifestSha256']) { Complete-Board 'need-user' 'BOOT_RERUN' 10 }
+        $manifestHash = Get-EntryOptionalField $pointer 'manifestSha256'
+        if ($manifestHash -isnot [string] -or $manifestHash -cnotmatch '\A[0-9a-f]{64}\z') { throw 'ENTRY_STATE' }
+    }
 
     if ($phase -eq 'status') {
         $lock = Open-EntryLock $phases

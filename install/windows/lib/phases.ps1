@@ -1,0 +1,308 @@
+# Foreground bodies only. Load native.ps1 and entry.ps1 first.
+# A body returns exactly one result; captured child output never reaches a console.
+function New-PhaseResult {
+    param([string]$Status, [string]$Code, [string]$LastLine = '')
+    $exitCode = 20
+    if ($Status -cin @('ok', 'skip')) { $exitCode = 0 }
+    elseif ($Status -ceq 'need-user') { $exitCode = 10 }
+    return [pscustomobject]@{ Status = $Status; Code = $Code; ExitCode = $exitCode; LastLine = $LastLine }
+}
+
+function Get-PhaseTimeout {
+    param([int]$Milliseconds)
+    if ($env:CAMPAIGN_BOARD_TEST -ceq '1' -and $env:CAMPAIGN_BOARD_PHASE_TIMEOUT_MS -cmatch '\A[1-9][0-9]{0,7}\z') {
+        return [Math]::Min($Milliseconds, [int]$env:CAMPAIGN_BOARD_PHASE_TIMEOUT_MS)
+    }
+    return $Milliseconds
+}
+
+function Convert-PhaseResult {
+    param($Native, [string]$Step, [string]$TimeoutCode = 'STEP_TIMEOUT')
+    if ($Native.TimedOut) { return (New-PhaseResult 'fail' $TimeoutCode) }
+    if ($Native.Code -or $Native.StdoutTruncated) { return (New-PhaseResult 'fail' 'PROTOCOL_ERROR') }
+    $last = ''
+    foreach ($line in ($Native.Stdout -split '\r?\n')) { if ($line.Length -gt 0) { $last = $line } }
+    if ($last -cnotmatch '\A@@board step=([a-z0-9][a-z0-9-]{0,39}) status=(ok|skip|fail|need-user|running) code=([A-Z][A-Z0-9_]{0,39})\z') {
+        return (New-PhaseResult 'fail' 'PROTOCOL_ERROR')
+    }
+    $actualStep = $Matches[1]; $status = $Matches[2]; $code = $Matches[3]
+    if ($actualStep -cne $Step) { return (New-PhaseResult 'fail' 'PROTOCOL_ERROR') }
+    # Linux's busy lock is actionable, not a terminal success or a new worker.
+    if ($status -ceq 'running') {
+        if ($code -ceq 'STEP_BUSY' -and $Native.ExitCode -eq 30) { return (New-PhaseResult 'need-user' $code $last) }
+        return (New-PhaseResult 'fail' 'PROTOCOL_ERROR')
+    }
+    $result = New-PhaseResult $status $code $last
+    if ($Native.ExitCode -ne $result.ExitCode) { return (New-PhaseResult 'fail' 'PROTOCOL_ERROR') }
+    return $result
+}
+
+function Test-PhaseLinuxName {
+    param([string]$Name)
+    $denied = @('root', 'daemon', 'bin', 'sys', 'sync', 'games', 'man', 'lp', 'mail', 'news', 'uucp', 'proxy', 'www-data', 'backup', 'list', 'irc', 'nobody', 'messagebus', 'syslog', 'admin', 'sudo', 'adm', 'wheel', 'staff', 'lxd', 'docker', 'plugdev', 'netdev', 'users', 'ubuntu')
+    return ($Name -cmatch '\A[a-z_][a-z0-9_-]{0,31}\z' -and $Name -cnotin $denied -and !$Name.StartsWith('systemd-', [StringComparison]::Ordinal))
+}
+
+function Get-PhaseLinuxName {
+    param([string[]]$Excluded = @(), [switch]$RootReady, [string]$After = '')
+    try {
+        $state = Get-EntryRoot
+        [void][IO.Directory]::CreateDirectory($state)
+        $path = Join-Path $state 'linux-user.json'
+        $saved = $null
+        try { $saved = Read-EntryJson $path } catch {}
+        if ($saved -and (Test-PhaseLinuxName (Get-EntryOptionalField $saved 'name')) -and (Get-EntryOptionalField $saved 'name') -cnotin $Excluded) { return (New-PhaseResult 'ok' 'LINUX_NAME_SAVED') }
+        $windowsName = [Environment]::UserName
+        if ($env:CAMPAIGN_BOARD_TEST -ceq '1' -and (Test-Path Env:CAMPAIGN_BOARD_WINDOWS_NAME)) { $windowsName = $env:CAMPAIGN_BOARD_WINDOWS_NAME }
+        $candidate = $windowsName.ToLowerInvariant()
+        $names = @()
+        if (Test-PhaseLinuxName $candidate) { $names += $candidate }
+        $names += @('board', 'board2', 'board3', 'board4', 'board5', 'board6', 'board7', 'board8', 'board9')
+        $seen = @{}
+        $pastPrevious = !$After -or $After -cnotin $names
+        foreach ($name in $names) {
+            if (!$pastPrevious) {
+                if ($name -ceq $After) { $pastPrevious = $true }
+                continue
+            }
+            if ($seen.ContainsKey($name) -or $name -cin $Excluded) { continue }
+            $seen[$name] = $true
+            $probe = Invoke-Wsl -User root -Arguments @('/usr/bin/getent', 'passwd', $name) -TimeoutMs (Get-PhaseTimeout 120000)
+            if ($probe.TimedOut) { return (New-PhaseResult 'fail' 'STEP_TIMEOUT') }
+            if ($probe.Code -or $probe.StdoutTruncated -or $probe.ExitCode -notin @(0, 2)) { return (New-PhaseResult 'fail' 'LINUX_NAME_FAILED') }
+            if ($probe.ExitCode -eq 0) {
+                if (!$RootReady) {
+                    $installed = Install-PhaseRootScript
+                    if ($installed.ExitCode -ne 0) { return $installed }
+                    $RootReady = $true
+                }
+                $ownership = Confirm-PhaseOwner $name -RootReady
+                if ($ownership.Code -ceq 'USER_NOT_OURS') { continue }
+                if ($ownership.ExitCode -ne 0) { return $ownership }
+            } else {
+                if ($probe.Stdout.Length -gt 0) { return (New-PhaseResult 'fail' 'LINUX_NAME_FAILED') }
+                $group = Invoke-Wsl -User root -Arguments @('/usr/bin/getent', 'group', $name) -TimeoutMs (Get-PhaseTimeout 120000)
+                if ($group.TimedOut) { return (New-PhaseResult 'fail' 'STEP_TIMEOUT') }
+                if ($group.Code -or $group.StdoutTruncated -or $group.ExitCode -notin @(0, 2)) { return (New-PhaseResult 'fail' 'LINUX_NAME_FAILED') }
+                if ($group.ExitCode -eq 0) { continue }
+                if ($group.Stdout.Length -gt 0) { return (New-PhaseResult 'fail' 'LINUX_NAME_FAILED') }
+            }
+            Write-AtomicUtf8 -Path $path -Text (@{ name = $name } | ConvertTo-Json -Depth 20 -Compress)
+            return (New-PhaseResult 'ok' 'LINUX_NAME_SAVED')
+        }
+        return (New-PhaseResult 'need-user' 'LINUX_NAME_TAKEN')
+    } catch { return (New-PhaseResult 'fail' 'ENTRY_STATE') }
+}
+
+function Resolve-PhaseName {
+    param([string]$Name)
+    $result = Get-PhaseLinuxName
+    if ($result.ExitCode -ne 0) { return [pscustomobject]@{ Name = ''; Result = $result } }
+    $saved = Read-EntryJson (Join-Path (Get-EntryRoot) 'linux-user.json')
+    $chosen = [string](Get-EntryOptionalField $saved 'name')
+    if (!(Test-PhaseLinuxName $chosen) -or ($Name -and $Name -cne $chosen)) {
+        return [pscustomobject]@{ Name = ''; Result = (New-PhaseResult 'fail' 'USAGE') }
+    }
+    return [pscustomobject]@{ Name = $chosen; Result = $null }
+}
+
+function Get-PhaseReleaseData {
+    param([string[]]$Files)
+    $state = Get-EntryRoot
+    try { $pointer = Read-EntryJson (Join-Path $state 'current.json') } catch { throw 'ENTRY_STATE' }
+    $commit = Get-EntryOptionalField $pointer 'commit'
+    $zipHash = Get-EntryOptionalField $pointer 'zipSha256'
+    if ($commit -isnot [string] -or $zipHash -isnot [string] -or $commit -cnotmatch '\A[0-9a-fA-F]{40}\z' -or $zipHash -cnotmatch '\A[0-9a-f]{64}\z') { throw 'ENTRY_STATE' }
+    if ($null -eq $pointer.PSObject.Properties['manifestSha256']) { throw 'BOOT_RERUN' }
+    $manifestHash = Get-EntryOptionalField $pointer 'manifestSha256'
+    if ($manifestHash -isnot [string] -or $manifestHash -cnotmatch '\A[0-9a-f]{64}\z') { throw 'ENTRY_STATE' }
+    $release = Join-Path (Join-Path $state 'releases') $commit
+    $manifestPath = Join-Path $release 'MANIFEST.sha256'
+    try {
+        $manifestBytes = [IO.File]::ReadAllBytes($manifestPath)
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { $actual = [BitConverter]::ToString($sha.ComputeHash($manifestBytes)).Replace('-', '').ToLowerInvariant() }
+        finally { $sha.Dispose() }
+        if ($actual -cne $manifestHash) { throw 'ENTRY_STATE' }
+    } catch { throw 'ENTRY_STATE' }
+    $utf8 = New-Object Text.UTF8Encoding $false, $true
+    $lines = @($utf8.GetString($manifestBytes) -split '\r?\n')
+    if ($lines[0] -cne "# commit $commit") { throw 'RELEASE_INVALID' }
+    $hashes = New-Object 'Collections.Generic.Dictionary[string,string]' ([StringComparer]::Ordinal)
+    for ($i = 1; $i -lt $lines.Count; $i++) {
+        if ($i -eq $lines.Count - 1 -and $lines[$i] -ceq '') { continue }
+        if ($lines[$i] -cnotmatch '\A([0-9a-f]{64})  (.+)\z') { throw 'RELEASE_INVALID' }
+        $digest = $Matches[1]; $relative = $Matches[2]
+        # Manifest paths are already relative to the extracted release root.
+        # The archive's campaign-council/ prefix is not part of these names.
+        if ($relative -match '[\x00-\x1f\x7f\\:]|^/|(^|/)\.\.?(/|$)|//$|/$' -or $hashes.ContainsKey($relative)) { throw 'RELEASE_INVALID' }
+        $hashes.Add($relative, $digest)
+    }
+    $payload = @{}
+    foreach ($file in $Files) {
+        if (!$hashes.ContainsKey($file)) { throw 'RELEASE_INVALID' }
+        $target = Join-Path $release $file
+        $inspect = $target
+        while ($inspect -and $inspect -cne [IO.Path]::GetDirectoryName($release)) {
+            if ((Get-Item -LiteralPath $inspect -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'RELEASE_INVALID' }
+            $inspect = [IO.Path]::GetDirectoryName($inspect)
+        }
+        $bytes = [IO.File]::ReadAllBytes($target)
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { $actual = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant() }
+        finally { $sha.Dispose() }
+        if ($actual -cne $hashes[$file]) { throw 'RELEASE_INVALID' }
+        $payload[$file] = [pscustomobject]@{ Bytes = $bytes; Hash = $actual }
+    }
+    return [pscustomobject]@{ Files = $payload; Manifest = $manifestBytes; Commit = $commit }
+}
+
+function Install-PhaseRootScript {
+    try { $release = Get-PhaseReleaseData @('install/wsl/root-provision.sh') }
+    catch { return (Get-PhaseReleaseFailure $_ 'ROOT_SCRIPT_MISMATCH') }
+    try {
+        $payload = $release.Files['install/wsl/root-provision.sh']
+        $installed = Invoke-Wsl -User root -Arguments @('/usr/bin/install', '-m', '0700', '-o', 'root', '-g', 'root', '/dev/stdin', '/root/campaign-board-provision.sh') -Stdin $payload.Bytes -TimeoutMs (Get-PhaseTimeout 300000)
+        if ($installed.TimedOut) { return (New-PhaseResult 'fail' 'PROVISION_TIMEOUT') }
+        if ($installed.Code -or $installed.ExitCode -ne 0) { return (New-PhaseResult 'fail' 'ROOT_SCRIPT_MISMATCH') }
+        $readback = Invoke-Wsl -User root -Arguments @('/usr/bin/sha256sum', '/root/campaign-board-provision.sh') -TimeoutMs (Get-PhaseTimeout 300000)
+        if ($readback.TimedOut) { return (New-PhaseResult 'fail' 'PROVISION_TIMEOUT') }
+        if ($readback.Code -or $readback.StdoutTruncated -or $readback.ExitCode -ne 0 -or $readback.Stdout -cnotmatch ('\A' + $payload.Hash + '  /root/campaign-board-provision\.sh\r?\n?\z')) {
+            return (New-PhaseResult 'fail' 'ROOT_SCRIPT_MISMATCH')
+        }
+        return (New-PhaseResult 'ok' 'ROOT_SCRIPT_READY')
+    } catch { return (New-PhaseResult 'fail' 'ROOT_SCRIPT_MISMATCH') }
+}
+
+function Get-PhaseReleaseFailure {
+    param($ErrorRecord, [string]$Fallback)
+    if ($ErrorRecord.Exception.Message -ceq 'BOOT_RERUN') { return (New-PhaseResult 'need-user' 'BOOT_RERUN') }
+    if ($ErrorRecord.Exception.Message -ceq 'ENTRY_STATE') { return (New-PhaseResult 'fail' 'ENTRY_STATE') }
+    return (New-PhaseResult 'fail' $Fallback)
+}
+
+function Invoke-PhaseRootAction {
+    param([string]$Action, [string]$Name = '', [int]$TimeoutMs = 300000)
+    $arguments = @('/usr/bin/env', '-i', '/usr/bin/bash', '-p', '/root/campaign-board-provision.sh', $Action)
+    if ($Name) { $arguments += $Name }
+    $native = Invoke-Wsl -User root -Arguments $arguments -TimeoutMs (Get-PhaseTimeout $TimeoutMs)
+    return (Convert-PhaseResult $native "root-$Action" 'PROVISION_TIMEOUT')
+}
+
+function Confirm-PhaseOwner {
+    param([string]$Name, [switch]$RootReady)
+    if (!$RootReady) {
+        $installed = Install-PhaseRootScript
+        if ($installed.ExitCode -ne 0) { return $installed }
+    }
+    $result = Invoke-PhaseRootAction 'owner' $Name 120000
+    if ($result.Code -cin @('PROVISION_TIMEOUT', 'ROOT_BUSY')) { return (New-PhaseResult 'fail' 'ROOT_WAIT') }
+    if ($result.Status -ceq 'ok' -and $result.Code -ceq 'USER_OURS') { return $result }
+    if ($result.ExitCode -ne 0) { return $result }
+    return (New-PhaseResult 'fail' 'PROTOCOL_ERROR')
+}
+
+function Invoke-PhaseProvision {
+    param([string]$Name = '')
+    try {
+        $account = Resolve-PhaseName $Name
+        if ($account.Result) { return $account.Result }
+        $installed = Install-PhaseRootScript
+        if ($installed.ExitCode -ne 0) { return $installed }
+        $result = Invoke-PhaseRootAction 'packages' '' 1800000
+        if ($result.ExitCode -ne 0) { return $result }
+        $excluded = @()
+        while ($true) {
+            $result = Invoke-PhaseRootAction 'user' $account.Name
+            if ($result.Code -cin @('USER_NOT_OURS', 'USER_CONFLICT')) {
+                $excluded += $account.Name
+                [IO.File]::Delete((Join-Path (Get-EntryRoot) 'linux-user.json'))
+                $selection = Get-PhaseLinuxName -Excluded $excluded -RootReady -After $account.Name
+                if ($selection.ExitCode -ne 0) { return $selection }
+                $saved = Read-EntryJson (Join-Path (Get-EntryRoot) 'linux-user.json')
+                $account.Name = [string](Get-EntryOptionalField $saved 'name')
+                continue
+            }
+            if ($result.ExitCode -ne 0) { return $result }
+            if (!(($result.Status -ceq 'ok' -and $result.Code -ceq 'USER_CREATED') -or ($result.Status -ceq 'skip' -and $result.Code -ceq 'USER_PRESENT'))) {
+                return (New-PhaseResult 'fail' 'PROTOCOL_ERROR')
+            }
+            return (Invoke-PhaseRootAction 'wslconf' $account.Name)
+        }
+    } catch { return (New-PhaseResult 'fail' 'ENTRY_STATE') }
+}
+
+function Test-PhaseSource {
+    param($Source)
+    $repository = Get-EntryOptionalField $Source 'repository'
+    $commit = Get-EntryOptionalField $Source 'commit'
+    return ($repository -is [string] -and $commit -is [string] -and $repository -cmatch '\A[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}\z' -and $commit -cmatch '\A[0-9a-f]{40}\z')
+}
+
+function Save-PhaseSource {
+    param([string]$Repository, [string]$Commit)
+    $source = @{ repository = $Repository; commit = $Commit }
+    if (!(Test-PhaseSource $source)) { return (New-PhaseResult 'fail' 'USAGE') }
+    try {
+        $state = Get-EntryRoot
+        [void][IO.Directory]::CreateDirectory($state)
+        Write-AtomicUtf8 -Path (Join-Path $state 'source.json') -Text ($source | ConvertTo-Json -Depth 20 -Compress)
+        return (New-PhaseResult 'ok' 'SOURCE_SAVED')
+    } catch { return (New-PhaseResult 'fail' 'ENTRY_STATE') }
+}
+
+function Invoke-PhaseClone {
+    param([string]$Name = '')
+    try { $source = Read-EntryJson (Join-Path (Get-EntryRoot) 'source.json') }
+    catch { return (New-PhaseResult 'need-user' 'SOURCE_MISSING') }
+    if (!(Test-PhaseSource $source)) { return (New-PhaseResult 'need-user' 'SOURCE_MISSING') }
+    try { $release = Get-PhaseReleaseData @('install/wsl/clone.sh') }
+    catch { return (Get-PhaseReleaseFailure $_ 'CLONE_MISMATCH') }
+    try {
+        $account = Resolve-PhaseName $Name
+        if ($account.Result) { return $account.Result }
+        $ownership = Confirm-PhaseOwner $account.Name
+        if ($ownership.ExitCode -ne 0) { return $ownership }
+        $resolved = Resolve-WslHome -User $account.Name -TimeoutMs (Get-PhaseTimeout 120000)
+        if (!$resolved.Success) { return (New-PhaseResult 'fail' 'HOME_INVALID') }
+        $linuxHome = $resolved.Home
+        if ($linuxHome.EndsWith('/')) { $linuxHome = $linuxHome.Substring(0, $linuxHome.Length - 1) }
+        if (!$linuxHome) { return (New-PhaseResult 'fail' 'HOME_INVALID') }
+        $mkdir = Invoke-Wsl -User $account.Name -Home $resolved.Home -Arguments @('/usr/bin/mktemp', '-d', "$linuxHome/.campaign-board-stage-XXXXXXXX") -TimeoutMs (Get-PhaseTimeout 120000)
+        if ($mkdir.TimedOut -or $mkdir.Code -or $mkdir.StdoutTruncated -or $mkdir.ExitCode -ne 0) { return (New-PhaseResult 'fail' 'CLONE_STAGE_FAILED') }
+        $pattern = '\A' + [regex]::Escape("$linuxHome/.campaign-board-stage-") + '[A-Za-z0-9]{8}\r?\n?\z'
+        if ($mkdir.Stdout -cnotmatch $pattern) { return (New-PhaseResult 'fail' 'CLONE_STAGE_FAILED') }
+        $stage = $mkdir.Stdout.TrimEnd([char[]]"`r`n")
+        foreach ($file in @('clone.sh', 'MANIFEST.sha256')) {
+            $bytes = if ($file -ceq 'clone.sh') { $release.Files['install/wsl/clone.sh'].Bytes } else { $release.Manifest }
+            $copy = Invoke-Wsl -User $account.Name -Home $resolved.Home -Arguments @('/usr/bin/install', '-m', '0600', '/dev/stdin', "$stage/$file") -Stdin $bytes -TimeoutMs (Get-PhaseTimeout 120000)
+            if ($copy.TimedOut -or $copy.Code -or $copy.ExitCode -ne 0) { return (New-PhaseResult 'fail' 'CLONE_STAGE_FAILED') }
+        }
+        $native = Invoke-Wsl -User $account.Name -Home $resolved.Home -Arguments @('/usr/bin/bash', '--norc', "$stage/clone.sh", $source.repository, $source.commit, $release.Commit) -TimeoutMs (Get-PhaseTimeout 900000)
+        return (Convert-PhaseResult $native 'clone')
+    } catch { return (New-PhaseResult 'fail' 'ENTRY_STATE') }
+}
+
+function Invoke-PhaseLinuxStep {
+    param([string]$Step, [string]$Name = '')
+    $timeouts = @{ node = 900000; python = 900000; 'claude-install' = 1200000; deps = 1800000; browser = 1800000; configure = 1800000; doctor = 300000 }
+    if ($Step -cnotin @('node', 'python', 'claude-install', 'deps', 'browser', 'configure', 'doctor')) { return (New-PhaseResult 'fail' 'USAGE') }
+    try {
+        $account = Resolve-PhaseName $Name
+        if ($account.Result) { return $account.Result }
+        $ownership = Confirm-PhaseOwner $account.Name
+        if ($ownership.ExitCode -ne 0) { return $ownership }
+        $resolved = Resolve-WslHome -User $account.Name -TimeoutMs (Get-PhaseTimeout 120000)
+        if (!$resolved.Success) { return (New-PhaseResult 'fail' 'HOME_INVALID') }
+        if ($Step -ceq 'configure') {
+            $answers = Join-Path (Get-EntryRoot) 'answers.json'
+            if ([IO.File]::Exists($answers)) {
+                $sent = Send-WslInput -User $account.Name -Home $resolved.Home -Kind answers -Bytes ([IO.File]::ReadAllBytes($answers)) -TimeoutMs (Get-PhaseTimeout 120000)
+                $result = Convert-PhaseResult $sent 'receive'
+                if ($result.ExitCode -ne 0) { return $result }
+            }
+        }
+        $native = Invoke-Wsl -User $account.Name -Home $resolved.Home -Arguments @('/usr/bin/bash', '--norc', ($resolved.Home.TrimEnd('/') + '/campaign-board/board.sh'), 'run', $Step) -TimeoutMs (Get-PhaseTimeout $timeouts[$Step])
+        return (Convert-PhaseResult $native $Step)
+    } catch { return (New-PhaseResult 'fail' 'ENTRY_STATE') }
+}

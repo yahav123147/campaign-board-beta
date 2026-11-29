@@ -94,7 +94,7 @@ async function bootstrap(f: Fixture, data?: Buffer, overrides: Record<string, st
 async function board(f: Fixture) {
   await fs.cp(root, path.join(f.release, "install/windows"), { recursive: true });
   await fs.copyFile("install/messages-he.json", path.join(f.release, "install/messages-he.json"));
-  await fs.writeFile(path.join(f.state, "current.json"), JSON.stringify({ commit, zipSha256: "b".repeat(64) }));
+  await fs.writeFile(path.join(f.state, "current.json"), JSON.stringify({ commit, zipSha256: "b".repeat(64), manifestSha256: "c".repeat(64) }));
   return path.join(f.release, "install/windows/board.ps1");
 }
 async function registry(f: Fixture, value: unknown = [{ DistributionName: "Ubuntu-24.04", Version: 2, State: 1 }]) {
@@ -132,7 +132,7 @@ for (const shell of powershells.length ? powershells : ["unavailable"]) describe
   it("downloads a real release zip, handles a Unicode/spaced/apostrophe home and reuses a verified release", async () => {
     const f = await fixture(), script = await bootstrap(f);
     result(await run(shell, f, script), "BOOT_OK", 0);
-    expect(JSON.parse(await fs.readFile(path.join(f.state, "current.json"), "utf8"))).toEqual({ commit, zipSha256: hash(await fs.readFile(f.env.ZIP)) });
+    expect(JSON.parse(await fs.readFile(path.join(f.state, "current.json"), "utf8"))).toEqual({ commit, zipSha256: hash(await fs.readFile(f.env.ZIP)), manifestSha256: hash(await fs.readFile(path.join(f.release, "MANIFEST.sha256"))) });
     expect(await fs.readFile(path.join(f.release, "hello.txt"), "utf8")).toBe("hello\n");
     expect(await fs.readFile(path.join(f.release, "app/[id]/x.ts"), "utf8")).toBe("export {};\n");
     expect(await fs.readFile(path.join(f.release, "\u05e9\u05dc\u05d5\u05dd.txt"), "utf8")).toBe("unicode name");
@@ -569,6 +569,13 @@ exit 0
     const missing = await invoke(lines[1]); expect(missing.code).not.toBe(0); expect(missing.stdout).not.toContain("@@board");
     await fs.writeFile(path.join(f.state, "current.json"), JSON.stringify({ commit: "c".repeat(40), zipSha256: "b".repeat(64) }));
     const missingRelease = await invoke(lines[1]); expect(missingRelease.code).not.toBe(0); expect(missingRelease.stdout).not.toContain("@@board");
+  });
+  it("requires the manifest hash in current state and directs old bootstrap users to rerun", async () => {
+    const f = await fixture(), script = await board(f);
+    await fs.writeFile(path.join(f.state, "current.json"), JSON.stringify({ commit, zipSha256: "b".repeat(64) }));
+    result(await run(shell, f, script, ["status"]), "BOOT_RERUN", 10);
+    await fs.writeFile(path.join(f.state, "current.json"), JSON.stringify({ commit, zipSha256: "b".repeat(64), manifestSha256: "bad" }));
+    result(await run(shell, f, script, ["status"]), "ENTRY_STATE", 20);
   });
   it("ignores registry, clock and native overrides outside test mode", async () => {
     const f = await fixture(); await registry(f); await elevation(f, "cancel");

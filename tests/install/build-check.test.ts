@@ -101,6 +101,18 @@ describe("standalone check generator", () => {
     for (const match of receiver.matchAll(/(?:\bfinish |\bRefused\("|\bcode = ")(HOME_INVALID|RECEIVE_[A-Z_]+)\b/g)) used.add(match[1]);
     const rootProvisioner = await fs.readFile("install/wsl/root-provision.sh", "utf8");
     for (const match of rootProvisioner.matchAll(/(?:\bfail |")((?:ROOT|APT|PACKAGES|USER|WSLCONF|CA)_[A-Z_]+)\b/g)) used.add(match[1]);
+    const phases = await fs.readFile("install/windows/lib/phases.ps1", "utf8");
+    const clone = await fs.readFile("install/wsl/clone.sh", "utf8");
+    for (const match of phases.matchAll(/New-PhaseResult '(?:ok|skip|fail|need-user)' '([A-Z][A-Z0-9_]+)'/g)) used.add(match[1]);
+    for (const match of clone.matchAll(/["']((?:CLONE_[A-Z_]+|RUN_AS_ROOT))["']/g)) used.add(match[1]);
+    // Every terminal Linux code needs a direct Windows catalog entry too.
+    const linuxSources = (await Promise.all(["install/linux/run.sh", "install/lib/tools.sh", "install/mac/finish.sh",
+      ...["node", "python", "claude-install", "deps", "browser", "configure"].map(step => `install/steps/${step}.sh`)]
+      .map(file => fs.readFile(file, "utf8")))).join("\n");
+    for (const match of linuxSources.matchAll(/(?:cb_code=|code=|cb_line (?:"\$cb_step"|doctor|configure) (?:fail|ok|running) )([A-Z][A-Z0-9_]+)/g)) {
+      if (!match[1].startsWith("LAUNCHER_")) used.add(match[1]);
+    }
+    for (const match of linuxSources.matchAll(/([A-Z][A-Z0-9_]+)\) cb_key=install\./g)) used.add(match[1]);
     const native = await fs.readFile("install/windows/lib/native.ps1", "utf8");
     for (const match of native.matchAll(/\$result\.Code = '(NATIVE_UNAVAILABLE)'/g)) used.add(match[1]);
     const tools = await fs.readFile("install/lib/tools.sh", "utf8");
@@ -114,10 +126,16 @@ describe("standalone check generator", () => {
       const [host, platform] = line.split(/\s+/);
       if (["both", "mac"].includes(platform)) used.add(`install.mac.site.${host}`);
     }
-    const windowsEntry = (await Promise.all(["bootstrap.ps1", "board.ps1", "elevated-wsl-install.ps1", "lib/entry.ps1"]
+    const windowsEntry = (await Promise.all(["bootstrap.ps1", "board.ps1", "elevated-wsl-install.ps1", "lib/entry.ps1", "lib/phases.ps1", "phase-test.ps1"]
       .map(file => fs.readFile(`install/windows/${file}`, "utf8")))).join("\n");
     for (const match of windowsEntry.matchAll(/'([A-Z][A-Z0-9_]+)'/g)) {
       if (Object.hasOwn(messages, match[1])) used.add(match[1]);
+    }
+    // Windows display overrides share the protocol code and are selected by the native catalog helper.
+    expect(native).toContain("Properties['install.win.' + $Key]");
+    for (const key of Object.keys(messages).filter(key => key.startsWith("install.win."))) {
+      expect(used.has(key.slice("install.win.".length))).toBe(true);
+      used.add(key);
     }
     const ops = (await Promise.all(["install/mac/ops.sh", "board.sh", "install/mac/launcher.template.sh"]
       .map(file => fs.readFile(file, "utf8")))).join("\n");

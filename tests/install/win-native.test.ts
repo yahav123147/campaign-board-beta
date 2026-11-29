@@ -39,6 +39,12 @@ if (args.includes('grandchild')) {
   process.stdin.on('end', () => {
     fs.appendFileSync(process.env.RECORD, JSON.stringify({args, bytes: Buffer.concat(chunks).toString('base64'), utf8: process.env.WSL_UTF8, wslenv: process.env.WSLENV, cwd: process.cwd()}) + '\\n');
     if (args.includes('/usr/bin/getent')) process.stdout.write(process.env.PASSWD || 'dana:x:1000:1000::/home/dana:/bin/bash\\n');
+    else if (mode === 'exact-cap') {
+      const terminal = '\\n@@board step=node status=ok code=NODE_OK\\n';
+      const payload = Buffer.concat([Buffer.from('x'.repeat(65536 - Buffer.byteLength(terminal) - 1) + terminal), Buffer.from([0xc2])]);
+      if (payload.length !== 65536) throw new Error('bad exact-cap fixture');
+      process.stdout.write(payload);
+    }
     else if (mode === 'flood') { process.stdout.write('x'.repeat(2 * 1024 * 1024)); process.stderr.write('y'.repeat(2 * 1024 * 1024)); }
     else if (mode === 'utf8-flood') { process.stdout.write(Buffer.from(process.env.PAYLOAD, 'base64').toString().repeat(65536)); process.stderr.write(Buffer.alloc(65536, 255)); }
     else { process.stdout.write(Buffer.from(process.env.PAYLOAD, 'base64')); process.stderr.write(Buffer.from(process.env.PAYLOAD, 'base64')); }
@@ -409,7 +415,7 @@ $parent.HasExited = $true
       it("uses exact WSL argv, resolves the home as root, and transfers raw UTF-8", async () => {
         const f = await fixture();
         const result = await run(shell, f, "Invoke-Wsl -User dana -Arguments @('/usr/bin/cat') -Stdin ([Convert]::FromBase64String($env:PAYLOAD))");
-        expect(result).toMatchObject({ ExitCode: 0, Stdout: hebrew, Stderr: hebrew, TimedOut: false });
+        expect(result).toMatchObject({ ExitCode: 0, Stdout: hebrew, Stderr: hebrew, TimedOut: false, StdoutTruncated: false, StderrTruncated: false });
         const calls = await records(f);
         expect(calls.map(call => call.args)).toEqual([
           ["-d", "Ubuntu-24.04", "-u", "root", "--exec", "/usr/bin/getent", "passwd", "dana"],
@@ -454,7 +460,7 @@ $parent.HasExited = $true
       it("sends answers to the fixed receiver with an explicit home", async () => {
         const f = await fixture();
         await run(shell, f, "Send-WslInput -User dana -Home /home/dana -Kind answers -Bytes ([Convert]::FromBase64String($env:PAYLOAD))");
-        expect((await records(f))[0]).toMatchObject({ args: ["-d", "Ubuntu-24.04", "-u", "dana", "--cd", "/home/dana", "--exec", "/usr/bin/bash", "/home/dana/campaign-board/install/wsl/receive.sh", "answers"], bytes: f.env.PAYLOAD });
+        expect((await records(f))[0]).toMatchObject({ args: ["-d", "Ubuntu-24.04", "-u", "dana", "--cd", "/home/dana", "--exec", "/usr/bin/bash", "--norc", "/home/dana/campaign-board/install/wsl/receive.sh", "answers"], bytes: f.env.PAYLOAD });
       });
       it.each(["has space", "\u05d3\u05e0\u05d4", "x;y", "x\ny", "x\n", "", 'a"b', "a\\b", "$(echo)"])("refuses non-token %j before starting any child", async token => {
         const f = await fixture();
@@ -504,6 +510,7 @@ $parent.HasExited = $true
         const f = await fixture();
         const result = await run(shell, f, "Invoke-Native -File $env:NODE_EXE -Arguments @('fake.cjs')", { FAKE_MODE: "flood" });
         expect(result).toMatchObject({ ExitCode: 0, TimedOut: false });
+        expect(result).toMatchObject({ StdoutTruncated: true, StderrTruncated: true });
         expect(Buffer.byteLength(result.Stdout)).toBe(65536); expect(Buffer.byteLength(result.Stderr)).toBe(65536);
       });
       it("caps multibyte and invalid UTF-8 output without cutting characters", async () => {
@@ -512,6 +519,17 @@ $parent.HasExited = $true
         expect(result).toMatchObject({ ExitCode: 0, TimedOut: false });
         expect(result.Stdout).toBe(hebrew.repeat(8192));
         expect(Buffer.byteLength(result.Stderr)).toBeLessThanOrEqual(65536);
+      });
+      it("flushes an incomplete UTF-8 byte at the exact cap and rejects the terminal result", async () => {
+        const f = await fixture();
+        const result = await run(shell, f, `
+. (Join-Path (Split-Path $env:NATIVE_LIBRARY) 'phases.ps1')
+$native = Invoke-Native -File $env:NODE_EXE -Arguments @('fake.cjs')
+@{ Native = $native; Parsed = (Convert-PhaseResult $native 'node') }
+`, { FAKE_MODE: "exact-cap" });
+        expect(result.Native).toMatchObject({ ExitCode: 0, TimedOut: false, StdoutTruncated: true });
+        expect(Buffer.byteLength(result.Native.Stdout)).toBeLessThanOrEqual(65536);
+        expect(result.Parsed).toMatchObject({ Code: "PROTOCOL_ERROR", ExitCode: 20 });
       });
       it("preserves the exit code when 4 MiB of stdin goes unread", async () => {
         const f = await fixture();
@@ -718,6 +736,11 @@ $ok = Stop-NativeTree $child -ProcessGroup
         expect(await fs.readFile(target)).toEqual(Buffer.from(hebrew));
         expect(await run(shell, f, "$blocked = Join-Path $env:FIXTURE_DIR 'blocked'; [void][IO.Directory]::CreateDirectory($blocked); try { Write-AtomicUtf8 -Path $blocked -Text fail; 'bad' } catch { 'refused' }")).toBe("refused");
         expect((await fs.readdir(f.dir)).filter(file => file.endsWith(".tmp"))).toEqual([]);
+      });
+      it("selects Windows-specific support messages", async () => {
+        const f = await fixture();
+        expect(await run(shell, f, "Get-BoardMessage CLONE_FOLDER_EXISTS; Get-BoardMessage RUN_AS_ROOT"))
+          .toEqual([messages["install.win.CLONE_FOLDER_EXISTS"], messages["install.win.RUN_AS_ROOT"]]);
       });
       it("reads Hebrew messages once and substitutes placeholders literally", async () => {
         const f = await fixture();

@@ -784,7 +784,10 @@ All Windows state is beneath an absolute local `%LOCALAPPDATA%\CampaignBoard`:
   I/O and access failures up to ten times with 500 ms back-off. Cleanup of a
   redundant partial tree is non-fatal after the existing release is verified.
 - `current.json` is atomically replaced only after verification. Its keys are
-  `commit` (40 hexadecimal digits) and `zipSha256` (64 lowercase hex digits).
+  `commit` (40 hexadecimal digits), `zipSha256` (64 lowercase hex digits), and
+  `manifestSha256` (64 lowercase hex digits, SHA-256 of the exact verified
+  `MANIFEST.sha256` bytes). An older pointer without `manifestSha256` returns
+  `need-user/BOOT_RERUN`: paste the installation sentence again.
 - `phases/` contains the elevation request and result records described below.
 
 Bootstrap returns 0 for `BOOT_OK`, or 20 for `BOOT_UNCONFIGURED`, `BOOT_URL`,
@@ -820,7 +823,8 @@ fail before invocation. A result without exactly one `@@board` line is a failure
 regardless of exit code; Claude must not treat it as completion.
 
 `board.ps1 <phase>` accepts exactly `status`, `enable-wsl`, `wait-enable-wsl`,
-or `distro`. Unknown or extra arguments return `step=board status=fail code=USAGE` with exit 2.
+or `distro`. The `source <owner/repo> <sha>` command is described under Windows
+phase bodies below. Unknown or extra arguments return `step=board status=fail code=USAGE` with exit 2.
 Other state or I/O errors return `fail/ENTRY_STATE` with exit 20. Every result
 has a Hebrew catalog line followed by exactly one protocol line. Console UTF-8
 initialization belongs only to bootstrap and board, never the libraries or the
@@ -958,6 +962,218 @@ cancellation and hidden console behavior); real Win32_Process identity of an
 elevated process from a medium-integrity caller; and an Administrators-owned elevated
 `enable-wsl.json` subsequently replaced by the medium-integrity foreground via
 `[IO.File]::Replace`. These checks have not been performed by the automated suite.
+
+## Windows phase bodies
+
+`install/windows/lib/phases.ps1` contains foreground bodies for a future
+Windows worker. Dot-source `lib/native.ps1` and `lib/entry.ps1` first. The bodies
+return exactly one object with `Status` (`ok`, `skip`, `fail`, or `need-user`),
+`Code`, `ExitCode` (0, 10, or 20), and `LastLine` (the validated terminal child
+line, or an empty string for locally produced results). They never print human
+messages, child output, or console settings. No worker or background launcher
+is added. Existing public commands and their `WORKER_PENDING` results remain
+unchanged, with the one new foreground `source` command described below.
+
+`install/windows/phase-test.ps1 <phase> [name]` refuses without
+`CAMPAIGN_BOARD_TEST=1`. Supported phases are `linux-name`, `root-script`,
+`provision`, `clone`, and the seven Linux steps below. The optional name must
+match the validated saved account and is accepted only by provision, clone,
+and Linux steps. The driver emits the catalog message and exactly one
+`@@board step=<phase> status=<status> code=<CODE>` line, then exits with the
+body's exit code. It does not echo the child's raw output or its action step.
+
+`Get-PhaseLinuxName` lowercases `[Environment]::UserName` and accepts
+`^[a-z_][a-z0-9_-]{0,31}$`. It rejects the root provisioner's denied names and
+`systemd-` prefix, and also `ubuntu`, which the root script refuses to create.
+An invalid or taken Windows name falls back to `board`, then `board2` through
+`board9`. Each new candidate is checked with root `/usr/bin/getent passwd
+<name>` through `Invoke-Wsl`. Exit 2 with empty stdout means absent; exit 0
+requires the verified root script's `owner <name>` to report `ok/USER_OURS`.
+An absent passwd entry also requires `/usr/bin/getent group <name>` to be
+absent. Other results fail closed. The library never reads the ownership
+record itself or silently chooses the distro's ordinary default account.
+The selected name is atomically saved as `{"name":"..."}` in
+`%LOCALAPPDATA%\CampaignBoard\linux-user.json`. Invalid saved names trigger
+selection again. Provision checks saved names with `user`; clone and every
+Linux step install the verified root script and require `owner` to report
+`ok/USER_OURS` before any user command. During clone and Linux steps, owner
+timeouts and `ROOT_BUSY` map to `fail/ROOT_WAIT` (20), with a Hebrew message
+saying the computer is busy with the previous step, wait and paste the
+sentence again. Ordinary `STEP_TIMEOUT` results retain the message that the
+step took too long, retry and contact support if it repeats. Exhaustion is
+`need-user/LINUX_NAME_TAKEN` (10).
+
+`Install-PhaseRootScript` resolves the verified release through `current.json`
+and `releases/<commit>`, requires a valid `manifestSha256` and checks the exact
+manifest bytes against it before accepting any digest. Missing legacy fields
+return `need-user/BOOT_RERUN`; malformed state or changed manifest bytes return
+`fail/ENTRY_STATE`. It then checks the manifest commit header and the SHA-256 of
+`install/wsl/root-provision.sh`, and streams those same verified bytes through
+root `/usr/bin/install -m 0700 -o root -g root /dev/stdin
+/root/campaign-board-provision.sh`. It then requires root
+`/usr/bin/sha256sum /root/campaign-board-provision.sh` to return that digest.
+A missing or changed file or mismatching read-back is `ROOT_SCRIPT_MISMATCH`.
+These operations each have a five-minute timeout. Manifest filenames are
+relative to the extracted release root; `campaign-council/` is only the ZIP
+entry prefix, already removed by bootstrap.
+
+`Invoke-PhaseProvision [name]` installs that verified script, then runs
+`packages`, `user <name>`, and `wslconf <name>` in that order. Each uses exactly:
+
+```text
+wsl.exe -d Ubuntu-24.04 -u root --exec /usr/bin/env -i /usr/bin/bash -p /root/campaign-board-provision.sh <action> [name]
+```
+
+Packages have 30 minutes; user and wslconf each have five minutes. Any timeout
+is `fail/PROVISION_TIMEOUT` (20). Each action must end with its own
+`root-<action>` result line. A non-ok/non-skip result stops the sequence and
+passes through its code, except `user` returning `USER_NOT_OURS` or
+`USER_CONFLICT`: clear linux-user.json, exclude that candidate, and select and
+retry the next name in the same call. Only `ok/USER_CREATED` or
+`skip/USER_PRESENT` authorizes wslconf. Success returns the last action's result, including
+its `LastLine`. Nothing terminates the distro.
+
+`board.ps1 source <owner/repo> <sha>` validates the repository with
+`^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$` and the commit with
+`^[0-9a-f]{40}$`, then atomically saves `{"repository":"...","commit":"..."}`
+in `%LOCALAPPDATA%\CampaignBoard\source.json`. It returns `ok/SOURCE_SAVED`
+(0), or `fail/USAGE` (20) for bad source arguments. The repository and commit
+come from the instruction sentence's raw URL, like the Mac bootstrap inputs.
+The ZIP describes commit X; the instructions may be commit Y, whose permitted
+differences are the instruction file and the generated checks. No file in X
+needs to predict Y's hash.
+
+`Invoke-PhaseClone [name]` returns `need-user/SOURCE_MISSING` (10) before any
+WSL call when source.json is missing or invalid. It verifies the release's
+clone script against the authenticated manifest, rechecks account ownership,
+and resolves the home using `Resolve-WslHome` (root getent). Both the Windows
+phase and clone.sh strip one trailing slash before building the stage prefix
+and refuse `/` itself as `HOME_INVALID`. As the user it
+creates a fresh private stage with `/usr/bin/mktemp -d
+<home>/.campaign-board-stage-XXXXXXXX`. The returned single line must be exactly
+that home prefix followed by eight ASCII alphanumeric characters. It streams
+clone.sh and MANIFEST.sha256 through `/usr/bin/install -m 0600 /dev/stdin
+<stage>/<file>`. Staging failures return `CLONE_STAGE_FAILED`; staging and
+home lookup have two-minute bounds. User calls have `--cd <home>`. Launch is
+`/usr/bin/bash --norc <stage>/clone.sh <owner/repo> <Y-sha> <X-sha>`.
+X comes from the authenticated manifest header. The outer call is bounded to
+15 minutes, allowing a combined 540-second network budget plus checkout and
+verification. Outer timeouts are `STEP_TIMEOUT`. The clone script requires a
+real stage directory owned by its uid with mode 0700 and removes it on exit.
+
+The fixed clone script refuses root and resolves the home with
+`getent passwd "$(id -un)"`, never the shell home variable. Its isolated system
+Python supervisor uses only standard-library modules already installed by the
+root packages action. Git receives a fresh environment with
+`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`,
+`GIT_NO_REPLACE_OBJECTS=1`, `GIT_OPTIONAL_LOCKS=0`,
+`GIT_ASKPASS=/usr/bin/false`, `GIT_ATTR_NOSYSTEM=1`, disabled prompts, and
+`GIT_SSL_CAINFO=/etc/ssl/certs/ca-certificates.crt`. Every Git call supplies
+`-c protocol.allow=never -c protocol.https.allow=always
+-c protocol.file.allow=never`, `core.askPass=/usr/bin/false`,
+`core.fsmonitor=false`, `core.hooksPath=/dev/null`, and disabled credential
+helpers, templates, global attributes, global ignore rules, and automatic newline conversion.
+
+Before creating a checkout, the clone script removes real uid-owned
+`.campaign-board-clone-*` and `.campaign-board-stage-*` directories older than
+30 minutes, excluding its current stage. A fresh temporary repository fetches
+both X and Y by full commit id at depth one with no tags. The staged manifest
+header must equal X; parsing splits only on LF, strips one trailing CR per
+line, and permits one final empty element. Every manifest record must match
+X's regular blob's SHA-256. Every unlisted X file must be export-ignored by
+X's own attributes, evaluated using X's index (`check-attr --cached`, equivalent
+to `--source X`, including ancestor directories). All trees refuse symlinks
+and submodules. `diff-tree -r --no-renames X Y` permits changes only to
+`INSTALL-WITH-CLAUDE.md`, `install/check/check-mac.sh`, and
+`install/check/check-windows.ps1`, with regular file modes. Other content,
+addition, deletion, or mode changes return `CLONE_MISMATCH`.
+
+After detached checkout of Y, every tracked working file must match Y's blob
+and executable bit (100755 iff any executable bit is set). Success publishes
+by atomic exclusive rename to `<home>/campaign-board`, returning `CLONE_OK`.
+An existing path is never replaced, even if it appears during publication.
+No Git command ever runs inside an existing folder or loads its .git/config.
+Plain-file checks require a real .git directory, a plain regular HEAD containing
+exactly Y plus LF, and a regular .git/config byte-equal to the freshly verified
+temporary checkout's config. Both use the same isolated git init and checkout;
+no checkout-specific config paths or additional normalization are needed, and
+no config-key allowlist is used. This byte comparison fails closed with
+`CLONE_FOLDER_EXISTS` if a Git upgrade changes init defaults between runs,
+even for an otherwise good checkout. Require a real .git/objects directory
+and either a regular loose HEAD commit object at `.git/objects/<prefix>/<suffix>`
+(the first two SHA characters, then the remaining characters) or any regular
+`.git/objects/pack/*.idx` file. This is only a plain-file presence check: pack indexes are not parsed,
+so an index does not prove HEAD membership or object integrity. Refuse
+.git/commondir, .git/objects/info/alternates, .git/info/attributes, linked metadata
+directories, and any .git/hooks entry other than a regular file ending in
+.sample. Every tracked file must have real directory components and identical
+bytes and executable bit to the verified temporary checkout. Extra paths are
+accepted only when the temporary checkout's tracked ignore rules match them.
+One long-lived `git check-ignore --no-index --verbose --non-matching --stdin -z`
+process answers each path, with flushing enabled. A directory is queried with
+a trailing slash, which gives Git its directory type; the last matching rule
+decides, so any negation means the walk descends. The walk prunes a directory
+only when that rule names it literally, without wildcard characters (such as
+`/node_modules`, `node_modules` or `node_modules/`): Git then excludes the
+directory itself and no child can be re-included. Wildcard rules such as
+`node_modules/*`, `.yarn/*` or `build*/` never prune; the walk descends and
+checks every child, because such rules can be followed by re-inclusions. The
+walk has a 120-second limit, including ignore queries. Pass returns
+`skip/CLONE_PRESENT`; failure returns `need-user/CLONE_FOLDER_EXISTS` (10).
+The existing folder is untouched and the temporary checkout is removed in
+both cases. Network timeouts return `CLONE_TIMEOUT`; child sessions are
+cleaned up before return. Windows folder conflicts and root-account errors
+direct the buyer to support through Windows-specific catalog messages.
+
+`Invoke-PhaseLinuxStep <step> [name]` resolves the saved account's home through
+getent, then calls `Invoke-Wsl -User <name> -Home <home>` with these arguments:
+
+```text
+/usr/bin/bash --norc <home>/campaign-board/board.sh run <step>
+```
+
+| Step | Timeout |
+| --- | --- |
+| node, python | 15 minutes |
+| claude-install | 20 minutes |
+| deps, browser, configure | 30 minutes |
+| doctor | 5 minutes |
+
+Before configure, an existing Windows `answers.json` is read as bytes and sent
+only on stdin via `Send-WslInput -Kind answers` (two minutes). Its `receive`
+result is validated first; failure stops configure and passes through its code.
+Buyer answers never enter command arguments. Linux step timeouts return
+`fail/STEP_TIMEOUT` (20).
+
+Invoke-Native reports boolean `StdoutTruncated` and `StderrTruncated` flags.
+Truncated stdout fails closed with `PROTOCOL_ERROR` before phase parsing.
+The UTF-8 decoder always flushes at EOF, even after the 65,536-byte input cap
+is exhausted. Flushed characters at an exhausted cap, leftover input beyond
+the cap, or decoded text exceeding the output byte cap mark the stream
+truncated. A valid terminal line followed by an incomplete UTF-8 byte at
+exactly 65,536 bytes cannot be accepted as success.
+Terminal parsing is case-sensitive and anchored to the entire last non-empty
+stdout line. It permits only `@@board step=<step> status=<status> code=<CODE>`
+with single spaces, the documented step/code alphabets, and no attempt or
+extra fields. Earlier root start notices are allowed. The step must match the
+requested Linux step, root action, clone, or receive respectively. Exit 0 must
+agree with ok/skip, 10 with need-user, and 20 with fail. Garbage, a wrong step,
+trailing non-empty output, or exit/status disagreement is `PROTOCOL_ERROR`.
+The Linux lock response `running/STEP_BUSY` with exit 30 is the sole special
+case: the body returns `need-user/STEP_BUSY` with exit 10 and retains the raw
+valid line in `LastLine`, so a caller can retry after the active step finishes.
+
+The native test overrides remain gated by `CAMPAIGN_BOARD_TEST=1`.
+Additional Windows test hooks are `CAMPAIGN_BOARD_WINDOWS_NAME` and
+`CAMPAIGN_BOARD_PHASE_TIMEOUT_MS` (a positive integer that only shortens the
+normal timeout). Clone test hooks are `CAMPAIGN_BOARD_CLONE_HOME` (an absolute
+home), `CAMPAIGN_BOARD_CLONE_URL` (only a file URL),
+`CAMPAIGN_BOARD_CLONE_ID` (an absolute identity fixture), and
+`CAMPAIGN_BOARD_PYTHON` (an absolute interpreter). Clone refuses these hooks
+without test mode. Only the gated file URL hook adds
+`-c protocol.file.allow=always`; production never allows file transport.
+The real UID root check cannot be overridden. The test driver, phase library,
+and clone script are required release files and package fixtures.
 
 ## Mac stop, support and uninstall
 
@@ -1278,10 +1494,17 @@ while a child runs; apt and dpkg finish before restoration. Service operations
 are bounded; a timeout reports `APT_BUSY`. `apt-daily-upgrade.timer` is not
 paused, so package lock retries remain necessary.
 
-All actions start in `/` and hold the same safe 0600
-`/var/lib/campaign-board/lock` for their duration. Contention waits up to 60
-seconds, then returns `ROOT_BUSY`. A cleaned shell with an unexpected
+All actions start in `/` and serialize through the same safe 0600
+`/var/lib/campaign-board/lock`. The `owner` action opens only an existing lock
+read-only, checks root ownership, regular-file type, one link, exact mode 0600,
+a root-owned 0700 parent and no symlinks in the path. It never creates the
+lock or its directory and never changes permissions. If the directory or
+lock is absent it returns `need-user/USER_NOT_OURS` (10) without writing.
+Other actions retain their existing lock creation and permission behavior.
+Contention waits up to 60 seconds, then returns `ROOT_BUSY`. A cleaned shell with an unexpected
 variable returns `ROOT_FAILED` instead of re-executing again.
+
+The `user` action returns `skip/USER_NOT_OURS` for an existing account without a matching ownership record; the read-only `owner <name>` action uses the same validation and lock and returns `ok/USER_OURS` only for a completed matching UID/token record, otherwise `need-user/USER_NOT_OURS` (10).
 
 Created-user ownership records contain `name:uid:token`, with
 `1000 <= uid < 60000` and a random 16-hex token matching the account GECOS

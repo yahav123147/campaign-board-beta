@@ -204,7 +204,8 @@ try {
     $partial = $null; $script:MessageRoot = $release
     $current = Join-Path $state 'current.json'
     $temp = Join-Path $state ('.current-' + [Guid]::NewGuid().ToString('N') + '.tmp')
-    $json = @{ commit = $BoardCommit; zipSha256 = $BoardZipSha256 } | ConvertTo-Json -Depth 20 -Compress
+    $manifestHash = (Get-FileHash -LiteralPath (Join-Path $release 'MANIFEST.sha256') -Algorithm SHA256).Hash.ToLowerInvariant()
+    $json = @{ commit = $BoardCommit; zipSha256 = $BoardZipSha256; manifestSha256 = $manifestHash } | ConvertTo-Json -Depth 20 -Compress
     [IO.File]::WriteAllText($temp, $json, (New-Object Text.UTF8Encoding $false))
     if ([IO.File]::Exists($current)) { [IO.File]::Replace($temp, $current, [NullString]::Value) }
     else { [IO.File]::Move($temp, $current) }

@@ -262,7 +262,7 @@ function New-NativeRead {
     param($Stream, [int]$Limit = 65536)
     $read = @{ Stream = $Stream; Buffer = (New-Object byte[] 65536); Chars = (New-Object char[] 65537)
         Decoder = (New-Object Text.UTF8Encoding $false).GetDecoder(); Text = (New-Object Text.StringBuilder)
-        Pending = $null; Done = $false; Failed = $false; Remaining = $Limit }
+        Pending = $null; Done = $false; Failed = $false; Truncated = $false; Remaining = $Limit }
     try { $read.Pending = $Stream.ReadAsync($read.Buffer, 0, $read.Buffer.Length) }
     catch { $read.Done = $true; $read.Failed = $true }
     return $read
@@ -277,9 +277,11 @@ function Update-NativeRead {
       try {
         $count = $Read.Pending.GetAwaiter().GetResult()
         $keep = [Math]::Min($count, $Read.Remaining)
-        # Decode only retained bytes. Do not flush a character cut by the cap.
-        $flush = $count -eq 0 -and $Read.Remaining -gt 0
+        if ($count -gt $keep) { $Read.Truncated = $true }
+        # Flush at EOF even at the cap so a buffered partial character cannot disappear.
+        $flush = $count -eq 0
         $length = $Read.Decoder.GetChars($Read.Buffer, 0, $keep, $Read.Chars, 0, $flush)
+        if ($flush -and $Read.Remaining -eq 0 -and $length -gt 0) { $Read.Truncated = $true }
         $Read.Remaining -= $keep
         if ($length -gt 0) { [void]$Read.Text.Append($Read.Chars, 0, $length) }
         if ($count -eq 0) { $Read.Done = $true }
@@ -307,6 +309,7 @@ function Get-NativeText {
     $utf8 = New-Object Text.UTF8Encoding $false
     $bytes = $utf8.GetBytes($text)
     if ($bytes.Length -le $Limit) { return $text }
+    $Read.Truncated = $true
     # Invalid source bytes can expand into UTF-8 replacement characters. Keep
     # the returned byte count bounded too, without cutting a Unicode character.
     $chars = New-Object char[] $Limit
@@ -370,7 +373,7 @@ function Invoke-Native {
     $stdout = $null; $stderr = $null; $inputStream = $null
     $outputStream = $null; $errorStream = $null; $inputClosed = $false
     $managed = $false; $processGroup = $false
-    $result = [pscustomobject]@{ ExitCode = $null; Stdout = ''; Stderr = ''; TimedOut = $false; Code = $null }
+    $result = [pscustomobject]@{ ExitCode = $null; Stdout = ''; Stderr = ''; StdoutTruncated = $false; StderrTruncated = $false; TimedOut = $false; Code = $null }
     try {
         if ($env:OS -ne 'Windows_NT') {
             # A wrapper starting successfully does not mean File can execute.
@@ -487,8 +490,8 @@ function Invoke-Native {
             try { if ($completed -and $result.ExitCode -eq 0) { $job.ClearKillOnClose() } } catch {}
             try { $job.Dispose() } catch {}
         }
-        if ($null -ne $stdout) { try { $result.Stdout = Get-NativeText $stdout } catch {} }
-        if ($null -ne $stderr) { try { $result.Stderr = Get-NativeText $stderr } catch {} }
+        if ($null -ne $stdout) { try { $result.Stdout = Get-NativeText $stdout; $result.StdoutTruncated = [bool]$stdout.Truncated } catch {} }
+        if ($null -ne $stderr) { try { $result.Stderr = Get-NativeText $stderr; $result.StderrTruncated = [bool]$stderr.Truncated } catch {} }
         # Process.Dispose does not dispose Framework's redirected streams.
         foreach ($stream in @($inputStream, $outputStream, $errorStream)) {
             if ($null -ne $stream) { try { $stream.Dispose() } catch {} }
@@ -540,7 +543,7 @@ function Resolve-WslHome {
     $failure = [pscustomobject]@{ Success = $false; Code = 'HOME_INVALID'; Home = $null }
     try {
         $result = Invoke-Wsl -User root -Arguments @('/usr/bin/getent', 'passwd', $User) -TimeoutMs $TimeoutMs
-        if ($result.TimedOut -or $result.ExitCode -ne 0) { return $failure }
+        if ($result.TimedOut -or $result.Code -or $result.StdoutTruncated -or $result.ExitCode -ne 0) { return $failure }
         # One passwd record only; do not trim whitespace from the home field.
         $record = $result.Stdout -replace '\r?\n\z', ''
         if ($record -match '[\r\n]') { return $failure }
@@ -558,7 +561,7 @@ function Send-WslInput {
         [Parameter(Mandatory = $true)][AllowEmptyCollection()][byte[]]$Bytes,
         [ValidateRange(1, 2147483647)][int]$TimeoutMs = 120000
     )
-    return (Invoke-Wsl -User $User -Home $LinuxHome -Arguments @('/usr/bin/bash', ($LinuxHome.TrimEnd('/') + '/campaign-board/install/wsl/receive.sh'), $Kind) -Stdin $Bytes -TimeoutMs $TimeoutMs)
+    return (Invoke-Wsl -User $User -Home $LinuxHome -Arguments @('/usr/bin/bash', '--norc', ($LinuxHome.TrimEnd('/') + '/campaign-board/install/wsl/receive.sh'), $Kind) -Stdin $Bytes -TimeoutMs $TimeoutMs)
 }
 
 function Write-AtomicUtf8 {
@@ -581,7 +584,8 @@ function Get-BoardMessage {
         $catalog = Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'messages-he.json'
         $script:BoardMessages = Get-Content -LiteralPath $catalog -Raw -Encoding UTF8 | ConvertFrom-Json
     }
-    $property = $script:BoardMessages.PSObject.Properties[$Key]
+    $property = $script:BoardMessages.PSObject.Properties['install.win.' + $Key]
+    if ($null -eq $property) { $property = $script:BoardMessages.PSObject.Properties[$Key] }
     if ($null -eq $property) { throw 'MESSAGE_KEY_INVALID' }
     $text = [string]$property.Value
     return [regex]::Replace($text, '\{([A-Za-z0-9_]+)\}', [Text.RegularExpressions.MatchEvaluator]{
