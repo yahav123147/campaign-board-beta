@@ -1,5 +1,0 @@
-# Append these rules to the packaged client's root .gitignore during package assembly.
-# Kept separate until the archive verification branch supports transformed files.
-/AGENTS.md
-/CLAUDE.md
-/.claude/settings.local.json

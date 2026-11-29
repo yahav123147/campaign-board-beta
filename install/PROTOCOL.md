@@ -748,6 +748,207 @@ Persistent approval is recommended only for start, wait, status and answers-read
 with no arguments when the offered rule names exactly that subcommand with no
 argument wildcard. Any prompt containing --replace requires one-time approval.
 
+## Windows entry
+
+`install/windows/bootstrap.ps1` is a standalone foreground entry. Its only
+release substitutions are `BoardZipUrl`, `BoardZipSha256` and `BoardCommit`.
+It accepts an ASCII GitHub release ZIP URL, checks the downloaded SHA-256,
+extracts individual safe entries, and verifies the exact `MANIFEST.sha256`
+file set and commit header. The release writer's `campaign-council/` prefix is
+removed during extraction. Limits are 20,000 entries and 1 GiB uncompressed,
+validated for the whole archive before any target files are created. Manifest
+names use ordinal, case-sensitive set comparison in both directions before hashing.
+Links, duplicate paths, device names and paths escaping the release are refused.
+
+All Windows state is beneath an absolute local `%LOCALAPPDATA%\CampaignBoard`:
+
+- `dl/board-<32-hex>.zip.part`, renamed to `dl/board-<zipSha256>.zip` after hash checking.
+  Curl receives only ASCII tokens and a relative output filename. Its working
+  directory is set through the process API, with a 15-minute timeout. Each run
+  uses its own part name. Curl receives `-q -fsSL --proto =https --proto-redir =https
+  --max-filesize 268435456 --ssl-revoke-best-effort --retry 3` before `-o` and
+  the URL; configuration files cannot override these defaults.
+- `releases/<commit>.partial-<random hex>` is removed on validation failure.
+  A verified tree becomes `releases/<commit>`. An existing verified tree is
+  reused; a damaged one is moved to `<commit>.bad-<random hex>`. Both moves retry
+  I/O and access failures up to ten times with 500 ms back-off. Cleanup of a
+  redundant partial tree is non-fatal after the existing release is verified.
+- `current.json` is atomically replaced only after verification. Its keys are
+  `commit` (40 hexadecimal digits) and `zipSha256` (64 lowercase hex digits).
+- `phases/` contains the elevation request and result records described below.
+
+Bootstrap returns 0 for `BOOT_OK`, or 20 for `BOOT_UNCONFIGURED`, `BOOT_URL`,
+`BOOT_PATH`, `BOOT_DOWNLOAD`, `BOOT_CURL_OLD`, `BOOT_TLS`, `BOOT_HASH`, `BOOT_ZIP`,
+`BOOT_MANIFEST`, or `BOOT_STATE`. Before a verified catalog is available, its
+human line is just the ASCII code; after verification it uses the Hebrew catalog.
+Curl exits 2 and 4 mean the bundled curl is too old and return `BOOT_CURL_OLD`;
+exit 63 (size limit exceeded) returns `BOOT_HASH`.
+Failures never print downloaded content, exception text or user paths.
+
+The downloaded bootstrap is staged at `$env:LOCALAPPDATA\CampaignBoard\bootstrap.ps1`.
+Use these exact invocations in the Bash tool (single quotes protect PowerShell
+variables from Bash expansion):
+
+```bash
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command '$ErrorActionPreference="Stop"; & (Join-Path $env:LOCALAPPDATA "CampaignBoard/bootstrap.ps1"); exit $LASTEXITCODE'
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command '$ErrorActionPreference="Stop"; $current = Get-Content -LiteralPath (Join-Path $env:LOCALAPPDATA "CampaignBoard/current.json") -Raw -Encoding UTF8 | ConvertFrom-Json; & (Join-Path (Join-Path (Join-Path $env:LOCALAPPDATA "CampaignBoard/releases") $current.commit) "install/windows/board.ps1") enable-wsl; exit $LASTEXITCODE'
+```
+
+Use these exact invocations in the PowerShell tool. The command body uses only
+single quotes (doubled for the outer string), including on Windows PowerShell 5.1:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command '$ErrorActionPreference=''Stop''; & (Join-Path $env:LOCALAPPDATA ''CampaignBoard/bootstrap.ps1''); exit $LASTEXITCODE'
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command '$ErrorActionPreference=''Stop''; $current = Get-Content -LiteralPath (Join-Path $env:LOCALAPPDATA ''CampaignBoard/current.json'') -Raw -Encoding UTF8 | ConvertFrom-Json; & (Join-Path (Join-Path (Join-Path $env:LOCALAPPDATA ''CampaignBoard/releases'') $current.commit) ''install/windows/board.ps1'') enable-wsl; exit $LASTEXITCODE'
+```
+
+Replace `enable-wsl` with the desired phase. The same wrappers work with `pwsh`
+in place of `powershell.exe`. The explicit final `exit $LASTEXITCODE` preserves
+0, 10, 20 and 30 through `-Command` in Windows PowerShell 5.1 and PowerShell 7.
+The initial `$ErrorActionPreference='Stop';` makes a missing pointer or release
+fail before invocation. A result without exactly one `@@board` line is a failure
+regardless of exit code; Claude must not treat it as completion.
+
+`board.ps1 <phase>` accepts exactly `status`, `enable-wsl`, `wait-enable-wsl`,
+or `distro`. Unknown or extra arguments return `step=board status=fail code=USAGE` with exit 2.
+Other state or I/O errors return `fail/ENTRY_STATE` with exit 20. Every result
+has a Hebrew catalog line followed by exactly one protocol line. Console UTF-8
+initialization belongs only to bootstrap and board, never the libraries or the
+elevated wrapper.
+
+`enable-wsl` first checks native status and Ubuntu-24.04 registration. If both
+are present with Lxss State 1 it returns `skip/WSL_PRESENT` (0). Otherwise the
+current token must contain Administrators SID S-1-5-32-544, including a deny-only
+SID on a filtered administrator token. Membership reads WindowsIdentity.Claims
+with GroupSid or DenyOnlySid claim types. Standard accounts get
+`need-user/ADMIN_REQUIRED` (10) before a request is written or UAC is opened;
+entering another account's credentials is not supported. It generates 16 random
+bytes with `RandomNumberGenerator`, stores the 32-hex attempt, and requests UAC
+in the foreground using System32 Windows PowerShell and a UTF-16LE encoded
+command. The fixed command expands the release path from LOCALAPPDATA and
+current.json inside the new process. Only the validated attempt is substituted
+into executable text. No user path is on the command line. The command runs
+only the release's `elevated-wsl-install.ps1` wrapper. Elevation uses
+`[Diagnostics.Process]::Start` with ProcessStartInfo, Verb `runas`,
+UseShellExecute true and WindowStyle Hidden. ShellExecute waits for the UAC
+prompt to be answered, then returns without waiting for installation.
+`UAC_STARTED` is printed after the click. Claude shows the Hebrew `UAC_STARTED`
+catalog line before calling `enable-wsl`, with a 10-minute tool timeout.
+If the enable-wsl tool call times out, Claude calls `wait-enable-wsl`. For
+`running/UAC_WAITING`, Claude shows its Hebrew line asking the buyer to find
+the flashing shield in the taskbar and click it, then polls `wait-enable-wsl`
+again. It must not tell the buyer to wait without acting while no PID is recorded.
+Cancellation checks the exception chain for Win32 error 1223 and also matches
+its localized system message. The elevated install has a 60-minute native
+timeout, independent of foreground polling.
+
+Accepted risk: the release folder is writable by the same user. Same-user write
+access to it already implies control of the user's session. Verification happens
+at bootstrap, and the scripts are not rehashed at elevation. The elevated step
+only runs `wsl --install -d Ubuntu-24.04 --no-launch` and records the outcome and
+feature states. A same-user process can change the scripts before the UAC click;
+this is accepted for this entry scope.
+
+This foreground elevation contract extends the generic worker record shape:
+`enable-wsl.json` includes the six standard fields plus `state` (`requested`,
+`cancelled`, `ok`, `failed`), `features` (state names only, or `unknown`), and
+`output` (at most 4096 UTF-8 bytes, never printed). `exitCode` is the captured
+native installation exit code on completion, null on timeout or request, and
+10 for cancellation. `enable-wsl.current` holds the current attempt.
+`enable-wsl.request.json` separately retains `attempt`, integer UTC seconds
+`startedAtUnix`, `encodedCommand`, and optional fields `elevatedPid` and
+`elevatedCreatedUnix`, both initialized to null. Immediately after launch, the
+foreground captures the PID and its real CIM CreationDate as UTC integer seconds
+and saves both. Legacy records with absent optional fields remain readable
+under StrictMode 2.
+A missing result does not lose the request time or process identity. Ages are
+integer differences, independent of culture, JSON date parsing and time zone.
+Result records also include `startedAtUnix`; their standard `startedAt` string
+is derived from those seconds. Writes use Write-AtomicUtf8 and JSON depth 20. An exclusive
+`enable-wsl.entry.lock` serializes request and result reads and publication; it is not the
+pending worker implementation. An active request is reused by a repeated enable
+call with `running/WSL_INSTALLING` (30) when it has a PID, or
+`running/UAC_WAITING` (30) when no PID has been recorded. Record publication retries I/O failures
+up to ten times with 500 ms back-off. If replacing an elevated-owned result raises
+access denied, the foreground writes a new temporary file, deletes the target
+and moves the temporary file into place while holding the entry lock. The wrapper validates the attempt before installation and again before
+publication. It captures native output and feature states without printing them.
+
+Elevation outcomes:
+
+| Result | Exit | Meaning |
+| --- | --- | --- |
+| `running/UAC_STARTED` | 30 | This call opened the prompt and it was accepted; poll wait-enable-wsl |
+| `running/WSL_INSTALLING` | 30 | Recorded process is still running or its CIM identity is temporarily unknown |
+| `running/UAC_WAITING` | 30 | No PID or final result yet; find the flashing taskbar shield and click it |
+| `need-user/ADMIN_REQUIRED` | 10 | Sign in with an administrator account |
+| `need-user/UAC_CANCELLED` | 10 | Win32 error 1223; record cancelled |
+| `need-user/UAC_PENDING` | 10 | At least 15 minutes without completion and no elevated PID ever recorded |
+| `need-user/RESTART_REQUIRED` | 10 | Current result is ok or failed, and CBS RebootPending exists or a feature is EnablePending |
+| `fail/WSL_INSTALL_LOST` | 20 | A recorded elevated process is gone without a final result, including before 15 minutes |
+| `fail/WSL_INSTALL_FAILED` | 20 | Native installation or elevation failed |
+| `fail/ATTEMPT_MISMATCH` | 20 | Request, current attempt or result disagree |
+| `ok/WSL_ENABLED` | 0 | Recorded installation completed; re-check distro |
+
+These foreground enable/wait calls are an explicit exception to the generic
+start/wait-only exit-30 rule. `wait-enable-wsl` polls every five seconds for up to
+nine minutes per call, then returns `running/WSL_INSTALLING` (30) with a PID
+or `running/UAC_WAITING` (30) without one. Give this
+call a 9.5-minute tool timeout. Missing or still-requested results count as no
+completion. Process inspection queries Win32_Process by the saved ProcessId and
+requires Name powershell.exe and CreationDate equal to the saved
+`elevatedCreatedUnix`. A later process reusing the PID is not the launched process.
+It does not read CommandLine. CIM query failures mean unknown, so polling
+continues with WSL_INSTALLING rather than failing ENTRY_STATE. If launch-time
+CIM capture failed, the creation field stays null and identity remains unknown
+while that PID exists; polling never adopts a later process as the saved identity.
+The elevated wrapper still has its independent 60-minute installation bound. No PID ever recorded can yield UAC_PENDING; a recorded
+PID that is gone yields WSL_INSTALL_LOST. Restart decisions happen only after
+an ok or failed result and use system state, never localized output.
+
+`distro` checks everything from scratch, using native status, registry Lxss
+DistributionName, State and Version values, then root reads of `/etc/os-release` and a
+120-second `/bin/true` probe. Allow up to 3 x 120 seconds plus tool overhead
+for `distro`. Results are `need-user/WSL_MISSING` (10),
+`need-user/WORKER_PENDING` (10) for missing registration or WSL version other
+than 2 or Lxss State other than 1, `fail/DISTRO_VERSION` (20), `need-user/DISTRO_FIRST_RUN` (10) on a
+bounded first-run timeout, `fail/DISTRO_FAILED` (20) for a failed probe, or
+`ok/DISTRO_OK` (0). Re-installation and set-version workers remain pending
+under plan v6 4.1. No worker.ps1, start/wait worker dispatcher, or Windows
+INSTALL-WITH-CLAUDE.md section is included in this package.
+
+`status` returns `ok/STATUS_EMPTY`, `STATUS_READY`, `STATUS_RUNNING`,
+`STATUS_CANCELLED`, `STATUS_FAILED`, or `STATUS_ENABLED` with exit 0, based on
+the pointer and phase records. It prints no paths, captured output or personal
+data. A mismatched result still fails ATTEMPT_MISMATCH.
+
+Test-only overrides require `CAMPAIGN_BOARD_TEST=1`. They are ignored otherwise:
+`CAMPAIGN_BOARD_LOCALAPPDATA`, `CAMPAIGN_BOARD_CURL_EXE`,
+`CAMPAIGN_BOARD_CURL_PREFIX`, the native WSL overrides,
+`CAMPAIGN_BOARD_ELEVATE` (a script accepting EncodedCommand and returning a process with Id),
+`CAMPAIGN_BOARD_NOW_OFFSET_S`, `CAMPAIGN_BOARD_WAIT_MS`, and
+`CAMPAIGN_BOARD_PROBE_TIMEOUT_MS`. `CAMPAIGN_BOARD_REG_ROOT` names a fixture
+folder containing `lxss.json` (an array of registry values), optional
+`RebootPending.json` (presence denotes pending reboot), and optional
+`elevated.json` (process objects with ProcessId, Name and CreationDate, or
+`{"queryError":true}` to simulate CIM failure) for
+process liveness, and `admin.json` (boolean administrator-token membership). The elevated fixture
+reads `features.json` for feature state names, defaulting to `unknown`. Tests use fake native
+programs and real ZIP bytes, and run on Windows PowerShell 5.1 and pwsh on
+Windows and Linux; static checks run without PowerShell. Windows CI also checks
+the real runner administrator identity and a spawned System32 powershell.exe
+through CIM with CAMPAIGN_BOARD_TEST unset. It executes the literal documented
+commands through both outer PowerShell shells and Git Bash (`bash -c`); an
+unavailable Git Bash produces a skipped test with a recorded reason.
+
+The following are checked only on a real Windows 11 with a tester, not covered
+by CI: standard account with UAC on, and admin with UAC on (non-elevated:
+enable-wsl reaches the prompt); a real Process.Start RunAs/UAC prompt (including
+cancellation and hidden console behavior); real Win32_Process identity of an
+elevated process from a medium-integrity caller; and an Administrators-owned elevated
+`enable-wsl.json` subsequently replaced by the medium-integrity foreground via
+`[IO.File]::Replace`. These checks have not been performed by the automated suite.
+
 ## Mac stop, support and uninstall
 
 `board.sh stop [--force]`, `board.sh support-bundle [--reveal]`, and
@@ -990,3 +1191,48 @@ inside the PEM block. It stores and hashes canonical OpenSSL PEM output, and
 records success only after the trust-store update completes and the expected
 `/etc/ssl/certs/campaign-board-filter.pem` symlink resolves to that certificate.
 An identical file without verified success is retried.
+
+## Installed board skill
+
+The packager moves `client/claude-skill/campaign-board/*` into
+`.claude/skills/campaign-board/` in both archives, after verifying source bytes
+against Git. The private checkout must never contain that destination. It also
+appends the non-comment lines from `client/gitignore.install.txt` to the packaged
+root `.gitignore` and leaves that source file out of the archives. The tar drops
+the `client/` folder entry when no files remain under it. Both archives omit
+explicit `.claude/`, `.claude/skills/` and `.claude/skills/campaign-board/` folder
+entries intentionally; extraction creates them from the file paths. Extracted
+tar and zip folder trees must match.
+
+The skill guard runs no checkout code. It resolves the account home with the
+same system account queries as instruction step 0, ignoring HOME and
+CAMPAIGN_BOARD_STATE_DIR. After `/bin/pwd -P`, one system call checks metadata:
+`/usr/bin/stat -f '%HT|%Su|%l' "<account home>/.campaign-board" "<account home>/.campaign-board/install-state.json"`.
+Without -L, macOS stat does not follow links. Require success and exactly two
+lines: `Directory|<account>|...` (positive integer link count) and
+`Regular File|<account>|1`, with both owners equal to the resolved account.
+Anything else refuses before Read, including foreign ownership, symlinks and
+a hard-linked marker. Then use Read on
+`<account home>/.campaign-board/install-state.json` as data only. Its `boardRoot`
+string must exactly equal the physical current folder, without resolving links,
+parent traversal or trailing slashes. Missing, unreadable, malformed or different
+state refuses; moved folders and paths retargeted by links do not match.
+The marker match is a location guard only, never verification; the saved instruction's own steps are the trust boundary.
+If the request names the saved `~/.campaign-board/INSTALL-WITH-CLAUDE.md` or the
+original raw.githubusercontent installation sentence, or the conversation
+already follows one of those, a refused skill steps aside for that instruction,
+never the checkout copy. Other refusals ask buyers to repeat their own request
+with the saved instruction named. After a match, an update request may receive
+the no-update line and stop before verification. For other requests the skill reads only the saved
+`<account home>/.campaign-board/INSTALL-WITH-CLAUDE.md`, never the checkout copy.
+The saved instruction's resume steps 0-2 verify the checkout before any board
+command or fixes read. A missing saved copy has its own message directing buyers
+to copy the original installation sentence from the signup page and add their
+request. This Mac skill does not run on Windows.
+
+Open maps to `first-start`, stop to `stop`, diagnosis to `doctor` (which runs
+`doctor --json` internally), support to `support-bundle --reveal`, and removal to
+the instruction's explicit-consent `uninstall` flow. This release has no update
+command; the skill explains that limitation without attempting an update.
+Repairs have at most two attempts per failing id, then support. The agent never
+reads the support file or buyer content.

@@ -329,6 +329,26 @@ describe.skipIf(process.platform !== 'darwin')('Mac stop, support and uninstall'
     delete env.CAMPAIGN_BOARD_OPS_DENY;delete env.CAMPAIGN_BOARD_OPS_DENY_KIND;
     result(run('uninstall','--yes'),'UNINSTALL_OK');expect(fs.existsSync(venv)).toBe(false);
   });
+  it.each(['job','state'])('keeps verification files after partial removal for a retry: %s',kind=>{
+    fullInstall();
+    write(path.join(state,'checkout-verified'),'verified checkout');
+    const retained=['install-state.json','INSTALL-WITH-CLAUDE.md','checkout-verified'];
+    const before=retained.map(name=>read(path.join(state,name)));
+    if(kind==='job') {
+      fake('launchctl','case "$1" in list) exit 0 ;; bootout) exit 1 ;; *) exit 99 ;; esac');
+    } else {
+      write(path.join(state,'server.lock'),'');
+      env.CAMPAIGN_BOARD_OPS_DENY=path.join(state,'server.lock');
+      env.CAMPAIGN_BOARD_OPS_DENY_KIND='rmdir';
+    }
+    result(run('uninstall','--yes'),'UNINSTALL_PARTIAL',10);
+    for(const [index,name] of retained.entries()) expect(read(path.join(state,name))).toBe(before[index]);
+    fake('launchctl','exit 1');
+    delete env.CAMPAIGN_BOARD_OPS_DENY;delete env.CAMPAIGN_BOARD_OPS_DENY_KIND;
+    result(run('uninstall','--yes'),'UNINSTALL_OK');
+    for(const name of retained) expect(fs.existsSync(path.join(state,name))).toBe(false);
+    expect(fs.existsSync(state)).toBe(false);
+  });
   it.each(['descendant','rmdir'])('retries final state failure from the checkout: %s',kind=>{
     fullInstall();const blocked=kind==='descendant'?path.join(state,'logs/blocked'):state;
     if(kind==='descendant')write(blocked,'keep');env.CAMPAIGN_BOARD_OPS_DENY=blocked;env.CAMPAIGN_BOARD_OPS_DENY_KIND=kind==='descendant'?'unlink':'rmdir';

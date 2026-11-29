@@ -537,7 +537,8 @@ sub main {
         # protocol,install-state,mac-steps,server,support}, mac/{bootstrap,claude,
         # finish,worker}, and the answer receiver. Only exact temporary patterns
         # are eligible, with regular-file, owner and single-link checks repeated
-        # at removal. Unknown names belong to the buyer. Ownership records go last.
+        # at removal. Unknown names belong to the buyer. Ownership records and
+        # the saved verification files go last so partial runs can be retried.
         for my $file (glob_quoted($state,qr/\A\.(?:download|clt|env|login|doctor|launcher|launchers|marker|install-state|ops)\.[A-Za-z0-9_]{6}\z/)) {
             $add->('temporary','state',$file,'file',sub {$_[1][3] == 1},1);
         }
@@ -545,10 +546,10 @@ sub main {
             $add->('inspection','state',$file,'dir',undef,1);
         }
         for my $name (qw(tools cache logs phases launchd support ca inbox env
-            answers.json checkout-verified clt-requested login.command launcher.path
-            INSTALL-WITH-CLAUDE.md check-mac.sh
+            answers.json clt-requested login.command launcher.path check-mac.sh
             env.lock install-state.lock server.json server.lock starting.lock
-            maintenance.lock install-state.json browser-cache.json launchers.sha256)) {
+            maintenance.lock install-state.json INSTALL-WITH-CLAUDE.md checkout-verified
+            browser-cache.json launchers.sha256)) {
             my $file="$state/$name";
             my $kind=(-d $file && !-l $file)?'dir':'file';
             $add->($name,'state',$file,$kind,undef,1);
@@ -580,9 +581,9 @@ sub main {
         for my $item (@items) {
             if ($item->{group} eq 'state' && !$state_started++) { pause_test('before-state'); }
             if ($jobs_kept && $item->{id} eq 'launchd') { notice($catalog,'uninstall.kept','launchd'); next; }
-            # Keep ownership evidence on a partial run; retry uses the checkout
-            # and proves ownership again instead of persisting a request.
-            next if $failed && $item->{id} =~ /\A(?:install-state.json|browser-cache.json|launchers.sha256)\z/;
+            # Keep ownership evidence and saved verification on a partial run;
+            # a repeated request verifies the checkout again before retrying.
+            next if $failed && $item->{id} =~ /\A(?:install-state\.json|INSTALL-WITH-CLAUDE\.md|checkout-verified|browser-cache\.json|launchers\.sha256)\z/;
             my $protected=eval {scalar grep {overlaps($item->{file},$_)} @protected};
             my $removed=!$@ && !$protected && remove_item($item->{object});
             pause_test('state-lock-unlinked') if $removed && $item->{id} eq 'maintenance.lock';

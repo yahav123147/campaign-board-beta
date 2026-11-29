@@ -8,7 +8,7 @@ import { execFile, spawn } from "node:child_process";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import { createGzip, gzipSync, inflateRawSync, constants as zlibConstants } from "node:zlib";
+import { createGzip, gzipSync, gunzipSync, inflateRawSync, constants as zlibConstants } from "node:zlib";
 import { verifyCheckFiles } from "./build-check-files.mjs";
 import { verifyMacEntry } from "./build-mac-entry.mjs";
 
@@ -25,7 +25,15 @@ const MAX_GIT_OUTPUT_BYTES = 16 * 1024 * 1024;
 const MAX_CLIENT_TAR_BYTES = 512 * 1024 * 1024;
 const MAX_CLIENT_TARGZ_BYTES = 64 * 1024 * 1024;
 const CLIENT_GZIP_HEADER = Buffer.from("1f8b08000000000002ff", "hex");
+const SKILL_SOURCE = "client/claude-skill/campaign-board/";
+const SKILL_DESTINATION = ".claude/skills/campaign-board/";
 const REQUIRED_ARCHIVE_FILES = Object.freeze([
+  ...["SKILL.md", "fixes.md", "messages-he.md"].map(name => SKILL_DESTINATION + name),
+  "install/windows/bootstrap.ps1",
+  "install/windows/board.ps1",
+  "install/windows/elevated-wsl-install.ps1",
+  "install/windows/lib/native.ps1",
+  "install/windows/lib/entry.ps1",
   "INSTALL-WITH-CLAUDE.md",
   "install/mac/bootstrap.sh",
   "board.sh",
@@ -287,6 +295,28 @@ function relativeArchivePath(entry) {
   return entry.slice(ARCHIVE_PREFIX.length).replace(/\/$/, "");
 }
 
+function tarPaxValue(bytes, key) {
+  const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  let value;
+  for (let offset = 0; offset < bytes.length;) {
+    const space = bytes.indexOf(32, offset);
+    const digits = bytes.subarray(offset, space < 0 ? offset : space).toString("latin1");
+    const length = /^[1-9][0-9]*$/.test(digits) ? Number(digits) : NaN;
+    const end = offset + length;
+    if (!Number.isSafeInteger(length) || end > bytes.length || end <= space + 1 || bytes[end - 1] !== 10) {
+      throw new Error("Malformed tar PAX record.");
+    }
+    const record = utf8.decode(bytes.subarray(space + 1, end - 1));
+    if (!record.startsWith(`${key}=`) || value !== undefined) {
+      throw new Error("Unsupported or duplicate tar PAX key.");
+    }
+    value = record.slice(key.length + 1);
+    offset = end;
+  }
+  if (!value) throw new Error("Missing tar PAX value.");
+  return value;
+}
+
 // Deliberately accept only the ustar/PAX subset produced by git archive.
 // Directories retain their trailing slash; metadata headers are not entries.
 export function readClientTarGz(compressed, commit, commitTime) {
@@ -341,26 +371,6 @@ export function readClientTarGz(compressed, commit, commitTime) {
       throw new Error(`Unsafe tar path: ${name}`);
     }
     return name;
-  };
-  const paxValue = (bytes, key) => {
-    let value;
-    for (let offset = 0; offset < bytes.length;) {
-      const space = bytes.indexOf(32, offset);
-      const digits = bytes.subarray(offset, space < 0 ? offset : space).toString("latin1");
-      const length = /^[1-9][0-9]*$/.test(digits) ? Number(digits) : NaN;
-      const end = offset + length;
-      if (!Number.isSafeInteger(length) || end > bytes.length || end <= space + 1 || bytes[end - 1] !== 10) {
-        throw new Error("Malformed tar PAX record.");
-      }
-      const record = utf8.decode(bytes.subarray(space + 1, end - 1));
-      if (!record.startsWith(`${key}=`) || value !== undefined) {
-        throw new Error("Unsupported or duplicate tar PAX key.");
-      }
-      value = record.slice(key.length + 1);
-      offset = end;
-    }
-    if (!value) throw new Error("Missing tar PAX value.");
-    return value;
   };
   if (tar.length % 512 !== 0) throw new Error("Truncated tar archive.");
   for (let offset = 0; offset + 512 <= tar.length;) {
@@ -432,7 +442,7 @@ export function readClientTarGz(compressed, commit, commitTime) {
       if (headerName !== "pax_global_header" || prefix !== "") throw new Error("Invalid tar PAX global header name or prefix.");
       if (mode !== 0o666) throw new Error("Invalid tar PAX global header mode.");
       if (globalSeen || offset !== 0) throw new Error("Unsupported tar PAX global header.");
-      const comment = paxValue(bytes, "comment");
+      const comment = tarPaxValue(bytes, "comment");
       if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(comment)) {
         throw new Error("Unsupported tar PAX global header.");
       }
@@ -446,7 +456,7 @@ export function readClientTarGz(compressed, commit, commitTime) {
       }
       if (mode !== 0o666) throw new Error("Invalid tar PAX extended header mode.");
       if (paxPath !== undefined) throw new Error("Stacked tar PAX paths.");
-      paxPath = safePath(paxValue(bytes, "path"));
+      paxPath = safePath(tarPaxValue(bytes, "path"));
       paxDataName = headerName.replace(/\.paxheader$/, ".data");
     } else {
       if (paxPath !== undefined && (headerName !== paxDataName || prefix !== "")) {
@@ -525,7 +535,7 @@ export function archiveEntryViolation(entry) {
   return undefined;
 }
 
-export function validateArchiveEntries(entries) {
+export function validateArchiveEntries(entries, sourceTree = false) {
   const unique = new Set();
   const violations = [];
   for (const entry of entries) {
@@ -538,7 +548,7 @@ export function validateArchiveEntries(entries) {
     throw new Error(`Client archive contains unsafe paths:\n${violations.join("\n")}`);
   }
   for (const required of REQUIRED_ARCHIVE_FILES) {
-    if (!unique.has(`${ARCHIVE_PREFIX}${required}`)) {
+    if (!unique.has(`${ARCHIVE_PREFIX}${sourceTree ? required.replace(SKILL_DESTINATION, SKILL_SOURCE) : required}`)) {
       throw new Error(`Client archive is missing required file: ${required}`);
     }
   }
@@ -830,6 +840,68 @@ function compareGitEntries(entries, records) {
   }
 }
 
+// Preserve Git tar headers/PAX records unchanged except the allowlisted paths
+// and ignore-file bytes, omitting installer-only sources. Inputs have already
+// passed the strict tar reader and Git blob comparison.
+export function transformClientTar(tar, entries) {
+  const files = new Map(entries.filter(entry => !entry.path.endsWith("/"))
+    .map(entry => [relativeArchivePath(entry.path), entry.bytes]));
+  const ignore = files.get(".gitignore"), sourceAppendix = files.get("client/gitignore.install.txt");
+  if (!ignore || !sourceAppendix) throw new Error("Missing installer gitignore input.");
+  if ([...files.keys()].some(name => name.startsWith(SKILL_DESTINATION))) {
+    throw new Error("Packaged skill destination must not exist in the source tree.");
+  }
+  const keepsClientDirectory = [...files.keys()].some(name => name.startsWith("client/")
+    && !name.startsWith("client/claude-skill/") && name !== "client/gitignore.install.txt");
+  const appendix = Buffer.from(sourceAppendix.toString("utf8").split("\n").filter(line => !line.startsWith("#")).join("\n"));
+  const chunks = [];
+  let paxPath, paxHeader;
+  for (let offset = 0; tar[offset];) {
+    const header = Buffer.from(tar.subarray(offset, offset + 512));
+    const size = parseInt(header.subarray(124, 136).toString("ascii"), 8);
+    const end = offset + 512 + Math.ceil(size / 512) * 512;
+    const headerName = header.subarray(0, 100).toString("utf8").replace(/\0[\s\S]*$/, "");
+    const prefix = header.subarray(345, 500).toString("utf8").replace(/\0[\s\S]*$/, "");
+    let bytes = tar.subarray(offset + 512, offset + 512 + size);
+    if (header[156] === 120) {
+      paxPath = tarPaxValue(bytes, "path");
+      paxHeader = tar.subarray(offset, end);
+      offset = end; continue;
+    }
+    const name = paxPath ?? ((prefix ? prefix + "/" : "") + headerName);
+    const relative = name.slice(ARCHIVE_PREFIX.length);
+    const transforms = relative.startsWith("client/claude-skill/") || relative === ".gitignore"
+      || relative === "client/gitignore.install.txt";
+    if (transforms && prefix) throw new Error("Transformed tar entry has a non-empty prefix.");
+    const pendingHeader = paxHeader;
+    paxPath = undefined; paxHeader = undefined;
+    if (relative === "client/gitignore.install.txt") { offset = end; continue; }
+    if (relative === "client/" && header[156] === 53 && !keepsClientDirectory) { offset = end; continue; }
+    if (relative.startsWith("client/claude-skill/")) {
+      // Destination folders are implicit, as in ZIP; extraction creates them.
+      if (header[156] === 53) { offset = end; continue; }
+      if (!relative.startsWith(SKILL_SOURCE)) throw new Error("Unexpected client skill source.");
+      const destination = ARCHIVE_PREFIX + relative.replace(SKILL_SOURCE, SKILL_DESTINATION);
+      if (Buffer.byteLength(destination) >= 100) throw new Error("Skill path exceeds tar header limit.");
+      header.fill(0, 0, 100); header.write(destination, 0, "utf8");
+    } else if (relative === ".gitignore") {
+      header.fill(0, 0, 100); header.write(ARCHIVE_PREFIX + ".gitignore", 0, "utf8");
+      bytes = Buffer.concat([ignore, ignore.at(-1) === 10 ? Buffer.alloc(0) : Buffer.from("\n"), appendix]);
+      header.write(bytes.length.toString(8).padStart(11, "0") + "\0", 124, "ascii");
+    } else {
+      if (pendingHeader) chunks.push(pendingHeader);
+      chunks.push(tar.subarray(offset, end)); offset = end; continue;
+    }
+    header.fill(32, 148, 156);
+    const sum = header.reduce((total, byte) => total + byte, 0);
+    header.write(sum.toString(8).padStart(7, "0") + "\0", 148, "ascii");
+    chunks.push(header, bytes, Buffer.alloc((512 - bytes.length % 512) % 512));
+    offset = end;
+  }
+  chunks.push(Buffer.alloc(1024));
+  return Buffer.concat(chunks);
+}
+
 async function writeVerifiedZip(root, entries, records, rawTree, destination, commit, isolated) {
   const files = new Map(entries.filter(entry => !entry.path.endsWith("/"))
     .map(entry => [relativeArchivePath(entry.path), entry.bytes]));
@@ -1021,15 +1093,30 @@ export async function packageClient(options = {}) {
     } finally {
       await gzipFile.close();
     }
-    const tarDigest = await sha256(temporaryTar);
     await fs.unlink(temporaryTar);
 
-    const entries = await readClientTarGzFile(temporaryArchive, commit, commitTime);
+    let entries = await readClientTarGzFile(temporaryArchive, commit, commitTime);
     const names = entries.map(entry => entry.path);
-    validateArchiveEntries(names);
+    validateArchiveEntries(names, true);
     const records = await exportedGitRecords(root, rawTree, isolated);
-    validateArchiveEntries(records.map(({ name }) => ARCHIVE_PREFIX + name));
+    validateArchiveEntries(records.map(({ name }) => ARCHIVE_PREFIX + name), true);
     compareGitEntries(entries, records);
+    // Verify every original byte against Git before applying the allowed archive transforms.
+    await writeVerifiedZip(root, entries, records, rawTree, temporaryZip, commit, isolated);
+    await fs.unlink(temporaryZip);
+    const transformedTar = transformClientTar(gunzipSync(await fs.readFile(temporaryArchive)), entries);
+    const tarDigest = crypto.createHash("sha256").update(transformedTar).digest("hex");
+    const compressed = gzipSync(transformedTar, { level: zlibConstants.Z_BEST_COMPRESSION });
+    CLIENT_GZIP_HEADER.copy(compressed);
+    await fs.writeFile(temporaryArchive, compressed);
+    entries = readClientTarGz(compressed, commit, commitTime);
+    validateArchiveEntries(entries.map(entry => entry.path));
+    const packagedFiles = entries.filter(entry => !entry.path.endsWith("/"));
+    const packagedTree = packagedFiles.map(entry => `${entry.mode & 0o111 ? "100755" : "100644"} blob 0\t${relativeArchivePath(entry.path)}\0`).join("");
+    validateGitTree(packagedTree);
+    if (packagedFiles.some(entry => relativeArchivePath(entry.path).startsWith("client/claude-skill/"))) {
+      throw new Error("Unmapped client skill source in archive.");
+    }
 
     const extractedDirectory = path.join(temporaryDir, "contents");
     await fs.mkdir(extractedDirectory, { mode: 0o700 });
@@ -1045,7 +1132,11 @@ export async function packageClient(options = {}) {
     }
     await validateClientArchiveContents(path.join(extractedDirectory, "campaign-council"));
 
-    await writeVerifiedZip(root, entries, records, rawTree, temporaryZip, commit, isolated);
+    const packagedBytes = new Map(packagedFiles.map(entry => [relativeArchivePath(entry.path), entry.bytes]));
+    await writeClientZip(temporaryZip, async name => {
+      const data = packagedBytes.get(name);
+      return { size: data.length, read: async () => data };
+    }, packagedFiles.map(entry => entry.path), packagedTree, commit);
     await fs.writeFile(temporaryZipChecksum,
       `${await sha256(temporaryZip)}  ${path.basename(finalZip)}\n`,
       { encoding: "utf8", mode: 0o600, flag: "wx" });

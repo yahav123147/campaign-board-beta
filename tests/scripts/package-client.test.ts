@@ -11,12 +11,18 @@ import {
   validateArchiveEntries,
   validateClientArchiveContents,
   validateGitTree,
+  transformClientTar,
 } from "@/scripts/package-client.mjs";
 
 const execFileAsync = promisify(execFile);
 const temporaryRoots: string[] = [];
 
-const macInstallerFiles = [
+const installerFiles = [
+  "install/windows/bootstrap.ps1",
+  "install/windows/board.ps1",
+  "install/windows/elevated-wsl-install.ps1",
+  "install/windows/lib/native.ps1",
+  "install/windows/lib/entry.ps1",
   "install/linux-apt-packages.txt", "install/wsl/root-provision.sh",
   "INSTALL-WITH-CLAUDE.md", "install/mac/bootstrap.sh",
   "board.sh", "orchestrator/claudeBin.mjs", "requirements-image-core.lock.txt",
@@ -91,7 +97,7 @@ async function createRepository() {
   // חייב להכיר, אחרת שבירת אריזה אמיתית עוברת מתחת לרדאר (F101).
   await write(root, "vitest.config.mts", "export default {};\n");
   for (const required of [
-    ...macInstallerFiles,
+    ...installerFiles,
     "config/clientProfile.ts",
     "config/standards/copy-standard.default.md",
     "config/standards/ads-standard.default.md",
@@ -150,6 +156,9 @@ async function createRepository() {
   ]) {
     await write(root, required, "fixture\n");
   }
+  for (const file of ['SKILL.md', 'fixes.md', 'messages-he.md'])
+    await write(root, 'client/claude-skill/campaign-board/' + file, 'skill fixture ' + file + '\n');
+  await write(root, 'client/gitignore.install.txt', '# Installer-only source comment\n/AGENTS.md\n/CLAUDE.md\n/.claude/settings.local.json\n');
   await fs.cp(path.resolve("install"), path.join(root, "install"), { recursive: true });
   await fs.copyFile(path.resolve("INSTALL-WITH-CLAUDE.md"), path.join(root, "INSTALL-WITH-CLAUDE.md"));
   await execFileAsync("git", ["init", "-q", "--object-format=sha1"], { cwd: root });
@@ -222,8 +231,10 @@ import { createHash } from "node:crypto";
 import { clientContentViolation, privateTermViolation } from "@/scripts/package-client.mjs";
 
 // Every packaging run now also regenerates and verifies the check files; the
-// default 5 s is too short on a loaded machine.
-vi.setConfig({ testTimeout: 30_000 });
+// default 5 s is too short on a loaded machine. Use the install validation
+// budget for packaging, including fixtures that assemble several archives.
+const packageTestTimeout = 120_000;
+vi.setConfig({ testTimeout: packageTestTimeout });
 
 describe("private term hashes", () => {
   // Synthetic terms only: this file ships to clients, so the real private
@@ -282,7 +293,7 @@ describe("packageClient", () => {
     const { stdout } = await execFileAsync("git", ["ls-files"], { cwd: root });
     const entries = stdout.trim().split("\n").map(file => `campaign-council/${file}`);
     for (const file of ["rules.json", "messages-he.json", "endpoints.txt", "mozilla-roots.txt", "check/check-mac.sh", "check/check-windows.ps1"]) {
-      expect(() => validateArchiveEntries(entries.filter(entry => entry !== `campaign-council/install/${file}`)))
+      expect(() => validateArchiveEntries(entries.filter(entry => entry !== `campaign-council/install/${file}`), true))
         .toThrow(`install/${file}`);
     }
   });
@@ -308,7 +319,7 @@ describe("packageClient", () => {
     expect(listing).toContain("campaign-council/app/api/runs/route.ts");
     expect(listing).toContain("campaign-council/install/PROTOCOL.md");
     expect(listing).toContain("campaign-council/install/lib/protocol.sh");
-    for (const required of ["install/PROTOCOL.md", "install/lib/protocol.sh", ...macInstallerFiles]) {
+    for (const required of ["install/PROTOCOL.md", "install/lib/protocol.sh", ...installerFiles, ...["SKILL.md", "fixes.md", "messages-he.md"].map(name => ".claude/skills/campaign-board/" + name)]) {
       const entries = listing.trim().split("\n").filter((entry) => entry !== `campaign-council/${required}`);
       expect(() => validateArchiveEntries(entries)).toThrow(`missing required file: ${required}`);
     }
@@ -344,16 +355,18 @@ describe("packageClient", () => {
     await expect(fs.readdir(path.join(root, "dist"))).resolves.toEqual([]);
   });
 
-  it("refuses uncommitted changes and a symbolic-link output directory", async () => {
-    const dirtyRoot = await createRepository();
-    await write(dirtyRoot, "README.md", "# Uncommitted change\n");
-    await expect(packageClient({ root: dirtyRoot })).rejects.toThrow(/clean Git worktree/);
+  describe.skipIf(process.platform === 'win32')('Unix output links', () => {
+    it("refuses uncommitted changes and a symbolic-link output directory", async () => {
+      const dirtyRoot = await createRepository();
+      await write(dirtyRoot, "README.md", "# Uncommitted change\n");
+      await expect(packageClient({ root: dirtyRoot })).rejects.toThrow(/clean Git worktree/);
 
-    const linkedRoot = await createRepository();
-    const outside = await fs.mkdtemp(path.join(os.tmpdir(), "campaign-client-output-"));
-    temporaryRoots.push(outside);
-    await fs.symlink(outside, path.join(linkedRoot, "dist"));
-    await expect(packageClient({ root: linkedRoot })).rejects.toThrow(/real directory/);
+      const linkedRoot = await createRepository();
+      const outside = await fs.mkdtemp(path.join(os.tmpdir(), "campaign-client-output-"));
+      temporaryRoots.push(outside);
+      await fs.symlink(outside, path.join(linkedRoot, "dist"));
+      await expect(packageClient({ root: linkedRoot })).rejects.toThrow(/real directory/);
+    });
   });
 });
 
@@ -374,7 +387,11 @@ it("produces canonical gzip and ZIP bytes across process settings and commits", 
   expect(tar.subarray(0, 10).toString("hex")).toBe("1f8b08000000000002ff");
   const { gunzipSync } = await import("node:zlib");
   const archived = await execFileAsync("git", ["-c", "tar.umask=0022", "archive", "--format=tar", "--prefix=campaign-council/", "HEAD"], { cwd: root, encoding: "buffer" });
-  expect(gunzipSync(tar)).toEqual(archived.stdout);
+  const { readClientTarGz } = await import('@/scripts/package-client.mjs');
+  const { gzipSync } = await import('node:zlib');
+  const original = gzipSync(archived.stdout, { level: 9 });
+  Buffer.from('1f8b08000000000002ff', 'hex').copy(original);
+  expect(gunzipSync(tar)).toEqual(transformClientTar(archived.stdout, readClientTarGz(original)));
   const zip = await fs.readFile(first.zip);
   expect(await fs.readFile(first.zipChecksum, "utf8")).toBe(`${createHash("sha256").update(zip).digest("hex")}  ${path.basename(first.zip)}\n`);
   const second = await packageClient({ root });
@@ -418,13 +435,18 @@ with zipfile.ZipFile(sys.argv[1]) as z, tarfile.open(sys.argv[2]) as t:
         assert info.flag_bits == (0 if info.filename.isascii() else 2048)
         methods.add(info.compress_type)
         relative = info.filename.removeprefix('campaign-council/')
+        source = relative.replace('.claude/skills/campaign-board/', 'client/claude-skill/campaign-board/', 1)
         mode = 0o100644 if info.filename == manifest_name else int(subprocess.check_output(
-            ['git', 'ls-tree', 'HEAD', '--', relative], cwd=sys.argv[3]).split()[0], 8)
+            ['git', 'ls-tree', 'HEAD', '--', source], cwd=sys.argv[3]).split()[0], 8)
         assert info.external_attr == mode << 16
         if info.filename == manifest_name: continue
         data = z.read(info)
         assert data == files[info.filename]
-        assert data == subprocess.check_output(['git', 'show', 'HEAD:' + relative], cwd=sys.argv[3])
+        original = subprocess.check_output(['git', 'show', 'HEAD:' + source], cwd=sys.argv[3])
+        if relative == '.gitignore':
+            appendix = subprocess.check_output(['git', 'show', 'HEAD:client/gitignore.install.txt'], cwd=sys.argv[3])
+            original = original.rstrip(b'\\n') + b'\\n' + b'\\n'.join(line for line in appendix.split(b'\\n') if not line.startswith(b'#'))
+        assert data == original
         manifest += hashlib.sha256(data).hexdigest() + '  ' + relative + '\\n'
     assert methods == {0}
     assert z.read(manifest_name).decode() == manifest
@@ -434,28 +456,31 @@ with zipfile.ZipFile(sys.argv[1]) as z, tarfile.open(sys.argv[2]) as t:
   const changed = await packageClient({ root });
   expect(await fs.readFile(changed.archive)).not.toEqual(tar);
   expect(await fs.readFile(changed.zip)).not.toEqual(zip);
-}, 30_000);
+}, packageTestTimeout);
 
-it("refuses unsafe ZIP outputs and output directories", async () => {
-  const root = await createRepository();
-  await expect(packageClient({ root, outputDir: "../outside" })).rejects.toThrow(/inside dist/);
-  const packaged = await packageClient({ root });
-  await fs.unlink(packaged.zip);
-  await fs.symlink(path.join(root, "README.md"), packaged.zip);
-  await expect(packageClient({ root })).rejects.toThrow(/non-regular package output/);
-  expect(await fs.readFile(path.join(root, "README.md"), "utf8")).toBe("# Client package\n");
-  await fs.unlink(packaged.zip);
-  await fs.unlink(packaged.zipChecksum);
-  await fs.symlink(path.join(root, "README.md"), packaged.zipChecksum);
-  await expect(packageClient({ root })).rejects.toThrow(/non-regular package output/);
-  await fs.unlink(packaged.zipChecksum);
-  const info = packaged.checksum.replace(/\.sha256$/, '.info');
-  await fs.unlink(info);
-  await fs.symlink(path.join(root, 'README.md'), info);
-  await expect(packageClient({ root })).rejects.toThrow(/non-regular package output/);
-  await fs.symlink(root, path.join(root, "dist/linked"));
-  await expect(packageClient({ root, outputDir: "dist/linked/output" })).rejects.toThrow(/real directory/);
-}, 30_000);
+describe.skipIf(process.platform === 'win32')('Unix ZIP output links', () => {
+  it("refuses unsafe ZIP outputs and output directories", async () => {
+    const root = await createRepository();
+    await expect(packageClient({ root, outputDir: "../outside" })).rejects.toThrow(/inside dist/);
+    const packaged = await packageClient({ root });
+    await fs.unlink(packaged.zip);
+    await fs.symlink(path.join(root, "README.md"), packaged.zip);
+    await expect(packageClient({ root })).rejects.toThrow(/non-regular package output/);
+    expect(await fs.readFile(path.join(root, "README.md"), "utf8")).toBe("# Client package\n");
+    await fs.unlink(packaged.zip);
+    await fs.unlink(packaged.zipChecksum);
+    await fs.symlink(path.join(root, "README.md"), packaged.zipChecksum);
+    await expect(packageClient({ root })).rejects.toThrow(/non-regular package output/);
+    await fs.unlink(packaged.zipChecksum);
+    const info = packaged.checksum.replace(/\.sha256$/, '.info');
+    await fs.unlink(info);
+    await fs.symlink(path.join(root, 'README.md'), info);
+    await expect(packageClient({ root })).rejects.toThrow(/non-regular package output/);
+    await fs.symlink(root, path.join(root, "dist/linked"));
+    await expect(packageClient({ root, outputDir: "dist/linked/output" })).rejects.toThrow(/real directory/);
+  }, packageTestTimeout);
+
+});
 
 it("rejects ZIP64 inputs before reading their contents", async () => {
   const { writeClientZip } = await import("@/scripts/client-zip.mjs");
@@ -482,8 +507,9 @@ it("golden-hash fixture is portable across native platforms", async () => {
   // output format changes (then update both hashes below).
   await fs.rm(path.join(root, "install"), { recursive: true, force: true });
   await fs.cp(path.resolve("tests/fixtures/golden-install"), path.join(root, "install"), { recursive: true });
-  // Keep the new required installer entries fixed too, independent of edits.
-  for (const file of macInstallerFiles) await write(root, file, "fixture\n");
+  // Keep required Mac and Windows entries fixed too, independent of edits.
+  // Adding required Windows entry files changes the frozen archive hashes.
+  for (const file of installerFiles) await write(root, file, "fixture\n");
   await write(root, "install/mac/bootstrap.sh", "CB_CHECK_SHA256='" + "0".repeat(64) + "'\nCB_INSTALL_SHA256='" + "0".repeat(64) + "'\n");
   await write(root, "INSTALL-WITH-CLAUDE.md", "<!-- BEGIN MAC ENTRY SHA256 -->\n<!-- END MAC ENTRY SHA256 -->\n");
   await buildMacEntry(root);
@@ -499,9 +525,10 @@ it("golden-hash fixture is portable across native platforms", async () => {
   const digest = (data: Buffer) => createHash("sha256").update(data).digest("hex");
   const zipHash = digest(await fs.readFile(result.zip));
   const tarHash = digest(gunzipSync(await fs.readFile(result.archive)));
+  // Archive cleanup removes the installer ignore source and strips its comments.
   expect({ zipHash, tarHash }).toEqual({
-    zipHash: "42606edc9e83a8b06c42d1ceaf11037a782712f3866ddfcf8528f69314d21de0",
-    tarHash: "ad3065c487dc0c4db38cec733b0b82ea22e876356099735a208e3190e59e651b",
+    zipHash: "d7ad3983dd37a31f75fd0e7788f41089a4d7f0182d287709eede70aa25a85f68",
+    tarHash: "63b8edd9f8a1aaacc579bb58bca158032987c8385e9a4a4b8167d838b0b03eb8",
   });
   expect(await fs.readFile(result.checksum.replace(/\.sha256$/, '.info'), 'utf8'))
     .toBe(`# tar ${tarHash}\n# zlib ${process.versions.zlib}\n`);
@@ -540,6 +567,27 @@ it('uses isolated Git and private Node extraction without invoking host tar', as
     const original = promisify(childProcess.execFile);
     const originalSpawn = childProcess.spawn;
     const calls = [];
+    let checkedContents = false;
+    const inspectModes = directory => {
+      if (process.platform !== 'win32') assert.equal(fs.statSync(directory).mode & 0o777, 0o700);
+      for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+        const target = path.join(directory, entry.name);
+        if (entry.isDirectory()) inspectModes(target);
+        else {
+          assert.ok(entry.isFile());
+          if (process.platform !== 'win32') assert.equal(fs.statSync(target).mode & 0o777, 0o600);
+        }
+      }
+    };
+    const originalRm = fs.promises.rm;
+    fs.promises.rm = async (target, ...args) => {
+      const contents = path.join(target, 'contents');
+      if (path.basename(target).startsWith('.package-') && fs.existsSync(contents)) {
+        inspectModes(contents);
+        checkedContents = true;
+      }
+      return originalRm(target, ...args);
+    };
     const inspect = (file, args, options) => {
       assert.ok(!/^tar(?:[.]exe)?$/i.test(path.basename(file)), 'Must not invoke host tar');
       if (path.basename(file) === 'git') {
@@ -558,20 +606,7 @@ it('uses isolated Git and private Node extraction without invoking host tar', as
           assert.ok(path.basename(path.dirname(empty)).startsWith('.package-'));
           if (process.platform !== 'win32') assert.equal(fs.statSync(empty).mode & 0o777, 0o600);
           calls.push({ empty, args });
-          if (args.includes('cat-file')) {
-            const inspectModes = directory => {
-              if (process.platform !== 'win32') assert.equal(fs.statSync(directory).mode & 0o777, 0o700);
-              for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-                const target = path.join(directory, entry.name);
-                if (entry.isDirectory()) inspectModes(target);
-                else {
-                  assert.ok(entry.isFile());
-                  if (process.platform !== 'win32') assert.equal(fs.statSync(target).mode & 0o777, 0o600);
-                }
-              }
-            };
-            inspectModes(path.join(path.dirname(empty), 'contents'));
-          }
+          if (args.includes('cat-file')) assert.equal(fs.existsSync(path.join(path.dirname(empty), 'contents')), false);
         }
       }
     };
@@ -588,6 +623,7 @@ it('uses isolated Git and private Node extraction without invoking host tar', as
     syncBuiltinESMExports();
     const { packageClient } = await import(${JSON.stringify(moduleUrl)});
     await packageClient({ root: process.argv[1] });
+    assert.equal(checkedContents, true);
     assert.equal(calls.length, 3);
     assert.ok(calls.some(call => call.args.includes('archive')));
     assert.ok(calls.some(call => call.args.includes('check-attr')));
@@ -767,7 +803,7 @@ it('isolates conflicting archive config and global attributes, rejects info attr
   expect(await fs.readFile(next.archive)).toEqual(tar);
   await fs.writeFile(path.join(root, '.git', 'info', 'attributes'), '# local override\n');
   await expect(packageClient({root})).rejects.toThrow(/info.*attributes/);
-}, 30_000);
+}, packageTestTimeout);
 it('honors a committed export-ignore and leaves the file out of both outputs', async () => {
   const root = await createRepository();
   await write(root, 'private-notes.txt', 'planning only\n');
@@ -780,7 +816,7 @@ it('honors a committed export-ignore and leaves the file out of both outputs', a
   const {stdout: zipList} = await execFileAsync('python3', ['-I', '-c', 'import sys, zipfile; print("\\n".join(zipfile.ZipFile(sys.argv[1]).namelist()))', result.zip]);
   expect(zipList).toContain('campaign-council/.gitattributes');
   expect(zipList).not.toContain('private-notes.txt');
-}, 30_000);
+}, packageTestTimeout);
 it.each(['export-subst', 'ident'])('refuses archive transformations from %s', async attribute => {
   const root = await createRepository();
   await write(root, 'extra.txt', '$Format:%H$\n$Id: expanded $\n');
@@ -830,7 +866,7 @@ with tarfile.open(sys.argv[1]) as t, zipfile.ZipFile(sys.argv[2]) as z:
     assert t.extractfile('campaign-council/README.md').read() == real
     assert z.read('campaign-council/README.md') == real
 `, second.archive, second.zip, root, oid.trim()]);
-}, 30_000);
+}, packageTestTimeout);
 
 it('export-ignore on a committed directory excludes every descendant', async () => {
   const root = await createRepository();
@@ -950,7 +986,7 @@ with tarfile.open(sys.argv[1]) as t, zipfile.ZipFile(sys.argv[2]) as z:
         total += len(data)
     assert total > 16 * 1024 * 1024
 `, result.archive, result.zip]);
-}, 30_000);
+}, packageTestTimeout);
 
 it('pins Node and manual native reproduction workflow', async () => {
   expect((await fs.readFile('.nvmrc', 'utf8')).trim()).toBe('24.13.0');
@@ -969,4 +1005,105 @@ it.each(['.nvmrc', 'scripts/ci-package-windows.ps1', 'install/lib/ops.pl'])('pri
   await expect(validateClientArchiveContents(root)).resolves.toBeUndefined();
   await write(root, name, ['/', 'Users', '/', 'someone'].join(''));
   await expect(validateClientArchiveContents(root)).rejects.toThrow(/developer home path/);
+});
+
+describe.skipIf(process.platform === 'win32')('extracted skill with local dependency link', () => {
+  it.each([false, true])('transforms archive skill paths with folder parity and passes the extracted skill suite (retained client file: %s)', async retainedClientFile => {
+    const root = await createRepository();
+    if (retainedClientFile) await write(root, 'client/keep.txt', 'retained client file\n');
+    const skillSource = await fs.access('client/claude-skill/campaign-board').then(
+      () => 'client/claude-skill/campaign-board', () => '.claude/skills/campaign-board');
+    for (const file of ['SKILL.md', 'fixes.md', 'messages-he.md'])
+      await write(root, 'client/claude-skill/campaign-board/' + file,
+        await fs.readFile(path.resolve(skillSource, file)));
+    for (const file of ['board.sh', 'guides/stuck.md', 'scripts/doctor.mjs', 'tests/install/mac-skill.test.ts',
+      'tsconfig.json', 'vitest.config.mts',
+      'scripts/package-client.mjs', 'scripts/client-zip.mjs', 'scripts/build-check-files.mjs',
+      'scripts/build-mac-entry.mjs']) await write(root, file, await fs.readFile(file));
+    await execFileAsync('git', ['add', '.'], { cwd: root });
+    await commitFixture(root);
+    const result = await packageClient({ root });
+    const extracted = path.join(root, 'extracted');
+    await fs.mkdir(extracted);
+    await execFileAsync('python3', ['-I', '-c', `
+import sys, tarfile, zipfile, pathlib
+with tarfile.open(sys.argv[1]) as t, zipfile.ZipFile(sys.argv[2]) as z:
+    tar_dirs = {m.name.rstrip('/') for m in t.getmembers() if m.isdir()}
+    zip_dirs = {str(parent) for name in z.namelist() for parent in pathlib.PurePosixPath(name).parents if str(parent) != '.'}
+    assert tar_dirs <= zip_dirs, (tar_dirs - zip_dirs)
+    assert ('campaign-council/client' in tar_dirs) == (sys.argv[5] == 'true')
+    # Destination directories are intentionally implicit in both archives.
+    for name in ['.claude', '.claude/skills', '.claude/skills/campaign-board']:
+        assert 'campaign-council/' + name not in tar_dirs
+    for names, read in [(t.getnames(), lambda n: t.extractfile(n).read()), (z.namelist(), z.read)]:
+        assert not any(n.startswith('campaign-council/client/claude-skill/') for n in names)
+        assert 'campaign-council/client/gitignore.install.txt' not in names
+        for file in ['SKILL.md', 'fixes.md', 'messages-he.md']:
+            assert read('campaign-council/.claude/skills/campaign-board/' + file) == (pathlib.Path(sys.argv[3]) / 'client/claude-skill/campaign-board' / file).read_bytes()
+        assert read('campaign-council/.gitignore') == b'/dist\\n/AGENTS.md\\n/CLAUDE.md\\n/.claude/settings.local.json\\n'
+    t.extractall(sys.argv[4], filter='data')
+    zip_root = pathlib.Path(sys.argv[4] + '-zip')
+    z.extractall(zip_root)
+    folders = lambda root: {str(p.relative_to(root)) for p in root.rglob('*') if p.is_dir()}
+    assert folders(pathlib.Path(sys.argv[4])) == folders(zip_root)
+`, result.archive, result.zip, root, extracted, String(retainedClientFile)]);
+    const packagedRoot = path.join(extracted, 'campaign-council');
+    await fs.symlink(path.resolve('node_modules'), path.join(packagedRoot, 'node_modules'), 'dir');
+    const tested = await execFileAsync(process.execPath, [path.resolve('node_modules/vitest/vitest.mjs'),
+      'run', 'tests/install/mac-skill.test.ts', '--maxWorkers=1'], { cwd: packagedRoot });
+    expect(tested.stdout).toMatch(/1 passed/);
+  }, 120_000);
+});
+
+it('uses full ustar and PAX paths and refuses prefixed transformed entries', async () => {
+  const root = await createRepository();
+  // A name tail resembling a skill must not rename an unrelated prefixed entry.
+  const nested = 'nested/'.repeat(12) + 'client/claude-skill/campaign-board/SKILL.md';
+  const long = 'long/'.repeat(60) + 'client/claude-skill/campaign-board/SKILL.md';
+  await write(root, nested, 'nested skill text\n');
+  await write(root, long, 'PAX skill text\n');
+  await execFileAsync('git', ['add', '.'], { cwd: root });
+  await commitFixture(root);
+  const result = await packageClient({ root });
+  await execFileAsync('python3', ['-I', '-c', `
+import sys, tarfile, zipfile
+with tarfile.open(sys.argv[1]) as t, zipfile.ZipFile(sys.argv[2]) as z:
+    for name, text in [(sys.argv[3], b'nested skill text\\n'), (sys.argv[4], b'PAX skill text\\n')]:
+        full = 'campaign-council/' + name
+        assert t.extractfile(full).read() == z.read(full) == text
+`, result.archive, result.zip, nested, long]);
+  const header = Buffer.alloc(512);
+  header.write('SKILL.md');
+  header.write('00000000000\0', 124, 'ascii');
+  header[156] = 48;
+  header.write('campaign-council/client/claude-skill/campaign-board', 345);
+  const entries = [
+    { path: 'campaign-council/.gitignore', bytes: Buffer.from('/dist\n') },
+    { path: 'campaign-council/client/gitignore.install.txt', bytes: Buffer.from('/AGENTS.md\n') },
+  ];
+  expect(() => transformClientTar(Buffer.concat([header, Buffer.alloc(1024)]), entries)).toThrow(/prefix/);
+  const paxPath = 'campaign-council/client/claude-skill/campaign-board/SKILL.md';
+  const record = `path=${paxPath}\n`;
+  let length = Buffer.byteLength(record) + 2;
+  while (length !== Buffer.byteLength(`${length} ${record}`)) length = Buffer.byteLength(`${length} ${record}`);
+  const pax = Buffer.from(`${length} ${record}`);
+  const extension = Buffer.alloc(512);
+  extension.write('a'.repeat(40) + '.paxheader');
+  extension.write(pax.length.toString(8).padStart(11, '0') + '\0', 124, 'ascii');
+  extension[156] = 120;
+  header.fill(0, 345, 500);
+  header.fill(0, 0, 100);
+  header.write('a'.repeat(40) + '.data');
+  const transformed = transformClientTar(Buffer.concat([extension, pax, Buffer.alloc(512 - pax.length), header, Buffer.alloc(1024)]), entries);
+  expect(transformed.subarray(0, 100).toString('utf8').replace(/\0[\s\S]*$/, ''))
+    .toBe('campaign-council/.claude/skills/campaign-board/SKILL.md');
+  expect(transformed.includes(Buffer.from('.paxheader'))).toBe(false);
+});
+
+it('rejects a case collision introduced by archive-only skill relocation', async () => {
+  const root = await createRepository();
+  await write(root, '.CLAUDE/other.md', 'unrelated settings\n');
+  await execFileAsync('git', ['add', '.'], { cwd: root });
+  await commitFixture(root);
+  await expect(packageClient({ root })).rejects.toThrow(/collision/);
 });
