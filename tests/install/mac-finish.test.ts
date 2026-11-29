@@ -83,6 +83,61 @@ const r = cp.spawnSync(${JSON.stringify(process.execPath)}, args, {stdio:'inheri
   afterEach(() => { fs.chmodSync(path.join(state, "Desktop"), 0o700); fs.rmSync(base, { recursive: true, force: true }); });
 
 
+  it("answers-ready retains answers until explicit replacement and validates the current configuration", () => {
+    const answers = read(path.join(state, "answers.json"));
+    result(command("answers-ready"), "ANSWERS_RETAINED");
+    expect(read(path.join(state, "answers.json"))).toBe(answers);
+    result(command("answers-ready", "--replace"), "ANSWERS_NONE");
+    expect(fs.existsSync(path.join(state, "answers.json"))).toBe(false);
+    expect(fs.statSync(state).mode & 0o777).toBe(0o700);
+    result(command("answers-ready"), "CONFIGURE_READY");
+    fs.unlinkSync(path.join(root, ".env.local"));
+    result(command("answers-ready"), "ANSWERS_NONE");
+    write(path.join(base, "keep"), "private");
+    fs.symlinkSync(path.join(base, "keep"), path.join(state, "answers.json"));
+    result(command("answers-ready"), "ANSWERS_UNSAFE", 10);
+    expect(read(path.join(base, "keep"))).toBe("private");
+    fs.unlinkSync(path.join(state, "answers.json"));
+    fs.mkdirSync(path.join(state, "answers.json"));
+    result(command("answers-ready"), "ANSWERS_UNSAFE", 10);
+  });
+  it("never replaces hard-linked answers", () => {
+    fs.linkSync(path.join(state, "answers.json"), path.join(base, "keep"));
+    result(command("answers-ready"), "ANSWERS_UNSAFE", 10);
+    result(command("answers-ready", "--replace"), "ANSWERS_UNSAFE", 10);
+    expect(read(path.join(base, "keep"))).toContain("Private business");
+  });
+  it.each(["busy", "timeout"])("answers-ready reports configure verification %s without asking again", kind => {
+    fs.unlinkSync(path.join(state, "answers.json"));
+    const original = read(path.join(root, ".env.local"));
+    const helper = path.join(root, "install/lib/mac-steps.sh");
+    // Shorten only the copied fixture's bound; exercise its real process timeout.
+    if (kind === "timeout") write(helper, read(helper).replace('local cb_seconds=$1', 'local cb_seconds=1'));
+    write(node, read(node).replace("if (args[1] === 'configure-present'", kind === "busy"
+      ? "if (args[1] === 'configure-present') process.exit(10);\nif (args[1] === 'configure-present'"
+      : "if (args[1] === 'configure-present') cp.spawnSync('/bin/sleep', ['5']);\nif (args[1] === 'configure-present'"));
+    const r = command("answers-ready");
+    result(r, kind === "busy" ? "CONFIGURE_BUSY" : "PROTOCOL_ERROR", kind === "busy" ? 10 : 20);
+    expect(r.stdout).toContain(`status=${kind === "busy" ? "need-user" : "fail"}`);
+    expect(r.stdout).not.toContain("ANSWERS_NONE");
+    expect(fs.existsSync(path.join(state, "answers.json"))).toBe(false);
+    expect(read(path.join(root, ".env.local"))).toBe(original);
+  });
+  it("answers-ready refuses a FIFO state path without blocking", () => {
+    const fifo = path.join(base, "state-fifo");
+    expect(spawnSync("/usr/bin/mkfifo", [fifo]).status).toBe(0);
+    env.CAMPAIGN_BOARD_STATE_DIR = fifo;
+    result(command("answers-ready"), "ANSWERS_UNSAFE", 10);
+  });
+  it("answers-ready refuses a linked or foreign state directory", () => {
+    const linked = path.join(base, "linked"); fs.symlinkSync(state, linked);
+    env.CAMPAIGN_BOARD_STATE_DIR = linked;
+    result(command("answers-ready"), "ANSWERS_UNSAFE", 10);
+    expect(fs.existsSync(path.join(state, "answers.json"))).toBe(true);
+    env.CAMPAIGN_BOARD_STATE_DIR = "/private/tmp";
+    result(command("answers-ready"), "ANSWERS_UNSAFE", 10);
+  });
+
   function realConfigure() {
     write(path.join(base, "real-configure"), "");
     fs.unlinkSync(path.join(root, ".env.local"));
@@ -107,6 +162,9 @@ process.exitCode = await runConfigure([...process.argv.slice(2), '--preview-port
     const marker=path.join(clients,first,'.incomplete');
     expect(fs.statSync(marker).mode & 0o777).toBe(0o600);
     expect(fs.existsSync(path.join(root,'.env.local'))).toBe(false);
+    const retained = read(path.join(state, 'answers.json'));
+    result(command('answers-ready'), 'ANSWERS_RETAINED');
+    expect(read(path.join(state, 'answers.json'))).toBe(retained);
     write(runner,original); result(configure(),'CONFIGURE_OK');
     expect(fs.readdirSync(clients)).toEqual([first]);
     expect(fs.existsSync(marker)).toBe(false);
@@ -192,8 +250,23 @@ const link=fs.link; fs.link=async(...args)=>{await link(...args); process.kill(p
     realConfigure(); result(configure(), "CONFIGURE_OK");
     expect(fs.existsSync(path.join(state, "answers.json"))).toBe(false);
     const original = read(path.join(root, ".env.local"));
+    result(command("answers-ready"), "CONFIGURE_READY");
     result(configure(), "CONFIGURE_PRESENT");
     expect(read(path.join(root, ".env.local"))).toBe(original);
+  });
+  it("configures a fresh checkout despite retained successful phase state", () => {
+    result(configure(), "CONFIGURE_OK");
+    const attempt = "a".repeat(32);
+    write(path.join(state, "phases/configure.current"), attempt + "\n");
+    write(path.join(state, "phases/configure.json"), JSON.stringify({attempt, status:"ok", exitCode:0, startedAt:"2026-01-01T00:00:00Z", endedAt:"2026-01-01T00:01:00Z", last:`@@board step=configure status=ok code=CONFIGURE_OK attempt=${attempt}`}, null, 2) + "\n");
+    fs.unlinkSync(path.join(root, ".env.local"));
+    fs.unlinkSync(path.join(base, "configure-call.json"));
+    result(command("status", "configure"), "CONFIGURE_OK");
+    result(command("answers-ready"), "ANSWERS_NONE");
+    write(path.join(state, "answers.json"), '{"name":"Private business","fact":"Private fact"}');
+    result(configure(), "CONFIGURE_OK");
+    expect(JSON.parse(read(path.join(base, "configure-call.json"))).args).toContain("--answers");
+    expect(fs.existsSync(path.join(root, ".env.local"))).toBe(true);
   });
   it("removes answers before a failed Claude write and retries the real profile", () => {
     realConfigure();

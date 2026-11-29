@@ -23,6 +23,8 @@ import type { Run } from "@/types";
  *   bite (invented faces, fake logos), so a human must see it.
  * - "5.4": the QA'd landing page about to be committed to the branch.
  * - "7":  the three Meta ads.
+ * - "7.5": enabled creative images.
+ * - Run-level synthesis only when gates.strategyByHuman is true.
  * - "8"/"9": Meta verification and campaign plan, human by design.
  * - "5.3" is routine only after all design critics and its current image map
  *   check pass. The map must match the attempt, asset manifest and page source.
@@ -77,10 +79,10 @@ export function designReviewBlocksExpress(
   return "ביקורת העיצוב לא עברה";
 }
 
-async function expressEnabled(): Promise<boolean> {
+async function expressEnabled(strategyGate = false): Promise<boolean> {
   try {
     const profile = await loadClientProfile();
-    return profile.gates?.policy === "express";
+    return profile.gates?.policy === "express" && !(strategyGate && profile.gates.strategyByHuman === true);
   } catch {
     return false;
   }
@@ -176,12 +178,12 @@ export async function approveViaRoute(
   console.warn(`[express-gate] ${label}: still blocked after ${MAX_ATTEMPTS} attempts, leaving the gate to a human`);
 }
 
-function schedule(key: string, url: string, eligibility: () => string | null | ExpressApproveBody = () => null): void {
+function schedule(key: string, url: string, eligibility: () => string | null | ExpressApproveBody = () => null, strategyGate = false): void {
   if (inFlight.has(key)) return;
   inFlight.add(key);
   void (async () => {
     try {
-      if (!(await expressEnabled())) return;
+      if (!(await expressEnabled(strategyGate))) return;
       await approveViaRoute(url, key, eligibility);
     } finally {
       inFlight.delete(key);
@@ -229,9 +231,12 @@ export function installExpressGateAutoApprover(): void {
       return;
     }
     if (event.type === "synthesis-completed") {
+      // Only opted-in installs keep run-level synthesis human; older express profiles retain automatic approval.
       schedule(
         `${event.runId}:synthesis`,
         `${BASE_URL}/api/runs/${encodeURIComponent(event.runId)}/decide`,
+        undefined,
+        true,
       );
     }
   });

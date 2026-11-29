@@ -1,4 +1,5 @@
 "use client";
+import { usageLimitMessage } from "@/lib/usageLimit";
 import { useState } from "react";
 import type { Stage, AgentMeta, SubTask, SubTaskPhase } from "@/types";
 import { PagePreview } from "./PagePreview";
@@ -24,6 +25,9 @@ interface CanvasStageProps {
 }
 
 export function CanvasStage({ stage, stages, owner, agents, runId }: CanvasStageProps) {
+  const stageLimitMessage = usageLimitMessage(stage.errorMessage ?? "");
+  const limitShownInSubTask = stageLimitMessage && stage.subTasks.some(task =>
+    task.status === "error" && usageLimitMessage(task.errorMessage ?? "") === stageLimitMessage);
   return (
     <div className="max-w-3xl mx-auto px-8 py-10">
       <header className="mb-8 pb-6" style={{ borderBottom: "1px solid var(--color-rule)" }}>
@@ -66,7 +70,7 @@ export function CanvasStage({ stage, stages, owner, agents, runId }: CanvasStage
         </div>
       )}
 
-      {stage.status === "error" && (
+      {stage.status === "error" && !limitShownInSubTask && (
         <div
           className="rounded-md p-4 mb-6"
           style={{
@@ -75,7 +79,7 @@ export function CanvasStage({ stage, stages, owner, agents, runId }: CanvasStage
             color: "var(--color-danger)",
           }}
         >
-          ⚠ שגיאה: {stage.errorMessage ?? "ללא"}
+          ⚠ {stageLimitMessage ?? `שגיאה: ${stage.errorMessage ?? "ללא"}`}
         </div>
       )}
 
@@ -348,6 +352,10 @@ function SubTaskCard({
         <StatusBadge subTask={subTask} />
       </header>
 
+      {isError && usageLimitMessage(subTask.errorMessage ?? "") && (
+        <p role="alert">{usageLimitMessage(subTask.errorMessage ?? "")}</p>
+      )}
+
       {/* Mini-discussion phase indicator while running */}
       {hasMiniDisc && isRunning && subTask.currentPhase && (
         <div className="mb-4 text-xs" style={{ color: "var(--color-ink-muted)" }}>
@@ -409,7 +417,7 @@ function SubTaskCard({
                         fontFamily: "var(--font-heebo), system-ui, sans-serif",
                       }}
                     >
-                      {c.content || `(${c.errorMessage ?? "אין"})`}
+                      {usageLimitMessage(c.errorMessage ?? "") ?? (c.content || `(${c.errorMessage ?? "אין"})`)}
                     </pre>
                   </div>
                 );
@@ -433,7 +441,7 @@ function SubTaskCard({
       )}
 
       {/* Main output area */}
-      {mode === "view" && (
+      {mode === "view" && !(isError && usageLimitMessage(subTask.errorMessage ?? "")) && (
         <div>
           <AgentOutput
             text={

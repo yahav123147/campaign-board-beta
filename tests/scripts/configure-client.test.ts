@@ -44,6 +44,10 @@ describe("client onboarding", () => {
     const profile = validateClientProfile(JSON.parse(await fs.readFile(result.profilePath, "utf8")));
     expect(profile.tenant.displayName).toBe(options.name);
     expect(profile.brand.facts).toEqual([options.fact]);
+    expect(profile.gates?.policy).toBe("express");
+    expect(profile.gates?.strategyByHuman).toBe(true);
+    expect(validateClientProfile({ ...profile, gates: { policy: "express" } }).gates?.strategyByHuman).toBe(false);
+    expect(() => validateClientProfile({ ...profile, gates: { policy: "express", strategyByHuman: "true" } })).toThrow();
     expect(profile.pipeline).toEqual({ default: "direct", criticMaxRounds: 3 });
     expect(profile.landing?.publicBaseUrl).toBeUndefined();
     expect(profile.copy?.voice?.firstPerson).toBe("presenter");

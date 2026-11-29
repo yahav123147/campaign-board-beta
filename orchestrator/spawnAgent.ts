@@ -1,3 +1,5 @@
+import { detectUsageLimit } from "@/lib/usageLimit";
+export { UsageLimitError, USAGE_LIMIT_PHRASES } from "@/lib/usageLimit";
 import { spawn } from "node:child_process";
 import { resolveClaudeBin } from "./claudeBin.mjs";
 import { StringDecoder } from "node:string_decoder";
@@ -120,8 +122,8 @@ export function assertAgentToolPlatform(
  * answer, and both are kept: a stray stderr line must not hide it again.
  */
 export function failureReason(stderr: string, stdout: string): string {
-  const err = stderr.trim();
-  const out = stdout.trim();
+  const err = stderr.trim().replaceAll("[usage-limit:", "[usage limit:");
+  const out = stdout.trim().replaceAll("[usage-limit:", "[usage limit:");
   if (!err) return out.slice(-MAX_FAILURE_STDOUT_CHARS);
   if (out && out.length <= MAX_FAILURE_STDOUT_CHARS) return `${err.slice(0, 300)} | ${out}`;
   return err.slice(0, 500);
@@ -259,6 +261,11 @@ export async function spawnAgent(opts: SpawnAgentOptions): Promise<SpawnAgentRes
       }
       if (failure) {
         finish(failure);
+        return;
+      }
+      const usageLimit = detectUsageLimit(fullText, stderr);
+      if (usageLimit) {
+        finish(usageLimit);
         return;
       }
       if (code === 0) {

@@ -1,4 +1,7 @@
 "use client";
+import Link from "next/link";
+import { PERSIST_FAILURE_PREFIX } from "@/lib/runErrors";
+import { usageLimitMessage } from "@/lib/usageLimit";
 import { use, useEffect, useReducer, useState, useMemo } from "react";
 import { ProgressBar } from "@/components/ProgressBar";
 import { Timeline, type Selection } from "@/components/Timeline";
@@ -80,7 +83,12 @@ export default function RunPage({ params }: { params: Promise<{ id: string }> })
         stages={state.stages}
       />
       {state.error && (
-        <div className="max-w-7xl mx-auto px-6 mt-4 rounded-md p-3 text-sm" style={{ background: "rgba(153, 27, 27, 0.05)", border: "1px solid rgba(153, 27, 27, 0.3)", color: "var(--color-danger)" }}>⚠ {state.error}</div>
+        <div className="max-w-7xl mx-auto px-6 mt-4 rounded-md p-3 text-sm" style={{ background: "rgba(153, 27, 27, 0.05)", border: "1px solid rgba(153, 27, 27, 0.3)", color: "var(--color-danger)" }}>
+          <p>⚠ {usageLimitMessage(state.error, "discussion") ?? state.error}</p>
+          {state.stages.length === 0 && !state.error.startsWith(PERSIST_FAILURE_PREFIX) && (
+            <Link href={`/?fromRun=${encodeURIComponent(id)}`} className="inline-block mt-3 font-medium px-5 py-3.5 rounded-md transition-colors" style={{ background: "var(--color-accent)", color: "white" }}>פתח ריצה חדשה עם אותו בריף</Link>
+          )}
+        </div>
       )}
       <main className="max-w-7xl mx-auto grid h-[calc(100vh-56px)]" style={{ gridTemplateColumns: "70fr 30fr" }}>
         <section className="overflow-y-auto">

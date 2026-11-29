@@ -24,6 +24,11 @@ cb_finish_init() {
 
 cb_finish_node() { /usr/bin/env -i "${cb_env[@]}" "$cb_node_dir/bin/node" "$@"; }
 
+cb_configure_ready() {
+    local cb_state cb_tools cb_node_dir cb_node_version cb_node_platform cb_uv_target cb_account_home cb_helper cb_env=()
+    cb_finish_init && cb_finish_node "$cb_helper" configure-present "$cb_board_root"
+}
+
 cb_finish_claude_env() {
     # Serialize against configure/reuse/port repair using their existing lock.
     /usr/bin/perl -MFcntl=:DEFAULT,:flock -e '

@@ -4,17 +4,20 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+// Next.js types make NODE_ENV required on ProcessEnv; child environments here are deliberately minimal.
+const asEnv = (value: Record<string, string | undefined>) => value as NodeJS.ProcessEnv;
+
 const repo = process.cwd();
 const fake = path.join(repo, "tests/install/fixtures/fake-launchctl.sh");
 const groupProbe = path.join(repo, "tests/install/fixtures/group-probe.sh");
 const real = process.platform === "darwin" && process.env.CAMPAIGN_BOARD_REAL_LAUNCHD === "1";
 let state: string;
 let board: string;
-let env: NodeJS.ProcessEnv;
+let env: Record<string, string | undefined>;
 let children: ChildProcess[];
 
-function run(command: string, args: string[], extra: NodeJS.ProcessEnv = {}) {
-  const child = spawn(command, args, { env: { ...env, ...extra }, cwd: "/", stdio: ["ignore", "pipe", "pipe"] });
+function run(command: string, args: string[], extra: Record<string, string | undefined> = {}) {
+  const child = spawn(command, args, { env: asEnv({ ...env, ...extra }), cwd: "/", stdio: ["ignore", "pipe", "pipe"] });
   let stdout = "", stderr = "";
   child.stdout.on("data", (chunk) => { stdout += chunk; });
   child.stderr.on("data", (chunk) => { stderr += chunk; });
@@ -23,7 +26,7 @@ function run(command: string, args: string[], extra: NodeJS.ProcessEnv = {}) {
     child.on("close", (code) => resolve({ code, stdout, stderr }));
   });
 }
-const entry = (args: string[], extra: NodeJS.ProcessEnv = {}) => run("/bin/bash", [board, ...args], extra);
+const entry = (args: string[], extra: Record<string, string | undefined> = {}) => run("/bin/bash", [board, ...args], extra);
 const phase = () => fs.readFile(path.join(state, "phases/selftest.json"), "utf8").then(JSON.parse);
 async function owner() {
   const text = await fs.readFile(path.join(state, "phases/selftest.owner"), "utf8");
@@ -104,7 +107,7 @@ describe.skipIf(process.platform === "win32")("Mac worker source contract", () =
     for (const file of ["board.sh", "install/mac/worker.sh"]) {
       expect(await fs.readFile(path.join(repo, file), "utf8")).toContain("$(CDPATH= cd --");
     }
-    const child = spawn("/bin/bash", ["board.sh", "help"], { cwd: repo, env: { ...env, CDPATH: repo } });
+    const child = spawn("/bin/bash", ["board.sh", "help"], { cwd: repo, env: asEnv({ ...env, CDPATH: repo }) });
     expect(await new Promise((resolve) => child.on("close", resolve))).toBe(0);
   });
   it("has no numeric signalling in the launcher or protocol, except worker self signals", async () => {
@@ -458,7 +461,7 @@ describe.skipIf(!real)("real launchd (explicit CI opt-in only)", () => {
   });
   it("survives termination of the launching shell's whole process group", async () => {
     const done = path.join(state, "launcher.done");
-    const launcher = spawn("/bin/bash", ["--norc", "-uc", '"/bin/bash" "$1" start selftest > "$2"; result=$?; printf "%s\\n" "$result" > "$3"; /bin/sleep 60', "launcher", board, path.join(state, "launcher.out"), done], { detached: true, env, stdio: "ignore" });
+    const launcher = spawn("/bin/bash", ["--norc", "-uc", '"/bin/bash" "$1" start selftest > "$2"; result=$?; printf "%s\\n" "$result" > "$3"; /bin/sleep 60', "launcher", board, path.join(state, "launcher.out"), done], { detached: true, env: asEnv(env), stdio: "ignore" });
     children.push(launcher);
     await eventually(async () => fs.access(done).then(() => true, () => false), 25000);
     expect(await fs.readFile(done, "utf8")).toBe("0\n");

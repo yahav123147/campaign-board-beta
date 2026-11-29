@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { buildMacEntry } from "../../scripts/build-mac-entry.mjs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   archiveEntryViolation,
@@ -16,6 +17,7 @@ const execFileAsync = promisify(execFile);
 const temporaryRoots: string[] = [];
 
 const macInstallerFiles = [
+  "INSTALL-WITH-CLAUDE.md", "install/mac/bootstrap.sh",
   "board.sh", "orchestrator/claudeBin.mjs", "requirements-image-core.lock.txt",
   "install/mac/launch.sh", "install/mac/worker.sh", "install/mac/claude.sh",
   "install/mac/finish.sh", "install/mac/launcher.template.sh", "install/lib/finish.mjs", "install/lib/install-state.sh", "install/steps/configure.sh",
@@ -147,6 +149,7 @@ async function createRepository() {
     await write(root, required, "fixture\n");
   }
   await fs.cp(path.resolve("install"), path.join(root, "install"), { recursive: true });
+  await fs.copyFile(path.resolve("INSTALL-WITH-CLAUDE.md"), path.join(root, "INSTALL-WITH-CLAUDE.md"));
   await execFileAsync("git", ["init", "-q", "--object-format=sha1"], { cwd: root });
   await execFileAsync("git", ["config", "core.autocrlf", "false"], { cwd: root });
   await execFileAsync("git", ["config", "commit.gpgsign", "false"], { cwd: root });
@@ -479,6 +482,9 @@ it("golden-hash fixture is portable across native platforms", async () => {
   await fs.cp(path.resolve("tests/fixtures/golden-install"), path.join(root, "install"), { recursive: true });
   // Keep the new required installer entries fixed too, independent of edits.
   for (const file of macInstallerFiles) await write(root, file, "fixture\n");
+  await write(root, "install/mac/bootstrap.sh", "CB_CHECK_SHA256='" + "0".repeat(64) + "'\nCB_INSTALL_SHA256='" + "0".repeat(64) + "'\n");
+  await write(root, "INSTALL-WITH-CLAUDE.md", "<!-- BEGIN MAC ENTRY SHA256 -->\n<!-- END MAC ENTRY SHA256 -->\n");
+  await buildMacEntry(root);
   await execFileAsync("git", ["config", "core.autocrlf", "true"], { cwd: root });
   await write(root, "שלום.txt", "portable content\n$Id$\n");
   await execFileAsync("git", ["add", "."], { cwd: root });
@@ -489,9 +495,12 @@ it("golden-hash fixture is portable across native platforms", async () => {
   const result = await packageClient({ root });
   const { gunzipSync } = await import("node:zlib");
   const digest = (data: Buffer) => createHash("sha256").update(data).digest("hex");
-  expect(digest(await fs.readFile(result.zip))).toBe("10763dd2e2b1ea4ce047bea0a5b64135329e10f045cf019fbbeb7baefa601a94");
+  const zipHash = digest(await fs.readFile(result.zip));
   const tarHash = digest(gunzipSync(await fs.readFile(result.archive)));
-  expect(tarHash).toBe("8cdc12168103fd1661a5ff0bee58b5d415c24790ce23b11e3be611183fa7a1b4");
+  expect({ zipHash, tarHash }).toEqual({
+    zipHash: "f1129d235cc8bebf9a3d558e7acd89a50f356ef26f0c27c668e339c6c9336275",
+    tarHash: "32bb6be265046084f3924bcff97ecfb45a41afc86f383d55aeb6aa42c41d2d2a",
+  });
   expect(await fs.readFile(result.checksum.replace(/\.sha256$/, '.info'), 'utf8'))
     .toBe(`# tar ${tarHash}\n# zlib ${process.versions.zlib}\n`);
   try { await execFileAsync("unzip", ["-tq", result.zip]); }
@@ -859,6 +868,44 @@ it('reads committed attributes despite GIT_ATTR_SOURCE and attr.tree overrides',
   const second = JSON.parse(child.stdout);
   expect(await fs.readFile(second.archive)).toEqual(tar);
   expect(await fs.readFile(second.zip)).toEqual(zip);
+});
+
+it('ignores caller GIT_* variables that add configuration or redirect the repository', async () => {
+  const root = await createRepository();
+  const first = await packageClient({ root });
+  const tar = await fs.readFile(first.archive);
+  const zip = await fs.readFile(first.zip);
+  const other = await createRepository();
+  await write(other, 'other-only.txt', 'not this checkout\n');
+  await execFileAsync('git', ['add', '.'], { cwd: other });
+  await commitFixture(other);
+  const marker = path.join(os.tmpdir(), `campaign-gitenv-marker-${process.pid}-${Date.now()}`);
+  const hook = path.join(other, 'fsmonitor-hook.sh');
+  await fs.writeFile(hook, `#!/bin/sh\necho ran > '${marker}'\n`, { mode: 0o755 });
+  const { pathToFileURL } = await import('node:url');
+  const moduleUrl = pathToFileURL(path.resolve('scripts/package-client.mjs')).href;
+  const child = await execFileAsync(process.execPath, ['--input-type=module', '-e', `
+    import { packageClient } from ${JSON.stringify(moduleUrl)};
+    console.log(JSON.stringify(await packageClient({ root: process.argv[1], outputDir: 'dist/env' })));
+  `, root], { env: {
+    ...process.env,
+    GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.fsmonitor', GIT_CONFIG_VALUE_0: hook,
+    GIT_CONFIG_PARAMETERS: `'core.fsmonitor'='${hook}'`,
+    GIT_DIR: path.join(other, '.git'), GIT_WORK_TREE: other,
+    GIT_INDEX_FILE: path.join(other, '.git', 'index'),
+    GIT_ALTERNATE_OBJECT_DIRECTORIES: path.join(other, '.git', 'objects'),
+  } });
+  const second = JSON.parse(child.stdout);
+  expect(await fs.readFile(second.archive)).toEqual(tar);
+  expect(await fs.readFile(second.zip)).toEqual(zip);
+  await expect(fs.access(marker)).rejects.toThrow();
+});
+
+it('packagerGitEnvironment drops every GIT_ name in any case and keeps the rest', async () => {
+  const { packagerGitEnvironment } = await import('@/scripts/package-client.mjs');
+  const kept = packagerGitEnvironment({ PATH: "/bin", git_dir: "/x", Git_Config_Count: "1", GIT_CONFIG_KEY_0: "a", HOME: "/h", NOT_GIT_DIR: "y" } as unknown as NodeJS.ProcessEnv);
+  expect(kept).toEqual({ PATH: '/bin', HOME: '/h', NOT_GIT_DIR: 'y' });
+  expect(Object.isFrozen(kept)).toBe(true);
 });
 
 it('accepts a clean CRLF checkout while packaging the unchanged LF Git blobs', async () => {

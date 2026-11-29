@@ -205,3 +205,9 @@ describe("run SSE stream", () => {
     ]);
   });
 });
+
+it("replays a saved discussion error after reconnect", async () => {
+  ensureRunLoadedMock.mockResolvedValue({ ...runSnapshot(), status: "error", errorMessage: "[usage-limit:5pm]" });
+  const response = await GET(request(), { params: Promise.resolve({ id: RUN_ID }) });
+  expect(await readEvents(response, 2)).toContainEqual({ type: "error", runId: RUN_ID, errorMessage: "[usage-limit:5pm]" });
+});

@@ -1,3 +1,4 @@
+import { PERSIST_FAILURE_PREFIX } from "@/lib/runErrors";
 import crypto from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import fs from "node:fs/promises";
@@ -300,7 +301,7 @@ const persistedSnapshots = new WeakMap<Run, true>();
 const failedSnapshots = new WeakMap<Run, true>();
 
 /** What a run says about itself when a write of it did not reach the disk. */
-export const PERSIST_FAILURE_PREFIX = "שמירת מצב הריצה נכשלה";
+export { PERSIST_FAILURE_PREFIX } from "@/lib/runErrors";
 
 /** Where a run keeps the record of its own failed writes. */
 const PERSIST_LOG_NAME = "run-state.log";

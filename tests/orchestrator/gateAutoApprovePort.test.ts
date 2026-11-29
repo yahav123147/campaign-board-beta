@@ -31,16 +31,35 @@ describe("express approval port", () => {
     const { eventBus } = await import("@/orchestrator/eventBus");
     installExpressGateAutoApprover();
     const listener = vi.mocked(eventBus.onAny).mock.calls.at(-1)![0];
-    listener({ type: "synthesis-completed", runId: "custom-port-run", content: "approved strategy" });
+    listener({ type: "subtask-completed", runId: "custom-port-run", stageNumber: 1, subTaskId: "1", content: "routine output" });
     await vi.advanceTimersByTimeAsync(0);
 
     expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
-      `http://127.0.0.1:${expected}/api/runs/custom-port-run/decide`,
+      `http://127.0.0.1:${expected}/api/runs/custom-port-run/stages/1/subtasks/1/decide`,
       expect.objectContaining({
         method: "POST",
         headers: expect.objectContaining({ Origin: `http://127.0.0.1:${expected}` }),
         body: JSON.stringify({ action: "approve" }),
       }),
     );
+  });
+
+  it.each([undefined, false, true])("preserves routine gates with strategyByHuman=%s", async (strategyByHuman) => {
+    const { loadClientProfile } = await import("@/config/clientProfile");
+    vi.mocked(loadClientProfile).mockResolvedValue({ gates: { policy: "express", strategyByHuman } } as Awaited<ReturnType<typeof loadClientProfile>>);
+    const fetchMock = vi.fn().mockResolvedValue(new Response("{}", { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const { installExpressGateAutoApprover } = await import("@/orchestrator/gateAutoApprove");
+    const { eventBus } = await import("@/orchestrator/eventBus");
+    installExpressGateAutoApprover();
+    const listener = vi.mocked(eventBus.onAny).mock.calls.at(-1)![0];
+    listener({ type: "synthesis-completed", runId: "owner", content: "רעיון" });
+    await vi.advanceTimersByTimeAsync(20000);
+    expect(fetchMock).toHaveBeenCalledTimes(strategyByHuman ? 0 : 1);
+    if (!strategyByHuman) expect(fetchMock).toHaveBeenCalledWith(expect.stringMatching(/\/owner\/decide$/), expect.anything());
+    fetchMock.mockClear();
+    listener({ type: "subtask-completed", runId: "owner", stageNumber: 1, subTaskId: "1", content: "routine" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

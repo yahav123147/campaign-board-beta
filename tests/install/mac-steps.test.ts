@@ -4,10 +4,13 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+// Next.js types make NODE_ENV required on ProcessEnv; child environments here are deliberately minimal.
+const asEnv = (value: Record<string, string | undefined>) => value as NodeJS.ProcessEnv;
+
 vi.setConfig({ testTimeout: 30_000 });
 const repo = process.cwd();
 const unicode = "\u05d1\u05d3\u05d9\u05e7\u05d4";
-let base: string, root: string, state: string, env: NodeJS.ProcessEnv;
+let base: string, root: string, state: string, env: Record<string, string | undefined>;
 const read = (p: string) => fs.readFileSync(p, "utf8");
 function write(p: string, value: string) { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, value, { mode: 0o600 }); }
 function fake(name: string, body: string) {
@@ -16,20 +19,20 @@ function fake(name: string, body: string) {
   env[`CAMPAIGN_BOARD_${name.toUpperCase().replaceAll("-", "_")}`] = p;
   return p;
 }
-function run(name: string, extra: NodeJS.ProcessEnv = {}) {
-  return spawnSync("/bin/bash", [path.join(root, "board.sh"), ...(name.startsWith("claude-") ? [name] : ["help"])], { env: { ...env, ...extra }, encoding: "utf8", timeout: 28000 });
+function run(name: string, extra: Record<string, string | undefined> = {}) {
+  return spawnSync("/bin/bash", [path.join(root, "board.sh"), ...(name.startsWith("claude-") ? [name] : ["help"])], { env: asEnv({ ...env, ...extra }), encoding: "utf8", timeout: 28000 });
 }
-function step(name: string, extra: NodeJS.ProcessEnv = {}) {
-  return spawnSync("/bin/bash", [path.join(root, "install/steps", `${name}.sh`)], { env: { ...env, ...extra }, encoding: "utf8", timeout: 28000 });
+function step(name: string, extra: Record<string, string | undefined> = {}) {
+  return spawnSync("/bin/bash", [path.join(root, "install/steps", `${name}.sh`)], { env: asEnv({ ...env, ...extra }), encoding: "utf8", timeout: 28000 });
 }
-function board(command: string, name: string, extra: NodeJS.ProcessEnv = {}) {
-  return spawnSync("/bin/bash", [path.join(root, "board.sh"), command, name], { env: { ...env, ...extra }, encoding: "utf8", timeout: 28000 });
+function board(command: string, name: string, extra: Record<string, string | undefined> = {}) {
+  return spawnSync("/bin/bash", [path.join(root, "board.sh"), command, name], { env: asEnv({ ...env, ...extra }), encoding: "utf8", timeout: 28000 });
 }
 function quote(value: string) {
   return spawnSync("/bin/bash", ["-c", 'LC_ALL=C; printf "%q" "$1"', "quote", value], { encoding: "utf8" }).stdout;
 }
 function shell(script: string, args: string[] = []) {
-  return spawnSync("/bin/bash", ["-uc", script, "test", ...args], { env, cwd: base, encoding: "utf8", timeout: 28000 });
+  return spawnSync("/bin/bash", ["-uc", script, "test", ...args], { env: asEnv(env), cwd: base, encoding: "utf8", timeout: 28000 });
 }
 function expectCode(r: ReturnType<typeof run>, code: string, status = 0) {
   expect(r.error).toBeUndefined(); expect(r.status, r.stdout + r.stderr).toBe(status);
@@ -347,7 +350,7 @@ describe.skipIf(process.platform !== "darwin")("Mac platform and foreground step
     const file = path.join(state, "login.command"); expect(fs.statSync(file).mode & 0o777).toBe(0o700);
     expect(read(file)).toBe(`#!/bin/bash\nexport PATH=${quote(callerPath)}\n${caNames.map(name => `export ${name}=${quote(ca)}`).join("\n")}\nexec ${quote(bin)} auth login\n`);
     expect(read(path.join(base, "open.args"))).toBe(`-a\nTerminal\n${file}\n`);
-    const r = spawnSync("/bin/bash", [file], { env, cwd: base, encoding: "utf8" }); expect(r.status, r.stderr).toBe(0);
+    const r = spawnSync("/bin/bash", [file], { env: asEnv(env), cwd: base, encoding: "utf8" }); expect(r.status, r.stderr).toBe(0);
     expect(read(path.join(base, "login.args"))).toBe("auth\nlogin\n");
     expect(read(path.join(base, "login.env"))).toBe(caNames.map(name => `${name}=${ca}\n`).join("") + `PATH=${callerPath}\n`);
     expect(fs.existsSync(path.join(base, "injected"))).toBe(false);

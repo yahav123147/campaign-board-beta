@@ -10,6 +10,7 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { createGzip, gzipSync, inflateRawSync, constants as zlibConstants } from "node:zlib";
 import { verifyCheckFiles } from "./build-check-files.mjs";
+import { verifyMacEntry } from "./build-mac-entry.mjs";
 
 import { crc32, writeClientZip } from "./client-zip.mjs";
 
@@ -25,6 +26,8 @@ const MAX_CLIENT_TAR_BYTES = 512 * 1024 * 1024;
 const MAX_CLIENT_TARGZ_BYTES = 64 * 1024 * 1024;
 const CLIENT_GZIP_HEADER = Buffer.from("1f8b08000000000002ff", "hex");
 const REQUIRED_ARCHIVE_FILES = Object.freeze([
+  "INSTALL-WITH-CLAUDE.md",
+  "install/mac/bootstrap.sh",
   "board.sh",
   "install/mac/launch.sh",
   "install/mac/worker.sh",
@@ -711,9 +714,18 @@ async function git(root, args, options = {}) {
   });
 }
 
-const GIT_ENV = Object.freeze({
-  ...Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toUpperCase() !== "GIT_ATTR_SOURCE")),
-});
+// Git reads many process variables that can redirect the repository, the
+// index or the object store, add configuration (GIT_CONFIG_PARAMETERS,
+// GIT_CONFIG_COUNT/KEY_n/VALUE_n, which can name a command such as
+// core.fsmonitor) or change attribute sources. The packager reads only the
+// checkout at its root, so no GIT_* variable from the caller is passed on.
+// Names compare in upper case because Windows environment names do.
+export function packagerGitEnvironment(environment = process.env) {
+  return Object.freeze(Object.fromEntries(
+    Object.entries(environment).filter(([key]) => !key.toUpperCase().startsWith("GIT_")),
+  ));
+}
+const GIT_ENV = packagerGitEnvironment();
 function isolatedGit(emptyFile) {
   const env = Object.freeze({
     ...GIT_ENV,
@@ -910,6 +922,7 @@ export async function packageClient(options = {}) {
     throw new Error("Client packaging requires a clean Git worktree so no approved change is omitted.");
   }
   await verifyCheckFiles(root);
+  await verifyMacEntry(root);
 
   const [packageJson, packageLock, exampleEnv, exampleProfile, headResult, treeResult] = await Promise.all([
     fs.readFile(path.join(root, "package.json"), "utf8").then(JSON.parse),

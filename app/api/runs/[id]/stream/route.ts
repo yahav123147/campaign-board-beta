@@ -30,6 +30,10 @@ function snapshotEvents(run: NonNullable<Awaited<ReturnType<typeof ensureRunLoad
     events.push({ type: "run-completed", runId: run.id });
   }
 
+  if (run.status === "error") {
+    events.push({ type: "error", runId: run.id, errorMessage: run.errorMessage ?? "הדיון נכשל. אפשר לפתוח ריצה חדשה." });
+  }
+
   return events;
 }
 

@@ -21,13 +21,64 @@ const PIPELINE_CHOICES: { value: Pipeline; label: string; hint: string }[] = [
   { value: "direct", label: "דף נחיתה בלחיצת כפתור", hint: "סוכן ומבקר עם ציון לכל שלב, 4 שלבים. הבריף חייב לכלול כתובת אתר" },
 ];
 
-export function BriefInput() {
-  const [brief, setBrief] = useState("");
-  const [assetType, setAssetType] = useState<AssetType>("sales-page");
-  const [pipeline, setPipeline] = useState<Pipeline>("council");
+const WORKSHOP_FIELDS: { label: string; optional?: boolean; placeholder?: string }[] = [
+  { label: "למי זה מיועד" },
+  { label: "הבעיה הכואבת, במילים שלהם" },
+  { label: "החלום: מה הם רוצים שיקרה" },
+  { label: "הדרך החדשה, ואיך קוראים לה" },
+  { label: "סיפור השיווק" },
+  { label: "הוכחות, ולכל אחת מקור", placeholder: 'אם אין הוכחות, כתוב "אין עדיין"' },
+  { label: "ההצעה, ולאן הכפתור מוביל" },
+  { label: "מי מדבר בדף ולמה מקשיבים לו" },
+  { label: "הרעיון הגדול שלך", optional: true },
+  { label: "הכותרת שלך", optional: true },
+  { label: "קישורים" },
+  { label: "טענות שאסור לכתוב" },
+];
+
+function parseWorkshopBrief(text: string) {
+  const fields: Record<string, string> = {};
+  const labels = WORKSHOP_FIELDS.map(({ label }) => label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const headingPattern = new RegExp(`^## (${labels.join("|")})[ \\t]*\\r?$`, "gm");
+  const headings = [...text.matchAll(headingPattern)];
+  const additionalText = text.slice(0, headings[0]?.index ?? text.length).trim();
+  for (let i = 0; i < headings.length; i++) {
+    const heading = headings[i];
+    const value = text.slice(heading.index! + heading[0].length, headings[i + 1]?.index ?? text.length).trim();
+    fields[heading[1]] = [fields[heading[1]], value].filter(Boolean).join("\n\n");
+  }
+  return { fields, additionalText };
+}
+
+export function BriefInput({ initialBrief = "", initialAssetType = "sales-page", initialPipeline }: { initialBrief?: string; initialAssetType?: AssetType; initialPipeline?: Pipeline } = {}) {
+  const [freeBrief, setBrief] = useState(initialBrief);
+  const [workshop, setWorkshop] = useState(false);
+  const [fields, setFields] = useState<Record<string, string>>({});
+  const [additionalText, setAdditionalText] = useState("");
+  const lastComposedBrief = useRef<string | null>(null);
+  const composedBrief = [
+    additionalText.trim(),
+    ...WORKSHOP_FIELDS.flatMap(({ label }) => fields[label]?.trim() ? [`## ${label}\n${fields[label].trim()}`] : []),
+  ].filter(Boolean).join("\n\n");
+  const brief = workshop ? composedBrief : freeBrief;
+  const switchMode = (next: boolean) => {
+    if (next === workshop) return;
+    if (next && freeBrief !== lastComposedBrief.current) {
+      const parsed = parseWorkshopBrief(freeBrief);
+      setFields(parsed.fields);
+      setAdditionalText(parsed.additionalText);
+    }
+    if (!next) {
+      lastComposedBrief.current = composedBrief;
+      setBrief(composedBrief);
+    }
+    setWorkshop(next);
+  };
+  const [assetType, setAssetType] = useState<AssetType>(initialAssetType);
+  const [pipeline, setPipeline] = useState<Pipeline>(initialPipeline ?? "council");
   // A click is the human's decision and the profile default never overrides it,
   // not even when the request answers late.
-  const pipelineChosen = useRef(false);
+  const pipelineChosen = useRef(initialPipeline !== undefined);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const boardName = useBoardName();
@@ -121,13 +172,31 @@ export function BriefInput() {
         </div>
       </fieldset>
 
+      <p className="mb-6 text-sm" style={{ color: "var(--color-ink-muted)" }}>אין לך אתר? בחר במועצה. קישור לאינסטגרם בלבד נותן לבורד מעט חומר.</p>
+      <div className="flex gap-3 mb-4" role="group" aria-label="איך למלא את הפרטים">
+        {[{ label: "כתיבה חופשית", value: false }, { label: "מתוך הסדנה", value: true }].map(mode => (
+          <button key={mode.label} type="button" aria-pressed={workshop === mode.value} onClick={() => switchMode(mode.value)} className="rounded-md border px-3 py-2" style={{ fontWeight: workshop === mode.value ? 700 : 400 }}>{mode.label}</button>
+        ))}
+      </div>
+      {workshop ? <div className="space-y-4">
+        {WORKSHOP_FIELDS.map(({ label, optional, placeholder }, index) => (
+          <div key={label}>
+            <label htmlFor={`workshop-${index}`} className="block mb-2 text-sm">{label}{optional ? (label === "הרעיון הגדול שלך" && pipeline === "direct" ? " (רשות, נבחן רק במועצה)" : " (רשות)") : ""}</label>
+            <textarea id={`workshop-${index}`} value={fields[label] ?? ""} onChange={e => setFields({ ...fields, [label]: e.target.value })} rows={3} maxLength={MAX_BRIEF_CHARS} placeholder={placeholder} className="w-full rounded-md border p-3" />
+          </div>
+        ))}
+        {additionalText && <div>
+          <label htmlFor="additional-brief" className="block mb-2 text-sm">הטקסט שכתבת בכתיבה חופשית</label>
+          <textarea id="additional-brief" value={additionalText} onChange={e => setAdditionalText(e.target.value)} rows={6} className="w-full rounded-md border p-3" />
+        </div>}
+      </div> : <>
       <label className="block mb-3 text-sm" style={{ color: "var(--color-ink-muted)" }}>{pipeline === "direct" ? "מה צריך לדעת כדי לבנות את הדף?" : "על איזה קמפיין מתייעצים?"}</label>
       <textarea
         value={brief}
         onChange={(e) => setBrief(e.target.value)}
         rows={14}
         maxLength={MAX_BRIEF_CHARS}
-        placeholder={`תן עובדות. הניסוח, הזווית והרעיון הגדול הם העבודה של הסוכנים, לא שלך.
+        placeholder={`העובדות הן מה שחשוב. אפשר להביא רעיון גדול משלך, והסוכנים יכולים גם להציע רעיון גדול.
 
 חובה לדף נחיתה בלחיצת כפתור: כתובת האתר של הלקוח, ואם יש אינסטגרם גם הידית. מהאתר נאספות התמונות, הפלטה והעובדות עם המקור שלהן, ואותן אתה לא צריך להביא.
 
@@ -148,6 +217,7 @@ export function BriefInput() {
         className="w-full rounded-md p-4 text-[15px] leading-[1.75] focus:outline-none transition-colors"
         style={{ background: "var(--color-surface)", border: "1px solid var(--color-rule)", color: "var(--color-ink)" }}
       />
+      </>}
       <p className="mt-2 text-xs text-left" style={{ color: "var(--color-ink-muted)" }}>
         {brief.length.toLocaleString()} / {MAX_BRIEF_CHARS.toLocaleString()}
       </p>

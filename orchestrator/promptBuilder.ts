@@ -70,11 +70,21 @@ function formatPriorMessages(messages: Message[], currentRound: RoundNumber): st
 
 interface BuildSynthArgs {
   brief: string;
+  ownerIdeaBrief?: string;
   allMessages: Message[];
   synthesizerPrompt: string;
   clientProfile?: ClientProfile;
   /** The board's copy rulebook. The synthesis writes the big promise, so it is bound by it. */
   copyStandard?: string;
+}
+
+const OWNER_IDEA_HEADING = /^## הרעיון הגדול שלך[ \t]*\r?$/m;
+const OWNER_DECISION_HEADING = /^#{2,3}[ \t]*\**ההחלטה על הרעיון שלך\**[ \t]*:?[ \t]*\r?$/m;
+
+export function withOwnerIdeaNotice(ownerBrief: string, doc: string): string {
+  return OWNER_IDEA_HEADING.test(ownerBrief) && !OWNER_DECISION_HEADING.test(doc)
+    ? `${doc}\n\nהמועצה לא הסבירה את ההחלטה על הרעיון שלך.`
+    : doc;
 }
 
 export function buildSynthesizerPrompt(args: BuildSynthArgs): string {
@@ -100,6 +110,16 @@ export function buildSynthesizerPrompt(args: BuildSynthArgs): string {
     for (const msg of round) {
       sections.push("", `### ${msg.agentSlug}`, "", msg.content);
     }
+  }
+
+  if (OWNER_IDEA_HEADING.test(args.ownerIdeaBrief ?? brief)) {
+    sections.push(
+      "",
+      "## בחינת הרעיון של בעל העסק",
+      "ההוראה הזו גוברת על כלל 2, שאוסר לבחור מנצח ללא הסכמה, בכל הנוגע לרעיון של בעל העסק. הכותרת ## ההחלטה על הרעיון שלך היא חלק מהמבנה הנדרש של המסמך.",
+      "הרעיון שבסעיף הרעיון הגדול שלך הוא המועמד הראשון. חובה לשמור עליו, לחדד אותו או להחליף אותו.",
+      "בתוך מסמך האסטרטגיה עצמו, תחת הכותרת ## ההחלטה על הרעיון שלך, כתוב במשפט אחד או שניים בעברית מה החלטת ולמה. בעל העסק יראה את ההסבר לפני האישור.",
+    );
   }
 
   if (copyStandard?.trim()) {

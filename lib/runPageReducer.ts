@@ -1,3 +1,4 @@
+import { usageLimitMessage } from "@/lib/usageLimit";
 import { completedStageState, stageSnapshotState } from "@/lib/runPageStageState";
 import type { AgentMeta, Pipeline, RoundNumber, SSEEvent, Stage, StageNumber } from "@/types";
 
@@ -285,7 +286,12 @@ export function runPageReducer(state: State, action: Action): State {
         : s) };
     }
     case "error":
-      return { ...state, error: action.errorMessage ?? "שגיאה לא ידועה" };
+      return {
+        ...state,
+        ...(state.synthesisStreaming && usageLimitMessage(action.errorMessage ?? "")
+          ? { synthesisStreaming: false, strategyDoc: "" } : {}),
+        error: action.errorMessage ?? "שגיאה לא ידועה",
+      };
     default:
       return state;
   }

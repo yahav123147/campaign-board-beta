@@ -14,8 +14,8 @@
     "doctor": "node scripts/doctor.mjs",
     "configure": "node scripts/configure-client.mjs",
     "package:client": "node scripts/package-client.mjs",
-    "check:build": "node scripts/build-check-files.mjs",
-    "check:verify": "node scripts/build-check-files.mjs --verify",
+    "check:build": "node scripts/build-check-files.mjs && node scripts/build-mac-entry.mjs",
+    "check:verify": "node scripts/build-check-files.mjs --verify && node scripts/build-mac-entry.mjs --verify",
     "test": "vitest run && python3 -m unittest discover -s tests/scripts -p 'test_*.py'",
     "test:watch": "vitest"
   },

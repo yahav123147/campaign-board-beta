@@ -114,6 +114,10 @@ describe("standalone check generator", () => {
     }
     const protocol = await fs.readFile("install/PROTOCOL.md", "utf8");
     for (const match of protocol.matchAll(/`(worker\.[a-z_]+)`/g)) used.add(match[1]);
+    const entry = await fs.readFile("INSTALL-WITH-CLAUDE.md", "utf8");
+    for (const match of entry.matchAll(/<!-- message: (\S+) -->/g)) used.add(match[1]);
+    const bootstrap = await fs.readFile("install/mac/bootstrap.sh", "utf8");
+    for (const match of bootstrap.matchAll(/^M_[A-Z_]+='[^']*' # (\S+)$/gm)) used.add(match[1]);
     expect([...used].sort()).toEqual(Object.keys(messages).sort());
     for (const template of templates) expect(template.match(/^# @@CHECK_DATA@@$/gm)).toHaveLength(1);
   });

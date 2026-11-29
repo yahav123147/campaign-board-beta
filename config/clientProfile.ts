@@ -81,6 +81,8 @@ export interface ClientProfile {
    */
   readonly gates?: {
     readonly policy?: "full" | "express";
+    /** Keep the strategy human under express. Defaults to false for existing installs. */
+    readonly strategyByHuman?: boolean;
   };
   /**
    * Strategy discussion depth. 2 (the default) = opening positions + a
@@ -478,7 +480,7 @@ export function validateClientProfile(value: unknown): ClientProfile {
 
   const gates = optionalSection(profile.gates, "profile.gates");
   if (gates) {
-    rejectUnknownFields(gates, "profile.gates", ["policy"]);
+    rejectUnknownFields(gates, "profile.gates", ["policy", "strategyByHuman"]);
     if (gates.policy !== undefined && gates.policy !== "full" && gates.policy !== "express") {
       fail("profile.gates.policy", 'must be "full" or "express"');
     }
@@ -686,7 +688,14 @@ export function validateClientProfile(value: unknown): ClientProfile {
       },
     },
     ...(normalizedCopy ? { copy: normalizedCopy } : {}),
-    ...(gates ? { gates: { policy: gates.policy === "express" ? ("express" as const) : ("full" as const) } } : {}),
+    ...(gates ? {
+      gates: {
+        policy: gates.policy === "express" ? ("express" as const) : ("full" as const),
+        strategyByHuman: gates.strategyByHuman === undefined
+          ? false
+          : requiredBoolean(gates.strategyByHuman, "profile.gates.strategyByHuman"),
+      },
+    } : {}),
     ...(creativeSection
       ? {
           creative: {

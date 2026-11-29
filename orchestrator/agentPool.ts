@@ -5,6 +5,7 @@ const DEFAULT_BASE_DELAY_MS = 1_000;
 const DEFAULT_MAX_DELAY_MS = 15_000;
 
 export type ClaudeErrorClassification =
+  | "usage-limit"
   | "aborted"
   | "rate-limit"
   | "transient"
@@ -120,6 +121,8 @@ export function classifyClaudeError(error: unknown): ClaudeErrorClassification {
     const code = errorCode(current);
     const message = errorMessage(current);
     const status = shape ? numericStatus(shape) : undefined;
+
+    if (name === "UsageLimitError") return "usage-limit";
 
     if (
       name === "AbortError"
@@ -277,8 +280,8 @@ async function runOne<TInput, TOutput>(
       // settled failure, but is never retried.
       throwIfAborted(signal);
       const baseClassification = classifyClaudeError(error);
-      const classification = baseClassification === "aborted"
-        ? "aborted"
+      const classification = (baseClassification === "aborted" || baseClassification === "usage-limit")
+        ? baseClassification
         : retry.classifyError(error);
       const retryable = classification === "rate-limit" || classification === "transient";
       if (!retryable || attempt === retry.maxAttempts) {

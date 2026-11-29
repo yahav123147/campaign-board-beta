@@ -5,6 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 
+// Next.js types make NODE_ENV required on ProcessEnv; child environments here are deliberately minimal.
+const asEnv = (value: Record<string, string | undefined>) => value as NodeJS.ProcessEnv;
+
 const helper = path.resolve('install/lib/finish.mjs');
 let base: string;
 beforeEach(() => { base = fs.mkdtempSync(path.join(os.tmpdir(), 'finish-data-')); });
@@ -57,7 +60,7 @@ it.skipIf(process.platform === 'win32').each([
   const file = path.join(base,'.env.local'); fs.writeFileSync(file, 'KEEP=original\n');
   const r = run('claude-env',file,cli); expect(r.status, r.stderr).toBe(0);
   const nextEnv = path.resolve('node_modules/@next/env');
-  const parsed = spawnSync(process.execPath, ['-e', 'const {loadEnvConfig}=require(process.argv[1]); const {parsedEnv}=loadEnvConfig(process.argv[2]); console.log(JSON.stringify(parsedEnv));', nextEnv, base], {encoding:'utf8',env:{PATH:process.env.PATH}});
+  const parsed = spawnSync(process.execPath, ['-e', 'const {loadEnvConfig}=require(process.argv[1]); const {parsedEnv}=loadEnvConfig(process.argv[2]); console.log(JSON.stringify(parsedEnv));', nextEnv, base], {encoding:'utf8',env:asEnv({PATH:process.env.PATH})});
   expect(parsed.status,parsed.stderr).toBe(0);
   expect(JSON.parse(parsed.stdout)).toMatchObject({KEEP:'original',CAMPAIGN_COUNCIL_CLAUDE_BIN:cli});
   expect(fs.readFileSync(file,'utf8')).toContain(`CAMPAIGN_COUNCIL_CLAUDE_BIN='${cli}'\n`);

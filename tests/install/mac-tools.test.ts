@@ -5,6 +5,9 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+// Next.js types make NODE_ENV required on ProcessEnv; child environments here are deliberately minimal.
+const asEnv = (value: Record<string, string | undefined>) => value as NodeJS.ProcessEnv;
+
 // Native subprocesses and repeated venv rebuilds can exceed Vitest's five
 // seconds while the full suite is also exercising process supervision.
 vi.setConfig({ testTimeout: 30_000, hookTimeout: 30_000 });
@@ -17,7 +20,7 @@ interface ToolLock {
   node: { version: string; assets: Record<string, { url: string; sha256: string; maxBytes: number }> };
   uv: { version: string; assets: Record<string, { url: string; sha256: string; maxBytes: number }> };
 }
-let base: string, root: string, state: string, env: NodeJS.ProcessEnv, lock: ToolLock;
+let base: string, root: string, state: string, env: Record<string, string | undefined>, lock: ToolLock;
 const read = (file: string) => fs.readFileSync(file, "utf8");
 const hash = (file: string) => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
 function write(file: string, content: string, executable = false) {
@@ -25,17 +28,17 @@ function write(file: string, content: string, executable = false) {
   fs.writeFileSync(file, content, { mode: executable ? 0o755 : 0o600 });
 }
 function script(file: string, content: string) { write(file, `#!/bin/bash\nset -eu\n${content}\n`, true); }
-function run(step: string, extra: NodeJS.ProcessEnv = {}) {
+function run(step: string, extra: Record<string, string | undefined> = {}) {
   return spawnSync("/bin/bash", [path.join(root, "install/steps", `${step}.sh`)], {
-    env: { ...env, ...extra }, encoding: "utf8", timeout: 15000,
+    env: asEnv({ ...env, ...extra }), encoding: "utf8", timeout: 15000,
   });
 }
-function lib(code: string, args: string[] = [], extra: NodeJS.ProcessEnv = {}) {
+function lib(code: string, args: string[] = [], extra: Record<string, string | undefined> = {}) {
   return spawnSync("/bin/bash", ["-uc", 'source "$1"; shift\n' + code, "test", path.join(root, "install/lib/tools.sh"), ...args], {
-    env: { ...env, ...extra }, encoding: "utf8", timeout: 15000,
+    env: asEnv({ ...env, ...extra }), encoding: "utf8", timeout: 15000,
   });
 }
-function result(step: string, status: string, code: string, extra: NodeJS.ProcessEnv = {}) {
+function result(step: string, status: string, code: string, extra: Record<string, string | undefined> = {}) {
   const actual = run(step, extra);
   expect(actual.error).toBeUndefined();
   expect(actual.stderr).toBe("");

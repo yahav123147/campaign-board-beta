@@ -585,6 +585,7 @@ async function configureClientLocked(options, dependencies) {
     profile.tenant = { id, displayName: name, locale, timezone };
     profile.brand = { publicName: name, legalName: null, facts: [fact] };
     profile.pipeline = { default: pipeline, criticMaxRounds: 3 };
+    profile.gates = { policy: "express", strategyByHuman: true };
     profile.copy = {
       standardPath: path.join(standards, "copy-standard.md"),
       adsStandardPath: path.join(standards, "ads-standard.md"),

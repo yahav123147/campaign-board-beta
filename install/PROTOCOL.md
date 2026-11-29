@@ -593,3 +593,68 @@ no identity do not enter the completion marker.
 Thus their phase snapshot remains read-only, but the completion marker may be
 created or refreshed. Running, failed, stale and user-action results do not
 complete a step. An I/O failure is surfaced as `PROTOCOL_ERROR` by board.sh.
+
+## Verified Mac entry
+
+`install/mac/bootstrap.sh <owner/repo> <sha>` accepts `prepare`,
+`save-instructions`, `check`, `clt`, `wait-clt` and `clone`. The entry guide
+requires a fresh mktemp directory and shasum check-file verification before
+running bootstrap. `prepare` creates or validates an owned real state directory
+and sets mode 700, emitting only its machine line on PREPARE_OK. Failures retain
+their catalog line. Downloads use Apple curl
+with Secure Transport, HTTPS only and bounded calls. An exclusively created
+mode 600 temporary file is published only over an owned regular destination;
+links, hard links and unrelated types are refused. `check` verifies its generated
+built-in hash before running the compatibility check, then emits the check
+output and a bootstrap result. Every download has a 1 MiB byte cap.
+`save-instructions` verifies CB_INSTALL_SHA256 against the downloaded guide
+with its hash block replaced by a fixed placeholder, and checks its bootstrap
+row against the running bootstrap bytes. The generator computes the normalized
+guide hash first, embeds both constants, then pins bootstrap in the entry guide.
+Only after both hash checks, save-instructions records its validated invocation
+as repository: <owner/repo> and sha: <sha> inside the saved copy's hash block.
+Those coordinates and the pinned bootstrap hash let resume repeat verification
+without the original URL; no value is taken from the destination checkout.
+
+Clone has a 540-second internal bound; Claude uses a 600000 ms tool timeout
+for every command. Reuse requires a real `.git` directory with no worktree,
+bare, fsmonitor, hooksPath or include settings. Only extensions.refstorage set
+to files or reftable and extensions.objectformat set to sha1 are allowed.
+Fresh clones remove
+the default `core.bare=false` setting before verification. Git runs with clean
+system/global configuration and replacement objects disabled. The verifier
+compares actual regular-file modes and unfiltered hashes to the pinned tree,
+ignores the index, and accepts extra paths only when ignored by a verified
+tracked ignore file. It never alters an existing checkout. CLT_MISSING directs
+a direct clone caller back to the Apple tools flow. Reuse verification has a
+120-second bound, one hash-object --no-filters --stdin-paths process and one
+long-lived check-ignore --stdin -z process. Real mismatches return
+CLONE_FOLDER_EXISTS; timeouts and verifier crashes return retryable CLONE_FAILED.
+The verifier unlinks its temporary paths file immediately after creation and
+keeps the descriptor, so a killed verifier leaves no paths file behind.
+Every resumed conversation, whether using the original installation sentence
+or the saved-copy resume sentence, repeats steps 0-2 using the repository and
+sha in the saved guide's own hash block. Only CLONE_OK or CLONE_PRESENT in the
+current conversation permits any board.sh command, including support-bundle.
+Before that, repeated failures stop and ask the buyer to send the shown code
+to support. Bootstrap never sources or executes files in the destination folder.
+
+`board.sh answers-ready` is a foreground command. It opens and validates the
+owned real state directory and sets mode 700. An existing regular owned
+single-link answers.json is preserved with `ok/ANSWERS_RETAINED`. With no answers,
+the current checkout is checked through finish.mjs configure-present; success
+returns `ok/CONFIGURE_READY`. Exit 10 returns `need-user/CONFIGURE_BUSY` and
+requires waiting and rerunning answers-ready. A timeout returns
+`fail/PROTOCOL_ERROR`, never ANSWERS_NONE. Other unsuccessful configuration
+checks return `ok/ANSWERS_NONE`. Only explicit
+`answers-ready --replace` removes safe retained answers and returns ANSWERS_NONE.
+An unsafe directory or
+answer path returns `need-user/ANSWERS_UNSAFE` without reading answers or
+following links. Step 8 always begins with answers-ready. ANSWERS_RETAINED and
+CONFIGURE_READY run start/wait configure before any questions; historical phase
+success never skips configure. Only ANSWERS_NONE or CONFIGURE_ANSWERS_INVALID
+followed by explicit replacement permits asking and writing new answers.
+
+Persistent approval is recommended only for start, wait, status and answers-ready
+with no arguments when the offered rule names exactly that subcommand with no
+argument wildcard. Any prompt containing --replace requires one-time approval.

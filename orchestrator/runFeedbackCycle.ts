@@ -1,7 +1,7 @@
 import { copyStandardBase, readCopyStandard } from "./copyStandard";
 import { loadAgents } from "./loadAgents";
 import { spawnAgent } from "./spawnAgent";
-import { buildAgentPrompt, buildSynthesizerPrompt } from "./promptBuilder";
+import { buildAgentPrompt, buildSynthesizerPrompt, withOwnerIdeaNotice } from "./promptBuilder";
 import { eventBus } from "./eventBus";
 import { updateRun, getRun } from "./runRegistry";
 import { saveTranscript, saveStrategy, appendLog } from "@/lib/runStore";
@@ -115,8 +115,8 @@ export async function runFeedbackCycle(
 
     const configuredRounds = run.clientProfile?.discussion?.rounds ?? 2;
     // 2 = opening + confrontation (the synthesis converges). A thin client
-    // brief needs the adversarial round: in express mode no human sees the
-    // strategy before the copy is written (operator decision, 02.09.2026).
+    // brief needs the adversarial round before strategy approval, which is
+    // human when strategyByHuman is enabled.
     const discussionRounds = [1, 2, 3].slice(0, configuredRounds) as RoundNumber[];
     for (const round of discussionRounds) {
       control?.throwIfAborted();
@@ -195,6 +195,7 @@ export async function runFeedbackCycle(
 
     const synthPrompt = buildSynthesizerPrompt({
       brief: augmentedBrief,
+      ownerIdeaBrief: run.brief,
       allMessages: messages,
       synthesizerPrompt: synthesizer.systemPrompt,
       copyStandard: copyStandardBase(await readCopyStandard(run.clientProfile)),
@@ -219,9 +220,10 @@ export async function runFeedbackCycle(
     });
 
     control?.throwIfAborted();
-    await saveStrategy(runDir, fullText);
-    updateRun(runId, { strategyDoc: fullText, status: "awaiting-decision", currentRound: null });
-    eventBus.emit(runId, { type: "synthesis-completed", runId, content: fullText });
+    const strategyDoc = withOwnerIdeaNotice(run.brief, fullText);
+    await saveStrategy(runDir, strategyDoc);
+    updateRun(runId, { strategyDoc, status: "awaiting-decision", currentRound: null });
+    eventBus.emit(runId, { type: "synthesis-completed", runId, content: strategyDoc });
   } catch (err) {
     const errorMessage = err instanceof Error ? err.message : String(err);
     updateRun(runId, { status: "error", errorMessage });

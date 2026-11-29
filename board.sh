@@ -6,7 +6,7 @@ source "$cb_board_root/install/lib/protocol.sh" || exit 20
 source "$cb_board_root/install/lib/install-state.sh" || exit 20
 
 cb_usage() {
-    printf '%s\n' 'Usage: board.sh {start|wait|status} <step> | claude-find | claude-login | claude-status | doctor | launcher | first-start | help' \
+    printf '%s\n' 'Usage: board.sh {start|wait|status} <step> | claude-find | claude-login | claude-status | doctor | launcher | first-start | answers-ready [--replace] | help' \
         'Steps: selftest platform clt node python claude-install deps browser configure'
 }
 
@@ -28,7 +28,7 @@ cb_status() {
 cb_command=${1-}
 cb_step=${2-board}
 if [ "$(/usr/bin/id -u)" = 0 ]; then
-    case "$cb_command" in claude-find|claude-login|claude-status|doctor|launcher|first-start) cb_step=$cb_command ;; esac
+    case "$cb_command" in claude-find|claude-login|claude-status|doctor|launcher|first-start|answers-ready) cb_step=$cb_command ;; esac
     cb_valid_step "$cb_step" || cb_step=board
     /usr/bin/plutil -extract 'install\.mac\.RUN_AS_ROOT' raw -o - "$cb_board_root/install/messages-he.json" 2>/dev/null
     cb_line "$cb_step" fail RUN_AS_ROOT
@@ -44,6 +44,9 @@ case "$cb_command" in
     start|wait|status)
         [ "$#" -eq 2 ] || { cb_usage >&2; exit 2; }
         case "$cb_step" in selftest|platform|clt|node|python|claude-install|deps|browser|configure) ;; *) cb_usage >&2; exit 2 ;; esac ;;
+    answers-ready)
+        { [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && [ "$2" = --replace ]; }; } || { cb_usage >&2; exit 2; }
+        cb_step=$cb_command ;;
     claude-find|claude-login|claude-status|doctor|launcher|first-start)
         [ "$#" -eq 1 ] || { cb_usage >&2; exit 2; }
         cb_step=$cb_command ;;
@@ -55,6 +58,45 @@ if [ "$(/usr/bin/uname -s)" = Darwin ]; then
     source "$cb_board_root/install/mac/launch.sh" || { cb_line "$cb_step" fail WORKER_START; exit 20; }
 fi
 case "$cb_command" in
+    answers-ready)
+        cb_answers_state=$(cb_home) || cb_answers_state=''
+        if cb_answers_code=$(/usr/bin/perl -MFcntl=:DEFAULT,:mode -e '
+            umask 0077;
+            my ($dir, $replace) = @ARGV;
+            sysopen(my $fh, $dir, O_RDONLY|O_NOFOLLOW|O_NONBLOCK) or exit 1;
+            my @st = stat($fh);
+            exit 1 unless S_ISDIR($st[2]) && $st[4] == $<;
+            chmod(0700, $fh) or exit 1;
+            chdir($fh) or exit 1;
+            my @answer = lstat "answers.json";
+            if (@answer) {
+                exit 1 unless S_ISREG($answer[2]) && $answer[4] == $< && $answer[3] == 1;
+                if ($replace eq "--replace") { unlink("answers.json") or exit 1; }
+                else { print "ANSWERS_RETAINED\n"; exit 0; }
+            }
+            print "ANSWERS_NONE\n";
+        ' "$cb_answers_state" "${2-}" 2>/dev/null); then
+            if [ "$cb_answers_code" = ANSWERS_NONE ] && [ "${2-}" != --replace ] && [ -f "$cb_board_root/.env.local" ]; then
+                source "$cb_board_root/install/mac/finish.sh" || exit 20
+                cb_mac_foreground_bound 90 cb_configure_ready >/dev/null 2>&1; cb_ready_rc=$?
+                case "$cb_ready_rc" in
+                    0) cb_answers_code=CONFIGURE_READY ;;
+                    10)
+                        cb_message configure.busy 2>/dev/null
+                        cb_line answers-ready need-user CONFIGURE_BUSY
+                        exit 10 ;;
+                    137)
+                        cb_message install.mac.PROTOCOL_ERROR 2>/dev/null
+                        cb_line answers-ready fail PROTOCOL_ERROR
+                        exit 20 ;;
+                esac
+            fi
+            cb_line answers-ready ok "$cb_answers_code"
+        else
+            cb_message entry.answers_unsafe 2>/dev/null
+            cb_line answers-ready need-user ANSWERS_UNSAFE
+            exit 10
+        fi ;;
     start)
         case "$(/usr/bin/uname -s)" in
             Darwin)

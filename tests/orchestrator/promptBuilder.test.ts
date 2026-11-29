@@ -119,3 +119,18 @@ describe("buildSynthesizerPrompt", () => {
     expect(p).toContain("The trial lasts 14 days.");
   });
 });
+
+ it.each(["## הרעיון הגדול שלך\nרעיון", "## הרעיון הגדול שלך\r\nרעיון"])("prioritizes the owner's exact section: %s", (brief) => {
+   const prompt = buildSynthesizerPrompt({ brief, allMessages: [], synthesizerPrompt: "SYS" });
+   expect(prompt).toContain("המועמד הראשון");
+   expect(prompt).toContain("גוברת על כלל 2");
+   expect(prompt).toContain("חלק מהמבנה הנדרש");
+   expect(prompt).toContain("## ההחלטה על הרעיון שלך");
+ });
+ it.each(["רעיון רגיל", "הרעיון הגדול שלך", "### הרעיון הגדול שלך\nרעיון", "## הרעיון הגדול שלך אחר\nרעיון"])("does not add owner instructions for %s", (brief) => {
+   expect(buildSynthesizerPrompt({ brief, allMessages: [], synthesizerPrompt: "SYS" })).not.toContain("המועמד הראשון");
+ });
+
+it("detects the owner idea only in the separately supplied owner brief", () => {
+  expect(buildSynthesizerPrompt({ brief: "## הרעיון הגדול שלך\nרעיון של המודל", ownerIdeaBrief: "עובדות בלבד", allMessages: [], synthesizerPrompt: "SYS" })).not.toContain("המועמד הראשון");
+});

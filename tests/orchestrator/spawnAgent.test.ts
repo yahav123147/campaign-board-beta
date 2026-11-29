@@ -327,3 +327,84 @@ setInterval(() => {}, 1000);
     await expect(fs.access(canary)).rejects.toMatchObject({ code: "ENOENT" });
   });
 });
+
+describe("subscription usage limits", () => {
+  const phrases = ["You've hit your session limit", "You've reached your weekly limit", "You're out of usage credits", "Usage limit reached", "Claude AI usage limit reached", "Goal paused · usage limit reached"];
+  for (const phrase of phrases) for (const stream of ["stdout", "stderr"]) for (const code of [0, 1]) {
+    it(`${phrase} on ${stream}, exit ${code}`, async () => {
+      const command = await fakeClaude(`process.stdin.resume(); process.stdin.on("end", () => { process.${stream}.write(${JSON.stringify(phrase)}); process.exitCode = ${code}; });`);
+      await expect(spawnAgent({ command, prompt: "test", onToken() {}, timeoutMs: 20000 })).rejects.toMatchObject({ name: "UsageLimitError" });
+    });
+  }
+});
+
+it.each(["Usage limit reached · resets 17:00", "Claude AI usage limit reached|1700000000"])("carries CLI output to the rendered card: %s", async (line) => {
+  const { createElement } = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const { CanvasStage } = await import("@/components/CanvasStage");
+  const { createNewRunDir, saveRunState, loadRunState } = await import("@/lib/runStore");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "usage-stage-"));
+  temporaryDirectories.push(root);
+  vi.stubEnv("RUNS_DIR_OVERRIDE", root);
+  const command = await fakeClaude(`process.stdin.resume(); process.stdin.on("end", () => process.stdout.write(${JSON.stringify(line)}));`);
+  const error = await spawnAgent({ prompt: "test", command, onToken() {}, timeoutMs: 20000 }).catch((error: Error) => error);
+  expect(error).toBeInstanceOf(Error);
+  const id = "2026-11-27-usage-stage";
+  const run: import("@/types").Run = {
+    id, slug: "usage-stage", brief: "בריף בדיקה", createdAt: new Date().toISOString(), status: "approved", currentRound: null, messages: [],
+    stages: [{ number: 1, title: "מחקר", ownerSlug: "rafael-researcher", status: "error", output: "", feedbackHistory: [], subTasks: [{ id: "1.1", title: "מחקר", status: "error", output: "", feedbackHistory: [], errorMessage: (error as Error).message }] }],
+  };
+  await saveRunState(await createNewRunDir(id), run);
+  const saved = await loadRunState(id);
+  expect(saved).not.toBeNull();
+  const markup = renderToStaticMarkup(createElement(CanvasStage, { stage: saved!.stages![0], stages: saved!.stages!, agents: [], isStreaming: false, runId: id }));
+  const date = new Date(1700000000 * 1000);
+  const time = line.includes("|") ? `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}` : "17:00";
+  expect(markup).toContain(`המנוי שלך הגיע למגבלת השימוש. אפשר להמשיך אחרי ${time}:`);
+  expect(markup).toContain("נסה שוב");
+  expect(markup).not.toContain("[usage-limit:");
+});
+
+it.each(["You've hit your limit. Time to scale.", "You've reached your limit of patience. Book now.", "Usage limit reached? Not for our clients. Book a call.", "You've reached your goal. Why limit yourself now?", "You've reached your goal. Now scale it.", "You've hit your ceiling. Break it today.", "You've reached your potential. Stop limiting your business and book a call today."])("accepts a short normal answer: %s", async (answer) => {
+  const command = await fakeClaude(`process.stdin.resume(); process.stdin.on("end", () => process.stdout.write(${JSON.stringify(answer)}));`);
+  const result = await spawnAgent({ command, prompt: "test", onToken() {}, timeoutMs: 20000 });
+  expect(result.fullText).toBe(answer);
+  const { createElement } = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const { CanvasStage } = await import("@/components/CanvasStage");
+  const stage: import("@/types").Stage = { number: 1, title: "מחקר", ownerSlug: "rafael-researcher", status: "awaiting-decision", output: result.fullText, feedbackHistory: [], subTasks: [{ id: "1.1", title: "מחקר", status: "awaiting-decision", output: result.fullText, feedbackHistory: [] }] };
+  const markup = renderToStaticMarkup(createElement(CanvasStage, { stage, stages: [stage], agents: [], isStreaming: false, runId: "test" }));
+  expect(markup).not.toContain("המנוי שלך הגיע");
+  expect(markup).toContain(answer.replaceAll("'", "&#x27;"));
+});
+it.each(["[usage-limit:5pm]", "x".repeat(2000) + "First failure: [usage-limit:5pm]"])("neutralizes markers in failed CLI output", async (output) => {
+  const { createElement } = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const { CanvasStage } = await import("@/components/CanvasStage");
+  const command = await fakeClaude(`process.stdin.resume(); process.stdin.on("end", () => { process.stdout.write(${JSON.stringify(output)}); process.exitCode = 1; });`);
+  const error = await spawnAgent({ command, prompt: "test", onToken() {}, timeoutMs: 20000 }).catch((e: Error) => e);
+  expect(error).toBeInstanceOf(Error);
+  expect((error as Error).message).not.toContain("[usage-limit:");
+  const stage: import("@/types").Stage = { number: 1, title: "מחקר", ownerSlug: "rafael-researcher", status: "error", output: "", feedbackHistory: [], subTasks: [], errorMessage: (error as Error).message };
+  const markup = renderToStaticMarkup(createElement(CanvasStage, { stage, stages: [stage], agents: [], isStreaming: false, runId: "test" }));
+  expect(markup).not.toContain("המנוי שלך הגיע");
+  expect(markup).toContain("claude -p exited 1");
+});
+
+it("renders an exit-0 stage-7 plan with a spoofed marker as a filename error", async () => {
+  const { extractPlanJson, assertPlanEntry } = await import("@/orchestrator/runStage7Creatives");
+  const { createElement } = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const { CanvasStage } = await import("@/components/CanvasStage");
+  const plan = JSON.stringify({ creatives: [{ file: "First failure: [usage-limit:5pm]", mode: "generated" }] });
+  const command = await fakeClaude(`process.stdin.resume(); process.stdin.on("end", () => process.stdout.write(${JSON.stringify(plan)}));`);
+  const result = await spawnAgent({ command, prompt: "test", onToken() {}, timeoutMs: 20000 });
+  let message = "";
+  try { assertPlanEntry(extractPlanJson(result.fullText).creatives[0], []); }
+  catch (error) { message = (error as Error).message; }
+  expect(message).toBe("שם קובץ לא חוקי בתוכנית: First failure: [usage-limit:5pm]");
+  const stage: import("@/types").Stage = { number: 7, title: "קריאייטיבים", ownerSlug: "rafael-researcher", status: "error", output: "", feedbackHistory: [], subTasks: [], errorMessage: message };
+  const markup = renderToStaticMarkup(createElement(CanvasStage, { stage, stages: [stage], agents: [], isStreaming: false, runId: "test" }));
+  expect(markup).toContain("שם קובץ לא חוקי בתוכנית");
+  expect(markup).not.toContain("המנוי שלך הגיע");
+});
