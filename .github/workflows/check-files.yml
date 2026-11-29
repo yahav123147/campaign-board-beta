@@ -40,7 +40,7 @@ jobs:
         run: npx vitest run tests/install --maxWorkers=2
   ubuntu:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     env:
       CAMPAIGN_BOARD_REQUIRE_POWERSHELL: "1"
       CAMPAIGN_BOARD_POWERSHELL: pwsh
@@ -58,7 +58,8 @@ jobs:
         shell: pwsh
   mac:
     runs-on: macos-15
-    timeout-minutes: 10
+    # The Mac install tests (worker, ops, update) need about 12 minutes on macos-15.
+    timeout-minutes: 30
     env:
       CAMPAIGN_BOARD_CHECK_NO_NETWORK: "1"
     steps:
