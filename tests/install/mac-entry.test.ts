@@ -164,7 +164,11 @@ describe.skipIf(process.platform !== "darwin")("verified Mac bootstrap", () => {
     result(run("clone", ["example/board", sha, "clone"], 135000), "CLONE_OK");
     const target = path.join(home, "campaign-board"), calls = path.join(base, "git-calls");
     expect(spawnSync("/usr/bin/git", ["-C", target, "config", "core.repositoryformatversion", "1"]).status).toBe(0);
-    expect(spawnSync("/usr/bin/git", ["-C", target, "config", "extensions.refstorage", "files"]).status).toBe(0);
+    // Apple git before 2.45 does not know refstorage and refuses a repository that names it.
+    const [major, minor] = (spawnSync("/usr/bin/git", ["--version"], { encoding: "utf8" }).stdout.match(/(\d+)\.(\d+)/) ?? []).slice(1).map(Number);
+    if (major > 2 || (major === 2 && minor >= 45)) {
+      expect(spawnSync("/usr/bin/git", ["-C", target, "config", "extensions.refstorage", "files"]).status).toBe(0);
+    }
     expect(spawnSync("/usr/bin/git", ["-C", target, "config", "extensions.objectformat", "sha1"]).status).toBe(0);
     for (let i = 0; i < 50; i++) write(path.join(target, `node_modules/cache/${i}`), "cached");
     fake("GIT", `printf '%s\\n' "$*" >> ${quote(calls)}; exec /usr/bin/git "$@"`);
@@ -302,7 +306,8 @@ describe.skipIf(process.platform !== "darwin")("verified Mac bootstrap", () => {
 });
 
 describe("Mac entry contract", () => {
-  it("ignores absolute tool overrides outside the test gate", () => {
+  // These two run the Mac starter through /bin/bash, which a Windows host does not have.
+  it.skipIf(process.platform === "win32")("ignores absolute tool overrides outside the test gate", () => {
     // Evaluate only the unchanged helper definitions, before argument handling
     // or any account-home access. This must never touch a real account's state.
     const definitions = fs.readFileSync(script, "utf8").split('case "${3-}"')[0];
@@ -311,7 +316,7 @@ describe("Mac entry contract", () => {
     });
     expect(r.status).toBe(0); expect(r.stdout).toBe("/usr/bin/git\n");
   });
-  it("keeps URL and timing overrides inert without the test flag", () => {
+  it.skipIf(process.platform === "win32")("keeps URL and timing overrides inert without the test flag", () => {
     const definitions = fs.readFileSync(script, "utf8").split('case "${3-}"')[0];
     for (const flag of [undefined, "0"]) {
       const r = spawnSync("/bin/bash", ["-c", definitions + '\ncb_repo=example/board; cb_limits; printf "%s\\n" "$cb_url" "$cb_wait_seconds" "$cb_clone_seconds" "$cb_verify_seconds" "${cb_test_git[*]-}"'], {
