@@ -229,7 +229,7 @@ cb_mac_start() {
     [ "$cb_start_deadline" -le "$cb_mac_deadline" ] || cb_start_deadline=$cb_mac_deadline
     cb_mac_label="il.campaign-board.$1.$cb_start_attempt"
     cb_mac_plist="$cb_mac_root/launchd/$cb_mac_label.plist"
-    if cb_mac_plist && "$cb_launchctl" bootstrap "gui/$cb_mac_uid" "$cb_mac_plist" 8>&- >/dev/null 2>&1; then :
+    if cb_mac_plist && "$cb_launchctl" bootstrap "gui/$cb_mac_uid" "$cb_mac_plist" 4>&- 5>&- 8>&- >/dev/null 2>&1; then :
     else cb_start_deadline=$SECONDS; fi
     if cb_start_commit; then cb_result=0; else cb_result=$?; fi
     case "$cb_result" in

@@ -285,7 +285,10 @@ cb_tools_message() {
 cb_tools_account_home() {
     local cb_default
     if [ "${CAMPAIGN_BOARD_TEST-}" = 1 ]; then
-        cb_home
+        if [ -n "${CAMPAIGN_BOARD_ACCOUNT_HOME-}" ]; then
+            cb_tools_path "$CAMPAIGN_BOARD_ACCOUNT_HOME" || return 2
+            printf '%s\n' "$CAMPAIGN_BOARD_ACCOUNT_HOME"
+        else cb_home; fi
     else
         cb_default=$(unset CAMPAIGN_BOARD_STATE_DIR; cb_home) || return 2
         printf '%s\n' "${cb_default%/.campaign-board}"

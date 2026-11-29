@@ -112,6 +112,12 @@ describe("standalone check generator", () => {
       const [host, platform] = line.split(/\s+/);
       if (["both", "mac"].includes(platform)) used.add(`install.mac.site.${host}`);
     }
+    const ops = (await Promise.all(["install/mac/ops.sh", "board.sh", "install/mac/launcher.template.sh"]
+      .map(file => fs.readFile(file, "utf8")))).join("\n");
+    for (const match of ops.matchAll(/cb_ops_result\s+(?:ok|skip|fail|need-user)\s+[A-Z_]+\s+([a-z_]+)/g)) used.add(`ops.${match[1]}`);
+    for (const match of ops.matchAll(/cb_message\s+((?:ops|support|uninstall)\.[a-z_]+)/g)) used.add(match[1]);
+    const removal = await fs.readFile("install/lib/ops.pl", "utf8");
+    for (const match of removal.matchAll(/\buninstall\.[a-z_]+\b/g)) used.add(match[0]);
     const protocol = await fs.readFile("install/PROTOCOL.md", "utf8");
     for (const match of protocol.matchAll(/`(worker\.[a-z_]+)`/g)) used.add(match[1]);
     const entry = await fs.readFile("INSTALL-WITH-CLAUDE.md", "utf8");

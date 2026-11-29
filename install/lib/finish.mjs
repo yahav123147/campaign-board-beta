@@ -2,9 +2,10 @@
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { randomBytes } from 'node:crypto';
 
-function claudeValue(value) {
+export function claudeValue(value) {
   if (!path.isAbsolute(value) || /[$'"`\\\x00-\x1f\x7f-\x9f]/.test(value) || !fs.statSync(value).isFile()) throw new Error();
   fs.accessSync(value, fs.constants.X_OK);
   return `'${value}'`;
@@ -39,7 +40,55 @@ async function available(port) {
   });
 }
 
+function boundedFile(file, limit) {
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size > limit) throw new Error();
+    const buffer = Buffer.alloc(limit + 1);
+    let size = 0, count;
+    while ((count = fs.readSync(fd, buffer, size, buffer.length - size, null))) {
+      size += count; if (size > limit) throw new Error();
+    }
+    return buffer.subarray(0, size).toString('utf8');
+  } finally { fs.closeSync(fd); }
+}
+async function savedEnvironment(file) {
+  let contents;
+  try { contents = boundedFile(file, 1048576); } catch (e) { if (e.code === 'ENOENT') return {}; throw e; }
+  const { default: nextEnv } = await import('@next/env');
+  const inherited = process.env;
+  try {
+    process.env = {};
+    const [, values] = nextEnv.processEnv([{ path: '.env.local', contents, env: {} }], path.dirname(file), { error() {}, info() {} }, true);
+    for (const key of ['CAMPAIGN_COUNCIL_DATA_DIR', 'CAMPAIGN_COUNCIL_CLIENT_PROFILE']) {
+      if (values[key] && (!path.isAbsolute(values[key]) || /[\x00-\x1f\x7f]/.test(values[key]))) throw new Error();
+    }
+    return values;
+  } finally { process.env = inherited; }
+}
+
 async function main([command, file, value]) {
+  if (command === 'active-runs') {
+    const env = await savedEnvironment(file);
+    let active = false;
+    if (env.CAMPAIGN_COUNCIL_DATA_DIR) {
+      const runs = path.join(env.CAMPAIGN_COUNCIL_DATA_DIR, 'runs');
+      let dir;
+      try { dir = fs.opendirSync(runs); } catch { /* missing or unreadable */ }
+      if (dir) try {
+        for (let count = 0; count < 500; count++) {
+          const entry = dir.readSync(); if (!entry) break;
+          if (!entry.isDirectory()) continue;
+          try {
+            const run = JSON.parse(boundedFile(path.join(runs, entry.name, 'run.json'), 2097152));
+            if (Array.isArray(run.stages) && run.stages.some(stage => stage?.status === 'running')) { active = true; break; }
+          } catch { /* unreadable, oversized or corrupt run */ }
+        }
+      } finally { dir.closeSync(); }
+    }
+    console.log(active ? 'active' : 'idle'); return;
+  }
   if (command === 'claude-path') { claudeValue(file); return; }
   if (command === 'configure-present') {
     const { withConfigurationLock, readAnswers, clearIncompleteMarker } = await import('../../scripts/configure-client.mjs');
@@ -140,4 +189,6 @@ async function main([command, file, value]) {
   }
   throw new Error();
 }
-main(process.argv.slice(2)).catch(error => { process.exitCode = error.code === 'CONFIGURE_BUSY' ? 10 : 20; });
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main(process.argv.slice(2)).catch(error => { process.exitCode = error.code === 'CONFIGURE_BUSY' ? 10 : 20; });
+}

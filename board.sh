@@ -1,12 +1,23 @@
 #!/bin/bash
 set -u
 
+# Root is refused before any library or state-controlled path can be loaded.
+if [ "$(/usr/bin/id -u)" = 0 ]; then
+    cb_step=${1-board}
+    case "$cb_step" in start|wait|status) cb_step=${2-board} ;; esac
+    [[ $cb_step =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || cb_step=board
+    cb_board_root=$(CDPATH= cd -- "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || exit 20
+    /usr/bin/plutil -extract 'install\.mac\.RUN_AS_ROOT' raw -o - "$cb_board_root/install/messages-he.json" 2>/dev/null
+    printf '@@board step=%s status=fail code=RUN_AS_ROOT\n' "$cb_step"
+    exit 20
+fi
+
 cb_board_root=$(CDPATH= cd -- "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || exit 20
 source "$cb_board_root/install/lib/protocol.sh" || exit 20
 source "$cb_board_root/install/lib/install-state.sh" || exit 20
 
 cb_usage() {
-    printf '%s\n' 'Usage: board.sh {start|wait|status} <step> | claude-find | claude-login | claude-status | doctor | launcher | first-start | answers-ready [--replace] | help' \
+    printf '%s\n' 'Usage: board.sh {start|wait|status} <step> | claude-find | claude-login | claude-status | doctor | launcher | first-start | answers-ready [--replace] | stop [--force] | support-bundle [--reveal] | uninstall [--yes] | help' \
         'Steps: selftest platform clt node python claude-install deps browser configure'
 }
 
@@ -27,13 +38,6 @@ cb_status() {
 
 cb_command=${1-}
 cb_step=${2-board}
-if [ "$(/usr/bin/id -u)" = 0 ]; then
-    case "$cb_command" in claude-find|claude-login|claude-status|doctor|launcher|first-start|answers-ready) cb_step=$cb_command ;; esac
-    cb_valid_step "$cb_step" || cb_step=board
-    /usr/bin/plutil -extract 'install\.mac\.RUN_AS_ROOT' raw -o - "$cb_board_root/install/messages-he.json" 2>/dev/null
-    cb_line "$cb_step" fail RUN_AS_ROOT
-    exit 20
-fi
 case "$cb_command" in
     help)
         [ "$#" -eq 1 ] || { cb_usage >&2; exit 2; }
@@ -47,10 +51,36 @@ case "$cb_command" in
     answers-ready)
         { [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && [ "$2" = --replace ]; }; } || { cb_usage >&2; exit 2; }
         cb_step=$cb_command ;;
+    stop|support-bundle|uninstall) cb_step=$cb_command ;;
     claude-find|claude-login|claude-status|doctor|launcher|first-start)
         [ "$#" -eq 1 ] || { cb_usage >&2; exit 2; }
         cb_step=$cb_command ;;
     *) cb_usage >&2; exit 2 ;;
+esac
+
+# Hold the shared gate through every state write, including completion records.
+case "$cb_command" in
+    start|wait|status|launcher|doctor|first-start|claude-find|claude-login|claude-status|stop|support-bundle)
+        if [ "$(/usr/bin/uname -s)" = Darwin ]; then
+            if ! { source "$cb_board_root/install/lib/tools.sh" && source "$cb_board_root/install/lib/server.sh" &&
+                cb_state=$(cb_home) && cb_account_home=$(cb_tools_account_home); }; then
+                # A library or state-folder error still ends with one machine line.
+                cb_message install.mac.PROTOCOL_ERROR
+                cb_line "$cb_step" fail PROTOCOL_ERROR
+                exit 20
+            fi
+            cb_maintenance_lock shared no; cb_gate_rc=$?
+            if [ "$cb_gate_rc" -eq 30 ]; then
+                cb_message ops.uninstall_in_progress
+                cb_line "$cb_step" need-user UNINSTALL_IN_PROGRESS
+                exit 10
+            fi
+            if [ "$cb_gate_rc" -ne 0 ]; then
+                cb_message install.mac.PROTOCOL_ERROR
+                cb_line "$cb_step" fail PROTOCOL_ERROR
+                exit 20
+            fi
+        fi ;;
 esac
 
 # Load the Mac read-only orphan diagnostic for wait and status as well.
@@ -97,10 +127,21 @@ case "$cb_command" in
             cb_line answers-ready need-user ANSWERS_UNSAFE
             exit 10
         fi ;;
+    stop|support-bundle|uninstall)
+        cb_protocol_error=$(cb_message install.mac.PROTOCOL_ERROR 2>/dev/null) || cb_protocol_error=''
+        cb_output=$(
+            source "$cb_board_root/install/mac/ops.sh" 2>/dev/null || exit 2
+            shift
+            cb_ops_foreground "$@"
+        ); cb_result=$?
+        [ "$cb_result" -eq 2 ] || printf '%s\n' "$cb_output"
+        (exit "$cb_result") ;;
     start)
         case "$(/usr/bin/uname -s)" in
             Darwin)
-                cb_mac_start "$cb_step" ;;
+                (
+                    cb_mac_start "$cb_step"
+                ) ;;
             *) cb_line "$cb_step" fail PLATFORM_UNSUPPORTED; exit 20 ;;
         esac ;;
     claude-find|claude-login|claude-status)
@@ -126,6 +167,7 @@ cb_result=$?
 case "$cb_result" in
     0|10|20|30) exit "$cb_result" ;;
     *)
-        /usr/bin/plutil -extract 'install\.mac\.PROTOCOL_ERROR' raw -o - "$cb_board_root/install/messages-he.json" 2>/dev/null
+        if [ -n "${cb_protocol_error-}" ]; then printf '%s\n' "$cb_protocol_error"
+        else /usr/bin/plutil -extract 'install\.mac\.PROTOCOL_ERROR' raw -o - "$cb_board_root/install/messages-he.json" 2>/dev/null; fi
         cb_line "$cb_step" fail PROTOCOL_ERROR; exit 20 ;;
 esac

@@ -559,7 +559,8 @@ trap removes the temporary report on normal, failed and catchable signal exits.
 `board.sh launcher` generates the one catalog-named `.command` file on the
 account Desktop, or in the account home if that write fails (`LAUNCHER_HOME`
 and `launcher.home`). It is mode 700, with shell-quoted values and a fixed
-body. `<state>/launcher.path` records its location for `board.sh first-start`.
+body. `<state>/launchers.sha256` records each generated launcher hash by
+`desktop` or `home`. `<state>/launcher.path` records its location for `board.sh first-start`.
 First start hands it to `open -a Terminal <launcher>`, or returns
 `need-user/FIRST_START_MANUAL` with the catalog instruction.
 
@@ -658,3 +659,181 @@ followed by explicit replacement permits asking and writing new answers.
 Persistent approval is recommended only for start, wait, status and answers-ready
 with no arguments when the offered rule names exactly that subcommand with no
 argument wildcard. Any prompt containing --replace requires one-time approval.
+
+## Mac stop, support and uninstall
+
+`board.sh stop [--force]`, `board.sh support-bundle [--reveal]`, and
+`board.sh uninstall [--yes]` are foreground commands.
+They refuse root, render only catalog messages, then emit exactly one progress
+line. They return 0 (`ok`/`skip`), 10 (`need-user`), or 20 (`fail`). Invalid
+arguments and library/I/O errors become `PROTOCOL_ERROR`. They do not write
+completed install steps or recreate state after removal.
+
+The Terminal launcher atomically publishes mode 600 `server.json` in the state
+folder after starting the server. Its fields are `pid`, `started` (the exact
+`cb_proc_started` identity), `port`, and `boardRoot`. `server.lock` serializes
+launcher publication and stop; the server does not inherit this descriptor.
+The server lock covers only record checks and spawn/publication. A separate
+`starting.lock` prevents duplicate launches during the doctor. A second launcher
+renders `launcher.already_starting` until the recorded server answers HTTP 200,
+then opens its port and renders `launcher.already_open`. The exit trap removes only its own record and
+cleans up caffeinate. Records never authorize group signals.
+
+Stop removes an unchanged stale record and returns `skip/STOP_NOT_RUNNING`.
+For a live server, pinned Node parses the recorded board root's `.env.local` as data through `finish.mjs`,
+then inspects at most 500 entries in the data folder's `runs` directory. Each
+`run.json` is capped at 2 MiB; unreadable, corrupt and oversized files are
+ignored. A stage with `status=running` returns `need-user/STOP_RUN_ACTIVE`.
+No run names or content are printed. `--force` bypasses this guard. Stop checks
+the exact process start identity before sending TERM to that single PID, polls
+for at most 15 seconds, and rechecks identity before KILL if necessary. An
+unreadable identity never authorizes a signal. After KILL, stop checks that the
+recorded loopback port is free using a loopback connection probe bounded by a
+five-second alarm. A timeout returns unknown (exit 2), never free. A closed
+connection in TIME_WAIT does not imply a live server. An occupied port returns `fail/STOP_PORT_BUSY`
+and retains the record; a failed probe returns `PROTOCOL_ERROR`. Server-lock
+timeout returns `need-user/STOP_BUSY`. Success is `ok/STOP_OK`.
+
+Support writes `support/board-support-YYYYMMDD-HHMMSS.txt` atomically, with
+folder mode 700 and file mode 600. Only these `key=value` fields are allowed:
+
+- `format=1`, `macos`, `chip`, `ram_gb`, `disk_free_gb`.
+- `version.node`, `version.uv`, `version.python`, `version.claude`.
+- `release_commit`, `completed.<step>=<UTC date>`.
+- `phase.<step>.status`, `phase.<step>.code`.
+- `doctor.<id>=pass|warn|fail`.
+
+Values failing their field's validation become `unknown`. Step and code names
+use the protocol regexes; doctor ids match `[a-z0-9-]{1,40}`. Version values
+contain only two to four numeric components. Claude uses the first version token
+and uv the second. The saved Claude path is decoded as literal Bash quoting,
+then checked with the shared path validator; it is never evaluated as shell. Doctor runs with `--json` and a
+90-second deadline; version calls have 10-second deadlines. Messages, details,
+attempt ids, paths, environment values, logs and authentication information
+are excluded. `support.saved name=<filename>` tells the buyer where to find
+and send the file; the result is `ok/SUPPORT_OK`. `--reveal` bounds Finder's
+`open -R` call to 10 seconds and ignores its failure.
+
+When Node is missing or broken, Bash and system Perl produce a reduced report
+with only format, macOS, chip, RAM, disk and validated phase status/code fields.
+The same private file modes and atomic publication apply.
+
+Uninstall without `--yes` performs no filesystem writes. It lists the fixed
+catalog descriptions of eligible installation items using the same predicates
+as deletion, separately explains that
+the board and business data are kept, and returns `need-user/UNINSTALL_CONFIRM`.
+A live recorded server returns `UNINSTALL_SERVER_RUNNING`; a held step lock
+returns `UNINSTALL_BUSY`. The command uses `cb_lock_probe` and independently
+reserves existing step locks while removing files. Every state-writing command
+(`start`, `wait`, `status`, `launcher`, `doctor`, `first-start`, the `claude-*`
+commands, `stop`, and `support-bundle`) holds the shared maintenance gate through
+its final write. Startup holds it through worker acknowledgement; removal holds it
+exclusive through completion. Both first lock the stable account-home directory
+inode, so a start cannot recreate the gate while state is being removed.
+A state-writing command during removal returns `need-user/UNINSTALL_IN_PROGRESS`.
+A busy maintenance or server lock returns `need-user/UNINSTALL_BUSY`.
+Outside test mode, both entry points require exactly the account database home
+plus `/.campaign-board`. A symlinked or unowned state root returns
+`fail/UNINSTALL_UNSAFE`. Root is rejected before any library is loaded.
+
+With `--yes`, removal proceeds in this order:
+
+1. Loaded `il.campaign-board.*` jobs identified by the exact Label in an owned
+   state `launchd/*.plist`, using `launchctl list <label>` and exact-label bootout.
+2. Desktop/home launchers only when owned regular files match their recorded
+   SHA-256 in `launchers.sha256`, or the current template's entire fixed body
+   for older installations without a hash. Replaced files are kept.
+3. The account home's `.campaign-council-venv` only with its Python success marker.
+4. Only browser revision folders recorded as newly created by the browser step.
+5. Only these fixed state entries: `tools`, `cache`, `logs`, `phases`, `launchd`,
+   `support`, `ca`, `inbox`, `env`, `answers.json`, `checkout-verified`,
+   `clt-requested`, `login.command`, `launcher.path`, `env.lock`,
+   `INSTALL-WITH-CLAUDE.md`, `check-mac.sh`,
+   `install-state.lock`, `server.json`, `server.lock`, `starting.lock`,
+   `maintenance.lock`, `install-state.json`, `browser-cache.json`, and
+   `launchers.sha256`. The inventory follows the tool, browser and CLT steps,
+   protocol and completion records, CA export, answer receiver, server,
+   support report, verified bootstrap downloads, Claude login and launcher writers.
+   Abandoned files matching
+   `\A\.(download|clt|env|login|doctor|launcher|launchers|marker|install-state|ops)\.[A-Za-z0-9_]{6}\z`
+   are removed only when owned, regular and single-linked, checked again at removal.
+   Owned directories matching `\A\.inspection\.[A-Za-z0-9_]{6}\z` are removed
+   through the same directory handles, owner checks and device checks as other
+   owned state directories. Unknown entries and other temporary directories are
+   kept as buyer files.
+6. `rmdir` the state directory only if empty. It is never recursively removed.
+   Otherwise report `uninstall.kept item=state` and `UNINSTALL_PARTIAL`.
+
+The board and business data are never removal targets. Every target is protected
+against the board root and all values of
+`CAMPAIGN_COUNCIL_DATA_DIR`, `CAMPAIGN_COUNCIL_CLIENT_PROFILE` (its parent folder),
+`RUNS_DIR_OVERRIDE`, `RUNS_LEGACY_DIR_OVERRIDE`, `LANDING_PAGES_DIR`,
+`CAMPAIGN_COUNCIL_CHROME_PROFILE_DIR`, and `CAMPAIGN_COUNCIL_MOCKUP_CACHE_DIR`.
+Values inherited from the process environment are protected and validated too.
+System Perl reads `.env.development.local`, `.env.local`, `.env.development`,
+and `.env` in Next development precedence. It conservatively protects shadowed
+values too because those folders may already contain business data. No Node
+runtime is used for uninstall configuration parsing.
+`NODE_ENV=test` refuses with `fail/UNINSTALL_UNSAFE` because Next would load
+different environment files.
+
+Protection does not depend on parsing alone. Each whole file, including comments,
+must be valid UTF-8 and have no control or Unicode
+whitespace characters except space, TAB, LF and CR. U+FEFF is also refused.
+Path tokens anywhere in the text, including comments, are protected as written
+and with trailing slashes removed. Tokens split on ASCII whitespace and
+double quotes, single quotes, backticks, equals, colon, hash, comma and semicolon.
+Every token beginning with `/` is protected. `$`, backslash and tokens beginning
+with `~` refuse the whole uninstall, except on whole-line comments whose first
+non-blank character is `#` and which lie outside every mirrored assignment span.
+On these comments, `~` tokens are skipped while `/` tokens remain protected.
+Inherited values have no comment exception.
+
+The parser mirrors the pinned `@next/env` assignment expression on the original
+text, including exports, quotes, spaced equals and colon syntax, with ASCII key
+characters and explicit whitespace. Comment-looking lines inside quoted values
+are never blanked before parsing. Spans of all matches, including unrelated keys,
+are recorded before checking for exempt comments. Non-ASCII assignment names are refused.
+A named storage setting that does not parse, or a nonempty storage value with
+controls, leading/trailing whitespace after unquoting, or a relative path,
+refuses the whole uninstall with `fail/UNINSTALL_UNSAFE`.
+Spaces following an assignment operator are syntax.
+
+Overlap is checked by device and inode: the protected path's nearest existing
+ancestor chain must not contain the target, and the target's ancestor chain must
+not contain an existing protected path. A second conservative lexical check uses
+NFD, case folding and whitespace trimming. An overlapping target is kept whole,
+produces `uninstall.kept item=<fixed-id>`, and makes the result
+`need-user/UNINSTALL_PARTIAL`, never `ops.uninstalled`.
+
+Retries run the same `board.sh uninstall --yes` from the retained checkout.
+Ownership records are kept on partial removal so the next run can check them
+again. A partial removal retains state even when empty so the same command
+can retry. No copied executable or saved selection is used. The final catalog line
+explains that campaign-board in the home folder and the business clients folder
+remain, and the buyer may move them to the Trash in Finder and restore them.
+
+The browser step maintains `browser-cache.json` in state. Entries have a fixed
+revision `name` and Boolean `preexisting`. It snapshots dry-run locations before
+installing and preserves earlier ownership records across retries. Preexisting
+folders and folders with no record are kept, including older installations.
+Only direct Chromium, headless Chromium and ffmpeg revision folders are eligible.
+
+Removal starts from the account home, outside all targets. It opens every
+parent component with `O_NOFOLLOW|O_DIRECTORY`, verifies ownership and device/inode,
+and changes directory through handles. Entries are removed relative to those
+handles. Files (including read-only Git objects) and descendant symlinks are
+unlinked only when owned; directories must be owned and on the target device.
+A foreign-owned child or a child on another device is kept while siblings are
+processed. Only directories inside the target gain owner-write permission if
+needed. A non-writable target parent keeps the item without changing that parent.
+Launcher hash evidence and venv marker checks stay bound to the validated inode.
+Ancestor or target replacements are kept, without following their links.
+Kept items render `uninstall.kept item=<fixed-id>`. Claude CLI and its login,
+Command Line Tools, shell startup files, `.npm`, and unrelated files are kept.
+Uninstall needs only Bash, Perl and system tools, even with missing/broken Node.
+Any requested or eligible item kept, or any failure removing state,
+returns `need-user/UNINSTALL_PARTIAL` (helper exit 6, command exit 10), with kept
+notes and a catalog instruction to repeat the same request. It never prints the
+uninstalled message. Complete removal returns `ok/UNINSTALL_OK`; a repeat with no state is
+`skip/UNINSTALL_NOTHING`. Only `--yes` is accepted; the board and business folders always remain.

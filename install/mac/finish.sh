@@ -147,6 +147,9 @@ cb_launcher_write() (
     cb_launcher_contents > "$cb_tmp" && /bin/bash -n "$cb_tmp" && /bin/chmod 700 "$cb_tmp" || return 2
     [ ! -L "$cb_target" ] && [ ! -d "$cb_target" ] || return 2
     /bin/mv -f "$cb_tmp" "$cb_target" || return 2
+    local cb_location=home
+    case "$cb_target" in "$cb_account_home/Desktop/"*) cb_location=desktop ;; esac
+    /usr/bin/perl "$cb_board_root/install/lib/ops.pl" launcher-record "$cb_state" "$cb_target" "$cb_location" || return 2
 )
 
 cb_launcher() {

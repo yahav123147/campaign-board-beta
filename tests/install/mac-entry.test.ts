@@ -368,7 +368,7 @@ describe("Mac entry contract", () => {
   });
   it("covers every current need-user code in the buyer flow", () => {
     const doc = fs.readFileSync("INSTALL-WITH-CLAUDE.md", "utf8");
-    const source = ["install/steps/clt.sh", "install/mac/bootstrap.sh", "install/mac/claude.sh", "install/mac/finish.sh"]
+    const source = ["install/steps/clt.sh", "install/mac/bootstrap.sh", "install/mac/claude.sh", "install/mac/finish.sh", "install/mac/ops.sh"]
       .map(file => fs.readFileSync(file, "utf8")).join("\n");
     const codes = new Set<string>();
     for (const [, code] of source.matchAll(/need-user ([A-Z][A-Z_]+)/g)) codes.add(code);

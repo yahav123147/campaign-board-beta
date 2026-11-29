@@ -1,9 +1,12 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+// Native completion commands and concurrent suite workers can exceed 5 seconds.
+vi.setConfig({ testTimeout: 60000, hookTimeout: 60000 });
 const repo = process.cwd();
 const read = (file: string) => fs.readFileSync(file, "utf8");
 const quote = (s: string) => "'" + s.replaceAll("'", "'\\''") + "'";
@@ -16,10 +19,10 @@ function fake(name: string, body: string) {
   env[`CAMPAIGN_BOARD_${name.toUpperCase()}`] = file; return file;
 }
 function command(...args: string[]) {
-  return spawnSync("/bin/bash", [path.join(root, "board.sh"), ...args], { env, encoding: "utf8", timeout: 15000 });
+  return spawnSync("/bin/bash", [path.join(root, "board.sh"), ...args], { env, encoding: "utf8", timeout: 45000 });
 }
 function configure() {
-  return spawnSync("/bin/bash", [path.join(root, "install/steps/configure.sh")], { env, encoding: "utf8", timeout: 15000 });
+  return spawnSync("/bin/bash", [path.join(root, "install/steps/configure.sh")], { env, encoding: "utf8", timeout: 45000 });
 }
 function result(r: ReturnType<typeof command>, code: string, status = 0) {
   expect(r.error).toBeUndefined(); expect(r.status, r.stdout + r.stderr).toBe(status);
@@ -27,7 +30,11 @@ function result(r: ReturnType<typeof command>, code: string, status = 0) {
   expect(r.stdout).toContain(`code=${code}`);
 }
 function launch() {
-  return spawnSync("/bin/bash", [launcher()], { env, encoding: "utf8", timeout: 15000 });
+  return spawnSync("/bin/bash", [launcher()], { env, encoding: "utf8", timeout: 45000 });
+}
+// Early lock errors occur before the generated server settings are consumed.
+function launchTemplate() {
+  return spawnSync('/bin/bash', ['-c', 'cb_board_root=$1; cb_state=$2; source "$cb_board_root/install/mac/launcher.template.sh"', 'test', root, state], {env, encoding:'utf8', timeout:45000});
 }
 function launcher(home = false) {
   const catalog = JSON.parse(read(path.join(root, "install/messages-he.json")));
@@ -41,6 +48,9 @@ describe.skipIf(process.platform !== "darwin")("Mac configure and launch complet
     fs.mkdirSync(path.join(state, "Desktop"), { recursive: true });
     fs.cpSync(path.join(repo, "install"), path.join(root, "install"), { recursive: true });
     fs.copyFileSync(path.join(repo, "board.sh"), path.join(root, "board.sh"));
+    // These launcher tests exercise lifecycle, not ps permissions. The protocol
+    // identity helper has its own tests; supply a deterministic process oracle.
+    fs.appendFileSync(path.join(root, "install/lib/protocol.sh"), `\ncb_proc_started() { /usr/bin/perl -e 'exit(kill(0,$ARGV[0]) ? 0 : 1)' "$1" || return 1; printf "fixture:%s\\n" "$1"; }\n`);
     env = { ...process.env, HOME: state, PATH: "/usr/bin:/bin:/usr/sbin:/sbin", CAMPAIGN_BOARD_TEST: "1", CAMPAIGN_BOARD_STATE_DIR: state, CAMPAIGN_BOARD_HTTP_SECONDS: "1", TEST_KEEP: "kept", NODE_OPTIONS: "--no-warnings", ANTHROPIC_API_KEY: "do-not-pass", npm_config_registry: "https://invalid.example" };
     fake("sysctl", "echo 1");
     const cli = fake("claude", "exit 0");
@@ -136,6 +146,59 @@ const r = cp.spawnSync(${JSON.stringify(process.execPath)}, args, {stdio:'inheri
     expect(fs.existsSync(path.join(state, "answers.json"))).toBe(true);
     env.CAMPAIGN_BOARD_STATE_DIR = "/private/tmp";
     result(command("answers-ready"), "ANSWERS_UNSAFE", 10);
+  });
+
+  it.each([false,true])('publishes a private server record, reuses its port and cleans only its own record (replace %s)',async replace=>{
+    // Keep the server alive until reuse is checked, even on a heavily loaded host.
+    const release=path.join(base,'release-server');
+    write(path.join(root,'node_modules/.bin/next'),`#!/bin/bash\nwhile [ ! -f ${quote(release)} ]; do /bin/sleep 0.1; done\n`,0o700);
+    result(command('launcher'),'LAUNCHER_OK');
+    const child=spawn('/bin/bash',[launcher()],{env,stdio:['ignore','pipe','pipe']});
+    let output='';child.stdout.on('data',chunk=>{output+=chunk;});child.stderr.on('data',chunk=>{output+=chunk;});
+    const done=new Promise<number|null>(resolve=>child.once('exit',resolve));
+    try {
+      const record=path.join(state,'server.json');
+      const deadline=Date.now()+30000;
+      while(!fs.existsSync(record)&&child.exitCode===null&&Date.now()<deadline) await new Promise(resolve=>setTimeout(resolve,50));
+      expect(fs.existsSync(record),output).toBe(true);
+      const saved=JSON.parse(read(record));
+      expect(saved).toEqual({pid:expect.any(Number),started:`fixture:${saved.pid}`,port:4310,boardRoot:root});
+      expect(fs.statSync(record).mode&0o777).toBe(0o600);
+      const second=launch();expect(second.status,second.stdout+second.stderr).toBe(0);
+      expect(second.stdout).toContain(JSON.parse(read(path.join(root,'install/messages-he.json')))['launcher.already_open']);
+      expect(JSON.parse(read(record))).toEqual(saved);
+      if(replace) write(record,JSON.stringify({...saved,pid:99999999}));
+      write(release,'');
+      expect(await done,output).toBe(0);
+      expect(fs.existsSync(record)).toBe(replace);
+    } finally { write(release,'');if(child.exitCode===null) {child.kill('SIGTERM');await done;} }
+  });
+
+  it('reports already starting during doctor while leaving the server lock available',async()=>{
+    const stub=read(node).replace("fs.writeFileSync(base + '/doctor-call.json'", "if (fs.existsSync(base + '/pause-doctor')) cp.spawnSync('/bin/sleep',['3']);\n fs.writeFileSync(base + '/doctor-call.json'");
+    write(node,stub,0o700);write(path.join(base,'pause-doctor'),'');
+    result(command('launcher'),'LAUNCHER_OK');
+    const child=spawn('/bin/bash',[launcher()],{env,stdio:'ignore'});
+    const done=new Promise(resolve=>child.on('close',resolve));
+    try {
+      for(let i=0;i<200&&!fs.existsSync(path.join(state,'starting.lock'));i++)await new Promise(r=>setTimeout(r,10));
+      await new Promise(r=>setTimeout(r,150));
+      const second=launch();expect(second.status).toBe(0);
+      expect(second.stdout).toContain(JSON.parse(read(path.join(root,'install/messages-he.json')))['launcher.already_starting']);
+      const probe=spawnSync('/usr/bin/perl',['-MFcntl=:flock','-e','open my $f,"<",$ARGV[0] or die; flock($f,LOCK_EX|LOCK_NB) or exit 1',path.join(state,'server.lock')]);expect(probe.status).toBe(0);
+    } finally { await done; }
+  });
+
+  it.each(['gate','server','liveness'])('prints a failure for launcher %s errors',kind=>{
+    const helper=path.join(root,'install/lib/server.sh');
+    fs.appendFileSync(helper,kind==='gate'?'\ncb_maintenance_lock() { return 2; }\n':kind==='server'?'\ncb_server_lock() { return 2; }\n':'\ncb_server_read() { return 0; }; cb_server_live() { return 2; }\n');
+    const r=launchTemplate();expect(r.status).toBe(20);expect(r.stdout).toContain(JSON.parse(read(path.join(root,'install/messages-he.json')))['launcher.failed']);
+  });
+
+  it('prints a failure for an unsafe startup lock',()=>{
+    const target=path.join(base,'foreign-lock');write(target,'keep');fs.symlinkSync(target,path.join(state,'starting.lock'));
+    const r=launchTemplate();expect(r.status).toBe(20);expect(r.stdout).toContain(JSON.parse(read(path.join(root,'install/messages-he.json')))['launcher.failed']);
+    expect(read(target)).toBe('keep');
   });
 
   function realConfigure() {
@@ -386,6 +449,7 @@ const link=fs.link; fs.link=async(...args)=>{await link(...args); process.kill(p
   it("creates a deterministic, valid launcher and records completion atomically", () => {
     result(command("launcher"), "LAUNCHER_OK"); const content = read(launcher());
     expect(fs.statSync(launcher()).mode & 0o777).toBe(0o700);
+    expect(read(path.join(state,'launchers.sha256'))).toContain(createHash('sha256').update(content).digest('hex')+'  desktop');
     expect(spawnSync("/bin/bash", ["-n", launcher()]).status).toBe(0);
     result(command("launcher"), "LAUNCHER_OK"); expect(read(launcher())).toBe(content);
     const oldMarker = path.join(base, "previous-state");

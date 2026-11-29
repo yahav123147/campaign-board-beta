@@ -101,6 +101,22 @@ fi`);
 
 // These are native Mac scripts; the Windows lane supplies its own runner later.
 describe.skipIf(process.platform !== "darwin")("Mac tool steps", () => {
+  it('records browser provenance before installing and preserves it on retry',()=>{
+    setupNode(); setupPlaywright();
+    const cli=path.join(root,'node_modules/.bin/playwright');
+    write(cli,read(cli).replaceAll('$TEST_ROOT/cache','$CAMPAIGN_BOARD_STATE_DIR/Library/Caches/ms-playwright').replace('%s/cache/%s','%s/Library/Caches/ms-playwright/%s').replace('"$TEST_ROOT" "$name"','"$CAMPAIGN_BOARD_STATE_DIR" "$name"'),true);
+    const cache=path.join(state,'Library/Caches/ms-playwright');
+    write(path.join(cache,browserExecutables[1]),'existing',true);
+    result('browser','ok','BROWSER_OK');
+    const records=JSON.parse(read(path.join(state,'browser-cache.json')));
+    expect(records).toEqual([
+      {name:'chromium-1234',preexisting:false},
+      {name:'chromium_headless_shell-1234',preexisting:false},
+      {name:'ffmpeg-1011',preexisting:true},
+    ]);
+    result('browser','skip','BROWSER_PRESENT');
+    expect(JSON.parse(read(path.join(state,'browser-cache.json')))).toEqual(records);
+  });
   beforeEach(() => {
     base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `mac-tools ${unicode} `)));
     root = path.join(base, `board ${unicode}`);

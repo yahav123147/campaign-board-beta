@@ -20,6 +20,7 @@ const macInstallerFiles = [
   "INSTALL-WITH-CLAUDE.md", "install/mac/bootstrap.sh",
   "board.sh", "orchestrator/claudeBin.mjs", "requirements-image-core.lock.txt",
   "install/mac/launch.sh", "install/mac/worker.sh", "install/mac/claude.sh",
+  "install/mac/ops.sh", "install/lib/ops.pl", "install/lib/server.sh", "install/lib/support.mjs",
   "install/mac/finish.sh", "install/mac/launcher.template.sh", "install/lib/finish.mjs", "install/lib/install-state.sh", "install/steps/configure.sh",
   "install/lib/worker-signals.sh", "install/lib/tools.sh", "install/lib/mac-steps.sh", "install/lib/inspection.sh",
   "install/steps/selftest.sh", "install/steps/platform.sh", "install/steps/clt.sh", "install/steps/node.sh",
@@ -498,8 +499,8 @@ it("golden-hash fixture is portable across native platforms", async () => {
   const zipHash = digest(await fs.readFile(result.zip));
   const tarHash = digest(gunzipSync(await fs.readFile(result.archive)));
   expect({ zipHash, tarHash }).toEqual({
-    zipHash: "f1129d235cc8bebf9a3d558e7acd89a50f356ef26f0c27c668e339c6c9336275",
-    tarHash: "32bb6be265046084f3924bcff97ecfb45a41afc86f383d55aeb6aa42c41d2d2a",
+    zipHash: "0e8ecde1542a20f2bf529167297f2a1c8de0a55a58e7a4e155b5f9ef5536535e",
+    tarHash: "84c059130a9e018ed3e92d066f4ff3bc808b806cd535c21fa5b730e81e97a720",
   });
   expect(await fs.readFile(result.checksum.replace(/\.sha256$/, '.info'), 'utf8'))
     .toBe(`# tar ${tarHash}\n# zlib ${process.versions.zlib}\n`);
@@ -960,7 +961,7 @@ it('pins Node and manual native reproduction workflow', async () => {
   for (const action of workflow.matchAll(/uses: (actions\/[^\s]+)/g)) expect(client).toContain(action[1]);
 });
 
-it.each(['.nvmrc', 'scripts/ci-package-windows.ps1'])('privacy scans shipped configuration and scripts: %s', async name => {
+it.each(['.nvmrc', 'scripts/ci-package-windows.ps1', 'install/lib/ops.pl'])('privacy scans shipped configuration and scripts: %s', async name => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'campaign-client-scan-'));
   temporaryRoots.push(root);
   await write(root, name, '24.13.0\n');

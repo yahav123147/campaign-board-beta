@@ -7,7 +7,8 @@ source "$(/usr/bin/dirname "${BASH_SOURCE[0]}")/../lib/tools.sh"
 cb_browser_ready() {
     local cb_dry_run cb_locations cb_location cb_executable cb_count=0 cb_arch
     cb_arch=${cb_node_platform#darwin-}
-    cb_dry_run=$("$cb_playwright" install --dry-run chromium) || return 2
+    cb_dry_run=${1-}
+    if [ -z "$cb_dry_run" ]; then cb_dry_run=$("$cb_playwright" install --dry-run chromium) || return 2; fi
     printf '%s\n' "$cb_dry_run"
     cb_locations=$(printf '%s\n' "$cb_dry_run" | /usr/bin/sed -n 's/^[[:space:]]*Install location:[[:space:]]*//p')
     [ -n "$cb_locations" ] || return 2
@@ -26,7 +27,7 @@ cb_browser_ready() {
 }
 
 cb_browser_main() {
-    local cb_playwright cb_version cb_marker cb_name cb_re='^[0-9]+\.[0-9]+\.[0-9]+$'
+    local cb_playwright cb_version cb_marker cb_name cb_home_dir cb_inventory cb_re='^[0-9]+\.[0-9]+\.[0-9]+$'
     unset PLAYWRIGHT_DOWNLOAD_HOST PLAYWRIGHT_CHROMIUM_DOWNLOAD_HOST PLAYWRIGHT_FIREFOX_DOWNLOAD_HOST
     unset PLAYWRIGHT_WEBKIT_DOWNLOAD_HOST PLAYWRIGHT_BROWSERS_PATH PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD
     unset PLAYWRIGHT_HOST_PLATFORM_OVERRIDE
@@ -41,7 +42,12 @@ cb_browser_main() {
     [[ $cb_version =~ $cb_re ]] || return 2
     # Keep the version marker with deps, so npm ci invalidates it automatically.
     cb_marker="$cb_board_root/node_modules/.campaign-board-browser.sha256"
-    if cb_browser_ready; then
+    # Snapshot before any install, including a failed/interrupted download.
+    # Existing entries are retained on retries, so we never claim older caches.
+    cb_home_dir=$(cb_tools_account_home) || return 2
+    cb_inventory=$("$cb_playwright" install --dry-run chromium) || return 2
+    printf '%s\n' "$cb_inventory" | /usr/bin/perl "$cb_board_root/install/lib/ops.pl" browser-record "$cb_state" "$cb_home_dir" || return 2
+    if cb_browser_ready "$cb_inventory"; then
         if [ -f "$cb_marker" ] && [ "$(/bin/cat "$cb_marker")" = "$cb_version" ]; then
             cb_status=skip; cb_code=BROWSER_PRESENT; return 0
         fi

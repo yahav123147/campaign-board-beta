@@ -9,7 +9,7 @@ exec 2>/dev/null
 
 # Generated catalog messages and check hash are refreshed by build-mac-entry.mjs.
 CB_CHECK_SHA256='9b3c0e7afcefc080ea958c13c93ee715eb41ff161aa3d15c5e5b5c5d8f6394da'
-CB_INSTALL_SHA256='26ee0642b3d10d2f574d72fe5fc0d244bc37bc5c3e247d41fc10de5d7b4b99ba'
+CB_INSTALL_SHA256='dd6546eb6cb3bb9f7a788bcd32125692ede4f05550e437c4218c2cd2e53ca932'
 M_BOOTSTRAP_ARGUMENTS='פרטי ההתקנה אינם תקינים. צריך להדביק שוב את משפט ההתקנה המקורי.' # install.mac.BOOTSTRAP_ARGUMENTS
 M_RUN_AS_ROOT='צריך להפעיל את ההתקנה מתוך החשבון הרגיל שלך במחשב.' # install.mac.RUN_AS_ROOT
 M_PROTOCOL_ERROR='השלב לא הושלם. צריך לנסות שוב.' # install.mac.PROTOCOL_ERROR
