@@ -97,11 +97,38 @@ it('uses every own-message heading and shows command result lines', () => {
   expect(skill()).toContain("On SUPPORT_OK show only the command's own Hebrew line and the returned path");
 });
 
-it('limits the repair notice to recipes with an attempt and answers update requests before verification', () => {
+it('limits the repair notice to recipes with an attempt', () => {
   const fix = skill().split('- Fix:')[1].split('\n- Support:')[0];
   expect(fix.indexOf('read [fixes.md]')).toBeLessThan(fix.indexOf('Say `ניסיון תיקון`'));
   expect(fix).toContain('only when the matching recipe has a repair attempt');
-  expect(skill()).toContain('After a guard match, an update request may immediately use `אין עדכון` from messages-he.md and stop before verification');
+});
+
+it('stops for support without restart or rename after incomplete rollback', () => {
+  for (const source of [skill(), read('INSTALL-WITH-CLAUDE.md')]) {
+    expect(source).toContain('On UPDATE_ROLLBACK_INCOMPLETE, show its Hebrew line and stop for support without running doctor, restarting the board or renaming the folder.');
+  }
+});
+
+it('maps update to the verified update step and its follow-up checks, never a shortcut', () => {
+  const update = skill().split('- Update:')[1].split('\n- Fix:')[0];
+  expect(skill()).not.toContain('אין עדכון');
+  expect(read(base + 'messages-he.md')).not.toContain('אין עדכון');
+  expect(skill()).not.toMatch(/update request may immediately/);
+  const order = ['`board.sh start update`', '`board.sh wait update`', '`board.sh start deps`', '`board.sh wait deps`',
+    '`board.sh start python`', '`board.sh wait python`', '`board.sh start browser`', '`board.sh wait browser`', '`board.sh doctor`', '`board.sh first-start`'];
+  let at = -1;
+  for (const cmd of order) { const next = update.indexOf(cmd); expect(next, cmd).toBeGreaterThan(at); at = next; }
+  expect(update).toContain('exit 30');
+  expect(update).toContain('UPDATE_OK');
+  expect(update).toContain('UPDATE_CURRENT');
+  expect(update).toContain('update.stopped');
+  expect(update).toMatch(/Never reset, stash, discard or edit/);
+  expect(update).toMatch(/never `board.sh stop --force`/);
+  expect(update).toMatch(/Never claim the update finished before `UPDATE_OK`/);
+  const steps = read('board.sh').match(/'Steps: (selftest [^'\n]+)'/)![1].split(' ');
+  for (const match of update.matchAll(/board\.sh (?:start|wait) ([a-z-]+)/g)) expect(steps).toContain(match[1]);
+  expect(read('install/PROTOCOL.md')).not.toContain('This release has no update');
+  expect(read('install/PROTOCOL.md')).toContain('update to the `start/wait update` flow');
 });
 
 it('covers every doctor id and documents why direct-support recipes cannot repair it', () => {
@@ -161,4 +188,60 @@ it('keeps buyer help plain, actionable and aligned with resume', () => {
   expect(stuck).toContain(resume);
   expect(read('INSTALL-WITH-CLAUDE.md')).toContain(resume);
   for (const id of ['mockup-browser', 'playwright']) expect(recipe(id)).toContain('ננסה להתקין שוב את הדפדפן שהבורד צריך.');
+});
+
+it('recovers a stopped board after failed updates only through doctor and documents maintenance', () => {
+  const update = skill().split('- Update:')[1].split('\n- Fix:')[0];
+  expect(update).toContain('On any other update result');
+  expect(update).toContain('run `board.sh doctor`');
+  expect(update).toContain('update.board_closed');
+  expect(read(base + 'messages-he.md')).toContain('## update.board_closed');
+  expect(read('install/PROTOCOL.md')).not.toMatch(/an update request may receive\s+the no-update line and stop before verification/);
+  const guide = read('INSTALL-WITH-CLAUDE.md').split('## Update\n')[1];
+  expect(guide).toBeDefined();
+  for (const phrase of ['start update', 'wait update', 'start deps', 'start python', 'start browser', 'doctor', 'first-start', 'update.stopped', 'update.board_closed']) expect(guide).toContain(phrase);
+});
+
+
+it('keeps every shared skill message equal to the catalog and gives a concrete next action', () => {
+  const catalog = JSON.parse(read('install/messages-he.json'));
+  const shared = [...read(base + 'messages-he.md').matchAll(/^## (.+)\n+([\s\S]*?)(?=\n## |$)/gm)]
+    .filter(match => Object.hasOwn(catalog, match[1]));
+  expect(shared.length).toBeGreaterThan(0);
+  for (const match of shared) expect(match[2].trim(), match[1]).toBe(catalog[match[1]]);
+  expect(catalog['update.board_closed']).toMatch(/אפשר לבקש ממני לבדוק את זה שוב, או לפנות לתמיכה\.$/);
+});
+
+function unsafeArrayExpansion(line: string) {
+  const unguarded = line.replace(/\$\{([A-Za-z_][A-Za-z_0-9]*)\[@\]\+"\$\{\1\[@\]\}"\}/g, '');
+  return /\$\{!?[A-Za-z_][A-Za-z_0-9]*\[[@*]\][^}]*\}/.test(unguarded) && !line.includes('# bash-array-nonempty:');
+}
+
+it.each([
+  '${items[@]}', '"${items[@]}"', '"${items[*]}"', '"prefix${items[@]}"',
+  '"${items[@]:1}"', '"${!items[@]}"', '${items[*]:1:2}',
+  '${items[@]+"${other[@]}"}', '${items[@]:+"${items[@]}"}',
+])('flags unsafe array expansion %s', line => {
+  expect(unsafeArrayExpansion(line)).toBe(true);
+});
+
+it.each([
+  '${#items[@]}', '${#items[*]}', '${items[@]+"${items[@]}"}',
+  '"${items[@]}" # bash-array-nonempty: populated before use',
+])('permits safe array expansion %s', line => {
+  expect(unsafeArrayExpansion(line)).toBe(false);
+});
+
+it('guards every named array expansion for Bash 3.2 nounset', () => {
+  // install/check is excluded: the check files run without set -u and their bytes are pinned by the
+  // published check sentence hash, so they change only in a release ceremony.
+  const files = ['board.sh', ...['install/lib', 'install/steps', 'install/mac'].flatMap(dir =>
+    fs.readdirSync(dir).filter(name => name.endsWith('.sh')).map(name => dir + '/' + name))];
+  const violations: string[] = [];
+  for (const file of files) read(file).split('\n').forEach((line, index) => {
+    if (unsafeArrayExpansion(line)) {
+      violations.push(`${file}:${index + 1}`);
+    }
+  });
+  expect(violations).toEqual([]);
 });

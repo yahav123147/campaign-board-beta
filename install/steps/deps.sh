@@ -23,7 +23,7 @@ cb_deps_main() {
     for cb_name in TMPDIR CURL_CA_BUNDLE SSL_CERT_FILE NODE_EXTRA_CA_CERTS npm_config_cafile REQUESTS_CA_BUNDLE; do
         [ -z "${!cb_name-}" ] || cb_env[${#cb_env[@]}]="$cb_name=${!cb_name}"
     done
-    /usr/bin/env -i "${cb_env[@]}" "$cb_node_dir/bin/npm" ci --ignore-scripts --no-audit --no-fund --userconfig=/dev/null --strict-ssl=true || return 2
+    /usr/bin/env -i ${cb_env[@]+"${cb_env[@]}"} "$cb_node_dir/bin/npm" ci --ignore-scripts --no-audit --no-fund --userconfig=/dev/null --strict-ssl=true || return 2
     cb_tools_marker "$cb_marker" "$cb_expected" || return 2
     cb_status=ok; cb_code=DEPS_OK
 }

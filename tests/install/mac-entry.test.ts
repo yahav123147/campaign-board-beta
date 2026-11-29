@@ -68,6 +68,19 @@ describe.skipIf(process.platform !== "darwin")("verified Mac bootstrap", () => {
     fake("GIT", `touch ${quote(path.join(base, "git-called"))}; echo 'git version fixture'`);
   });
   afterEach(() => fs.rmSync(base, { recursive: true, force: true }));
+  it('keeps the existing-target clone branch limited to reuse verification and results', () => {
+    const source = fs.readFileSync(script, 'utf8');
+    const branch = source.slice(source.indexOf('        if [ -e "$cb_target" ]'), source.indexOf('        cb_temp=$(/usr/bin/mktemp'));
+    expect(branch.trim()).toBe(`if [ -e "$cb_target" ] || [ -L "$cb_target" ]; then
+            [ ! -L "$cb_target" ] || cb_result need-user CLONE_FOLDER_EXISTS
+            cb_bound "$cb_verify_seconds" cb_clean_head "$cb_target" >/dev/null; cb_rc=$?
+            case "$cb_rc" in
+                0) cb_result skip CLONE_PRESENT ;;
+                1) cb_result need-user CLONE_FOLDER_EXISTS ;;
+                *) cb_result fail CLONE_FAILED ;;
+            esac
+        fi`);
+  });
   it("prepares only a private owned directory and emits only its machine line", () => {
     const r = run("prepare");
     expect(r.status).toBe(0);
@@ -124,6 +137,25 @@ describe.skipIf(process.platform !== "darwin")("verified Mac bootstrap", () => {
     expect(run("save-instructions").status).toBe(20);
     expect(fs.readFileSync(saved)).toEqual(before);
     expect(fs.readdirSync(path.dirname(saved)).filter(f => f.startsWith(".download"))).toEqual([]);
+  });
+  it.each(['valid', 'guide-hash', 'bootstrap-hash', 'guide-link', 'bootstrap-link', 'hardlink', 'public-dir', 'wrong-dir', 'short-dir', 'wrong-guide-name', 'wrong-bootstrap-name'])('verifies local save-instructions inputs: %s', kind => {
+    const dir = path.join(base, kind === 'wrong-dir' ? 'local' : kind === 'short-dir' ? '.update-pin.1234567' : '.update-pin.Ab123456'); fs.mkdirSync(dir, { mode: 0o700 });
+    const guide = path.join(dir, kind === 'wrong-guide-name' ? 'other.md' : 'guide.md'), boot = path.join(dir, kind === 'wrong-bootstrap-name' ? 'other.sh' : 'bootstrap.sh');
+    fs.copyFileSync(path.join(root, 'INSTALL-WITH-CLAUDE.md'), guide); fs.copyFileSync(script, boot);
+    if (kind === 'guide-hash') fs.appendFileSync(guide, 'tampered');
+    if (kind === 'bootstrap-hash') fs.appendFileSync(boot, '# tampered');
+    if (kind === 'guide-link' || kind === 'bootstrap-link') {
+      const target = kind === 'guide-link' ? guide : boot;
+      fs.renameSync(target, target + '.real'); fs.symlinkSync(target + '.real', target);
+    }
+    if (kind === 'hardlink') fs.linkSync(guide, path.join(dir, 'alias'));
+    if (kind === 'public-dir') fs.chmodSync(dir, 0o755);
+    fake('CURL', 'exit 99');
+    const r = spawnSync('/bin/bash', [boot, 'example/board', 'a'.repeat(40), 'save-instructions-local', guide, boot], { env, encoding: 'utf8' });
+    expect(r.status, r.stdout).toBe(kind === 'valid' ? 0 : 20);
+    expect(fs.existsSync(path.join(home, '.campaign-board/INSTALL-WITH-CLAUDE.md'))).toBe(false);
+    if (kind === 'valid') expect(fs.readFileSync(path.join(dir, 'saved.md'), 'utf8')).toContain(`sha: ${'a'.repeat(40)}\n`);
+    else expect(fs.existsSync(path.join(dir, 'saved.md'))).toBe(false);
   });
   it("reports missing tools on a direct clone without executing git", () => {
     result(run("clone"), "CLT_MISSING", 10);

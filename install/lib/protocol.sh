@@ -698,9 +698,9 @@ cb__worker_body() {
         trap ':' TERM INT HUP
         [ -z "$cb_pending" ] || return 20
         if CB_NOTE_STEP=$cb_step CB_NOTE_ATTEMPT=$cb_attempt "$@" </dev/null 2>> "$cb_log" | /usr/bin/tee -a "$cb_log" "$cb_capture" >/dev/null; then
-            cb_pipe=("${PIPESTATUS[@]}")
+            cb_pipe=(${PIPESTATUS[@]+"${PIPESTATUS[@]}"})
         else
-            cb_pipe=("${PIPESTATUS[@]}")
+            cb_pipe=(${PIPESTATUS[@]+"${PIPESTATUS[@]}"})
         fi
         if [ "${CAMPAIGN_BOARD_TEST-}" = 1 ] && [ "${CAMPAIGN_BOARD_EMPTY_PIPESTATUS-}" = 1 ]; then unset cb_pipe; fi
         if [ "${cb_pipe[1]-20}" -ne 0 ]; then : > "$cb_capture"; return 20; fi

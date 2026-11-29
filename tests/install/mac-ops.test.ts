@@ -226,8 +226,8 @@ describe.skipIf(process.platform !== 'darwin')('Mac stop, support and uninstall'
     expect(fs.existsSync(state)).toBe(unknown);
     if(unknown)expect(read(path.join(state,'buyer/keep'))).toBe('unknown business');
   });
-  it('removes an exact owned inspection temporary directory without following child links',()=>{
-    fullInstall();fs.unlinkSync(node);const work=path.join(state,'.inspection.aB0123'),outside=path.join(home,'buyer/keep');
+  it.each(['.inspection.aB0123', '.update-pin.aB012345'])('removes owned temporary directory %s without following child links', name=>{
+    fullInstall();fs.unlinkSync(node);const work=path.join(state,name),outside=path.join(home,'buyer/keep');
     write(outside,'business');write(path.join(work,'inspection.pem'),'temporary certificates');
     fs.symlinkSync(path.dirname(outside),path.join(work,'link'));
     result(run('uninstall','--yes'),'UNINSTALL_OK');expect(fs.existsSync(state)).toBe(false);expect(read(outside)).toBe('business');
@@ -278,7 +278,7 @@ describe.skipIf(process.platform !== 'darwin')('Mac stop, support and uninstall'
   it('removes only the installer fixed state entries',()=>{
     fs.unlinkSync(node);
     for(const name of ['cache','logs','phases','launchd','support','ca','inbox'])write(path.join(state,name,'fixture'),'ours');
-    for(const name of ['answers.json','checkout-verified','clt-requested','login.command','launcher.path','env.lock','install-state.lock','starting.lock','update-start.lock'])write(path.join(state,name),'ours');
+    for(const name of ['answers.json','checkout-verified','clt-requested','login.command','launcher.path','env.lock','install-state.lock','starting.lock','update-start.lock','update.pending-pin'])write(path.join(state,name),'ours');
     result(run('uninstall','--yes'),'UNINSTALL_OK');expect(fs.existsSync(state)).toBe(false);
   });
   it('protects aliases by directory identity and missing descendant ancestors',()=>{

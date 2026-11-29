@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { buildMacEntry } from '../../scripts/build-mac-entry.mjs';
 
 vi.setConfig({ testTimeout: 60000, hookTimeout: 60000 });
 const repo = process.cwd(), attempt = 'a'.repeat(32);
@@ -25,7 +26,7 @@ function run(worker = false) {
 type CommandResult = Pick<ReturnType<typeof run>, 'error' | 'status' | 'stdout' | 'stderr'>;
 function runAsync(): Promise<CommandResult> {
   // Keep Node's event loop free to reap the server after the updater sends TERM.
-  const child = spawn('/bin/bash', [path.join(root, 'install/steps/update.sh')], { env }); children.push(child);
+  const child = spawn('/bin/bash', [path.join(root, 'install/steps/update.sh')], { env, detached: true }); children.push(child);
   let stdout = '', stderr = '';
   child.stdout.on('data', data => { stdout += data; }); child.stderr.on('data', data => { stderr += data; });
   return new Promise((resolve, reject) => {
@@ -56,6 +57,14 @@ function fakeGit(body: string) {
   const file = path.join(base, 'git');
   write(file, '#!/bin/bash\n' + body + '\n', 0o700); env.CAMPAIGN_BOARD_GIT = file;
 }
+function bootstrapClone(sha: string) {
+  const staged = path.join(base, 'resume-bootstrap.sh');
+  write(staged, git('show', sha + ':install/mac/bootstrap.sh') + '\n');
+  return spawnSync('/bin/bash', [staged, 'example/board', sha, 'clone'], {
+    env: { ...env, CAMPAIGN_BOARD_GIT: '/usr/bin/git' }, encoding: 'utf8', timeout: 15000,
+  });
+}
+
 async function server(identity?: string, ignoreTerm = false) {
   const child = spawn('/bin/bash', ['-c', (ignoreTerm ? "trap '' TERM; " : '') + 'exec /bin/sleep 60'], { stdio: 'ignore' }); children.push(child);
   await new Promise(r => setTimeout(r, 100));
@@ -82,26 +91,36 @@ async function waitForJobs() {
 }
 
 describe.skipIf(process.platform !== 'darwin')('Mac release update', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mac-update ')));
-    home = path.join(base, 'home \u05d1 space'); root = path.join(home, 'board'); state = path.join(home, '.campaign-board'); remote = path.join(base, 'releases.git');
+    home = path.join(base, 'home \u05d1 space'); root = path.join(home, 'campaign-board'); state = path.join(home, '.campaign-board'); remote = path.join(base, 'releases.git');
     fs.cpSync(path.join(repo, 'install'), path.join(root, 'install'), { recursive: true });
     // Isolate the socket boundary as in mac-ops; that suite checks the real probe.
     fs.appendFileSync(path.join(root, 'install/lib/server.sh'), '\ncb_server_data() { if [ "$1" = port-free ]; then /usr/bin/touch "$CAMPAIGN_BOARD_ACCOUNT_HOME/port-probed"; return "${CAMPAIGN_BOARD_TEST_PORT_RESULT-0}"; fi; /usr/bin/perl "$cb_board_root/install/lib/ops.pl" "$@" 2>/dev/null; }\n');
     fs.copyFileSync(path.join(repo, 'board.sh'), path.join(root, 'board.sh'));
-    write(path.join(root, '.gitignore'), 'node_modules/\n.env.local\n');
+    fs.copyFileSync(path.join(repo, 'INSTALL-WITH-CLAUDE.md'), path.join(root, 'INSTALL-WITH-CLAUDE.md'));
+    write(path.join(root, '.gitignore'), 'node_modules/\n.env.local\nruns/\n');
     write(path.join(root, 'payload'), 'initial');
     write(path.join(root, '.hooks/post-checkout'), '#!/bin/bash\n/usr/bin/touch "$HOME/hook-ran"\n', 0o700);
-    git('init');
+    git('init'); git('config', '--unset', 'core.bare');
     git('add', '.'); git('commit', '-m', 'initial'); initial = git('rev-parse', 'HEAD'); git('tag', 'mac-v1.0.0');
     write(path.join(root, 'payload'), 'second'); git('add', '.'); git('commit', '-m', 'second'); git('tag', 'mac-v1.2.0');
+    fs.appendFileSync(path.join(root, 'INSTALL-WITH-CLAUDE.md'), '\n<!-- target release guide -->\n');
+    await buildMacEntry(root);
+    write(path.join(root, 'target-only'), 'target release content');
     write(path.join(root, 'payload'), 'latest'); git('add', '.'); git('commit', '-m', 'latest'); latest = git('rev-parse', 'HEAD'); git('tag', '-a', 'mac-v1.10.0', '-m', 'release');
     write(path.join(root, 'payload'), 'other lane'); git('add', '.'); git('commit', '-m', 'other');
     for (const tag of ['win-v2.0.0', 'v9.9.9', 'mac-v1.2.0-rc1', 'mac-v99.0', 'mac-v2.0.0-extra']) git('tag', tag);
     git('clone', '--bare', root, remote); git('remote', 'add', 'origin', 'file://' + remote);
     git('checkout', '--detach', initial); for (const tag of git('tag').split('\n')) git('tag', '-d', tag);
     write(path.join(state, 'phases/update.current'), attempt + '\n');
+    write(path.join(state, 'INSTALL-WITH-CLAUDE.md'), read(path.join(root, 'INSTALL-WITH-CLAUDE.md')).replace('<!-- END MAC ENTRY SHA256 -->', `repository: example/board\nsha: ${initial}\n<!-- END MAC ENTRY SHA256 -->`));
     env = { ...process.env, NODE_ENV: 'development', HOME: '/untrusted-home', CAMPAIGN_BOARD_TEST: '1', CAMPAIGN_BOARD_STATE_DIR: state, CAMPAIGN_BOARD_ACCOUNT_HOME: home, CAMPAIGN_BOARD_UPDATE_FILE_ORIGIN: 'file://' + remote, CB_NOTE_STEP: 'update', CB_NOTE_ATTEMPT: attempt };
+    const dscl = path.join(base, 'dscl'), xcode = path.join(base, 'xcode'), selected = path.join(base, 'clt');
+    write(dscl, '#!/bin/bash\nprintf "NFSHomeDirectory: %s\\n" ' + quote(home) + '\n', 0o700);
+    write(path.join(selected, 'usr/bin/git'), '');
+    write(xcode, '#!/bin/bash\nprintf "%s\\n" ' + quote(selected) + '\n', 0o700);
+    env.CAMPAIGN_BOARD_DSCL = dscl; env.CAMPAIGN_BOARD_XCODE_SELECT = xcode;
     env.CAMPAIGN_BOARD_PROC_ROOT = path.join(base, 'proc');
     write(path.join(env.CAMPAIGN_BOARD_PROC_ROOT, 'sys/kernel/random/boot_id'), 'test-boot');
     const sysctl = path.join(base, 'sysctl'); write(sysctl, '#!/bin/bash\necho 1\n', 0o700); env.CAMPAIGN_BOARD_SYSCTL = sysctl;
@@ -123,6 +142,347 @@ describe.skipIf(process.platform !== 'darwin')('Mac release update', () => {
       expect(r.stdout).toContain('mac-v1.10.0');
     }
     expect(JSON.parse(read(path.join(state, 'install-state.json'))).releaseCommit).toBe(latest);
+  });
+  it('re-pins the saved guide and the real bootstrap accepts the updated checkout', () => {
+    result(run(), 'UPDATE_OK');
+    const saved = read(path.join(state, 'INSTALL-WITH-CLAUDE.md'));
+    expect(saved).toContain(`repository: example/board\nsha: ${latest}\n`);
+    expect(saved).not.toMatch(/^pending-sha:/m);
+    const bootstrap = read(path.join(root, 'install/mac/bootstrap.sh'));
+    expect(saved).toContain(createHash('sha256').update(bootstrap).digest('hex') + '  install/mac/bootstrap.sh');
+    const normalized = saved.replace(/<!-- BEGIN MAC ENTRY SHA256 -->[\s\S]*?<!-- END MAC ENTRY SHA256 -->/, '<!-- MAC ENTRY SHA256 PLACEHOLDER -->');
+    expect(bootstrap).toContain("CB_INSTALL_SHA256='" + createHash('sha256').update(normalized).digest('hex') + "'");
+    expect(fs.statSync(path.join(state, 'INSTALL-WITH-CLAUDE.md')).mode & 0o777).toBe(0o600);
+    const savedSha = saved.match(/^sha: ([a-f0-9]{40})$/m)![1];
+    expect(bootstrapClone(savedSha).stdout).toContain('code=CLONE_PRESENT');
+    expect(fs.existsSync(path.join(state, 'update.pending-pin'))).toBe(false);
+  });
+  it('keeps both pins and the journal when failed checkout leaves a target-only file at S', () => {
+    fakeGit('if [[ "$*" == *"checkout --detach --no-overwrite-ignore ' + latest + '"* ]]; then\n /usr/bin/git -C ' + quote(root) + ' show ' + quote(latest + ':target-only') + ' > ' + quote(path.join(root, 'target-only')) + '\n exit 1\nfi\nexec /usr/bin/git "$@"');
+    result(run(), 'UPDATE_ROLLBACK_INCOMPLETE', 20);
+    expect(git('rev-parse', 'HEAD')).toBe(initial);
+    expect(git('status', '--porcelain', '--untracked-files=no')).toBe('');
+    expect(read(path.join(root, 'target-only'))).toBe('target release content');
+    const saved = read(path.join(state, 'INSTALL-WITH-CLAUDE.md'));
+    expect(saved).toContain(`sha: ${initial}\n`);
+    expect(saved).toContain(`pending-sha: ${latest}\n`);
+    const journal = JSON.parse(read(path.join(state, 'update.pending-pin')));
+    expect(journal.previous).toBe(initial); expect(journal.target).toBe(latest);
+    expect(fs.existsSync(path.join(state, 'install-state.json'))).toBe(false);
+  });
+  it.each(['self-ignoring .gitignore', 'info/exclude'])('rejects extras hidden by %s during forward and rollback verification', kind => {
+    if (kind === 'self-ignoring .gitignore') {
+      write(path.join(root, 'sub/.gitignore'), '*\n');
+      write(path.join(root, 'sub/private'), 'buyer content');
+      expect(git('ls-files', '--others', '--exclude-per-directory=.gitignore')).toBe('');
+    } else {
+      write(path.join(root, '.git/info/exclude'), 'extra\n');
+      write(path.join(root, 'extra'), 'buyer content');
+      expect(git('ls-files', '--others', '--exclude-standard')).toBe('');
+    }
+    result(run(), 'UPDATE_ROLLBACK_INCOMPLETE', 20);
+    expect(git('rev-parse', 'HEAD')).toBe(initial);
+    const saved = read(path.join(state, 'INSTALL-WITH-CLAUDE.md'));
+    expect(saved).toContain(`sha: ${initial}\n`);
+    expect(saved).toContain(`pending-sha: ${latest}\n`);
+    expect(fs.existsSync(path.join(state, 'update.pending-pin'))).toBe(true);
+    expect(fs.existsSync(path.join(state, 'install-state.json'))).toBe(false);
+  });
+  it.each(['nested repository', 'case-only rename', '.GITIGNORE alias'])('uses the real bootstrap gate for %s on forward and rollback paths', kind => {
+    if (kind === 'nested repository') git('-C', path.join(root, '.hooks'), 'init');
+    else if (kind === 'case-only rename') {
+      git('config', 'core.ignorecase', 'true');
+      fs.renameSync(path.join(root, '.hooks/post-checkout'), path.join(root, '.hooks/POST-checkout'));
+    } else write(path.join(root, 'sub/.GITIGNORE'), '*\n');
+    expect(git('status', '--porcelain', '--untracked-files=no')).toBe('');
+    expect(bootstrapClone(initial).stdout).toContain('code=CLONE_FOLDER_EXISTS');
+    result(run(), 'UPDATE_ROLLBACK_INCOMPLETE', 20);
+    expect(git('rev-parse', 'HEAD')).toBe(initial);
+    const saved = read(path.join(state, 'INSTALL-WITH-CLAUDE.md'));
+    expect(saved).toContain(`sha: ${initial}\n`);
+    expect(saved).toContain(`pending-sha: ${latest}\n`);
+    expect(fs.existsSync(path.join(state, 'update.pending-pin'))).toBe(true);
+    expect(fs.existsSync(path.join(state, 'install-state.json'))).toBe(false);
+  });
+  it('refuses rollback publication when S bootstrap differs from the old saved hash', () => {
+    const saved = path.join(state, 'INSTALL-WITH-CLAUDE.md');
+    write(saved, read(saved).replace(/[a-f0-9]{64}  install\/mac\/bootstrap.sh/, '0'.repeat(64) + '  install/mac/bootstrap.sh'));
+    write(path.join(state, 'install-state.json'), '{invalid');
+    result(run(), 'UPDATE_ROLLBACK_INCOMPLETE', 20);
+    expect(git('rev-parse', 'HEAD')).toBe(initial);
+    expect(read(saved)).toContain(`pending-sha: ${latest}\n`);
+    expect(fs.existsSync(path.join(state, 'update.pending-pin'))).toBe(true);
+  });
+  it.each(['CLT_MISSING', 'CLONE_FAILED'])('keeps both pins when the real bootstrap returns %s', code => {
+    if (code === 'CLT_MISSING') fs.rmSync(path.join(base, 'clt'), { recursive: true });
+    else {
+      env.CAMPAIGN_BOARD_VERIFY_SECONDS = '1';
+      fakeGit('if [[ "$*" == *"hash-object --no-filters --stdin-paths"* ]]; then /bin/sleep 3; fi\nexec /usr/bin/git "$@"');
+    }
+    result(run(), 'UPDATE_ROLLBACK_INCOMPLETE', 20);
+    expect(git('rev-parse', 'HEAD')).toBe(initial);
+    expect(read(path.join(state, 'INSTALL-WITH-CLAUDE.md'))).toContain(`pending-sha: ${latest}\n`);
+    expect(fs.existsSync(path.join(state, 'update.pending-pin'))).toBe(true);
+    expect(fs.existsSync(path.join(state, 'install-state.json'))).toBe(false);
+  });
+  it('accepts ordinary content ignored by verified tracked rules', () => {
+    const ignored = { 'node_modules/local-package/index.js': 'module.exports = {};\n', '.env.local': 'PREVIEW_PORT=4322\n', 'runs/private/run.json': '{}' };
+    for (const [name, contents] of Object.entries(ignored)) write(path.join(root, name), contents);
+    result(run(), 'UPDATE_OK');
+    expect(git('rev-parse', 'HEAD')).toBe(latest);
+    for (const [name, contents] of Object.entries(ignored)) expect(read(path.join(root, name))).toBe(contents);
+    expect(bootstrapClone(latest).stdout).toContain('code=CLONE_PRESENT');
+    expect(fs.existsSync(path.join(state, 'update.pending-pin'))).toBe(false);
+  });
+  it.each(['symlink', 'hardlink'])('refuses an unsafe saved guide (%s) before checkout', kind => {
+    const saved = path.join(state, 'INSTALL-WITH-CLAUDE.md'), keep = path.join(base, 'keep');
+    fs.renameSync(saved, keep);
+    if (kind === 'symlink') fs.symlinkSync(keep, saved); else fs.linkSync(keep, saved);
+    const before = read(keep);
+    result(run(), 'UPDATE_PIN_FAILED', 20);
+    expect(git('rev-parse', 'HEAD')).toBe(initial); expect(read(keep)).toBe(before);
+  });
+  it('restores the original saved copy when release recording fails after publication', () => {
+    const saved = read(path.join(state, 'INSTALL-WITH-CLAUDE.md'));
+    write(path.join(state, 'install-state.json'), '{invalid');
+    result(run(), 'UPDATE_CHECKOUT_FAILED', 20);
+    expect(git('rev-parse', 'HEAD')).toBe(initial);
+    expect(read(path.join(state, 'INSTALL-WITH-CLAUDE.md'))).toBe(saved);
+    expect(read(path.join(state, 'install-state.json'))).toBe('{invalid');
+    expect(bootstrapClone(initial).stdout).toContain('code=CLONE_PRESENT');
+    expect(fs.existsSync(path.join(state, 'update.pending-pin'))).toBe(false);
+  });
+  it('rejects a tampered target guide and leaves HEAD, saved guide and release state unchanged', () => {
+    git('checkout', '--detach', latest);
+    fs.appendFileSync(path.join(root, 'INSTALL-WITH-CLAUDE.md'), '\ntampered\n');
+    git('add', '.'); git('commit', '-m', 'tampered guide');
+    git('push', 'origin', 'HEAD:refs/tags/mac-v2.0.0'); git('checkout', '--detach', initial);
+    const saved = read(path.join(state, 'INSTALL-WITH-CLAUDE.md'));
+    const record = JSON.stringify({ boardRoot: root, releaseCommit: initial, completedSteps: [] });
+    write(path.join(state, 'install-state.json'), record);
+    result(run(), 'UPDATE_PIN_FAILED', 20);
+    expect(git('rev-parse', 'HEAD')).toBe(initial);
+    expect(read(path.join(state, 'INSTALL-WITH-CLAUDE.md'))).toBe(saved);
+    expect(read(path.join(state, 'install-state.json'))).toBe(record);
+  });
+  it.each(['before-checkout', 'before-publish', 'after-publish'])('recovers a killed update at %s without a downgrade', async point => {
+    const hook = path.join(base, 'pin-pause');
+    env.CAMPAIGN_BOARD_UPDATE_PAUSE = hook; env.CAMPAIGN_BOARD_UPDATE_POINT = point;
+    const done = runAsync(); await waitFor(hook + '.ready');
+    const saved = read(path.join(state, 'INSTALL-WITH-CLAUDE.md'));
+    expect(saved).toContain(point === 'after-publish' ? `sha: ${latest}\n` : `pending-sha: ${latest}\n`);
+    // The saved guide authorizes this explicit pin, never a checkout/state claim.
+    if (point === 'before-checkout') expect(bootstrapClone(latest).stdout).toContain('code=CLONE_FOLDER_EXISTS');
+    const resumeSha = point === 'before-checkout' ? initial : latest;
+    expect(bootstrapClone(resumeSha).stdout).toContain('code=CLONE_PRESENT');
+    process.kill(-children[children.length - 1].pid!, 'SIGKILL'); await done;
+    delete env.CAMPAIGN_BOARD_UPDATE_PAUSE; delete env.CAMPAIGN_BOARD_UPDATE_POINT;
+    result(run(), 'UPDATE_OK');
+    expect(git('rev-parse', 'HEAD')).toBe(latest);
+    expect(read(path.join(state, 'INSTALL-WITH-CLAUDE.md'))).toContain(`sha: ${latest}\n`);
+    expect(bootstrapClone(latest).stdout).toContain('code=CLONE_PRESENT');
+    expect(fs.existsSync(path.join(state, 'update.pending-pin'))).toBe(false);
+  });
+  it('strictly parses bootstrap results and strips production environment and descriptors', () => {
+    // Unit-test the subprocess boundary; release tests above execute real commit bootstraps.
+    const success = '@@board step=bootstrap-clone status=skip code=CLONE_PRESENT';
+    const cases: [string, number, boolean][] = [
+      ['message\n' + success + '\n', 0, true],
+      [success + '\n', 20, false],
+      [success.replace('bootstrap-clone', 'bootstrap-check'), 0, false],
+      [success.replace('status=skip', 'status=ok'), 0, false],
+      [success.replace('CLONE_PRESENT', 'CLONE_OK'), 0, false],
+      [success + ' extra=value', 0, false],
+      [success + '\ntrailing output', 0, false],
+      [success + '\n' + success, 0, false],
+      ['', 0, false],
+    ];
+    const staged = path.join(base, 'boundary-bootstrap.sh');
+    const productionEnv: NodeJS.ProcessEnv = { ...env, UNTRUSTED_VALUE: 'inherited' }; delete productionEnv.CAMPAIGN_BOARD_TEST;
+    for (const [output, exit, accepted] of cases) {
+      write(staged, `#!/bin/bash
+[ "$PATH" = /usr/bin:/bin:/usr/sbin:/sbin ] || exit 8
+[ -z "\${HOME-}\${CAMPAIGN_BOARD_TEST-}\${CAMPAIGN_BOARD_DSCL-}\${CAMPAIGN_BOARD_GIT-}\${UNTRUSTED_VALUE-}" ] || exit 8
+[ "$1:$2:$3" = 'example/board:${initial}:clone' ] || exit 8
+/usr/bin/perl -e 'for (3..6) { exit 8 if open(my $f, "<&", $_); }' || exit 8
+printf '%s' ${quote(output)}
+exit ${exit}
+`);
+      const r = spawnSync('/bin/bash', ['-uc', `
+        cb_board_root=$1; source "$1/install/lib/update.sh"
+        cb_board_root=$2; cb_account_home=$3
+        cb_update_pin() { printf 'example/board\\n'; }
+        exec 3>/dev/null 4>/dev/null 5>/dev/null 6>/dev/null
+        cb_update_verify "$4" "$5"
+      `, 'test', repo, root, home, initial, staged], { env: productionEnv, encoding: 'utf8' });
+      expect(r.status, output + r.stderr).toBe(accepted ? 0 : 1);
+    }
+  });
+  it('stages the update pin under system Bash nounset with CAMPAIGN_BOARD_TEST unset', () => {
+    fs.chmodSync(state, 0o700);
+    const productionEnv = { ...env }; delete productionEnv.CAMPAIGN_BOARD_TEST;
+    const r = spawnSync('/bin/bash', ['-uc', `
+      cb_board_root=$1; cb_state=$2; cb_target=$3
+      source "$1/install/lib/update.sh"
+      cb_update_pin_source=$(/bin/cat "$1/install/lib/update-pin.pl")
+      cb_update_git() { /usr/bin/git --no-replace-objects -C "$cb_board_root" "$@"; }
+      cb_update_stage_pin; rc=$?
+      printf 'returned=%s\\n' "$rc"
+      [ "$rc" -eq 0 ] && [ -f "$cb_pin_dir/saved.md" ]
+    `, 'test', root, state, latest], { env: productionEnv, encoding: 'utf8' });
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stdout).toContain('returned=0');
+  });
+  async function paused(point: string) {
+    const hook = path.join(base, 'pause-' + point + '-' + children.length);
+    env.CAMPAIGN_BOARD_UPDATE_PAUSE = hook; env.CAMPAIGN_BOARD_UPDATE_POINT = point;
+    const done = runAsync(); await waitFor(hook + '.ready');
+    return { hook, done, child: children[children.length - 1] };
+  }
+  async function killPaused(pause: Awaited<ReturnType<typeof paused>>) {
+    process.kill(-pause.child.pid!, 'SIGKILL'); await pause.done;
+    delete env.CAMPAIGN_BOARD_UPDATE_PAUSE; delete env.CAMPAIGN_BOARD_UPDATE_POINT;
+  }
+  it.each(['before-recovery-guide', 'after-rollback'])('republishes recovery after interruption at %s before a resumed checkout', async point => {
+    if (point === 'after-rollback') write(path.join(state, 'install-state.json'), '{invalid');
+    const first = await paused(point);
+    expect(git('rev-parse', 'HEAD')).toBe(initial);
+    expect(read(path.join(state, 'INSTALL-WITH-CLAUDE.md'))).not.toContain('pending-sha:');
+    expect(fs.existsSync(path.join(state, 'update.pending-pin'))).toBe(true);
+    await killPaused(first);
+    if (point === 'after-rollback') fs.rmSync(path.join(state, 'install-state.json'));
+    const second = await paused('before-publish');
+    expect(git('rev-parse', 'HEAD')).toBe(latest);
+    expect(read(path.join(state, 'INSTALL-WITH-CLAUDE.md'))).toContain(`pending-sha: ${latest}\n`);
+    expect(bootstrapClone(latest).stdout).toContain('code=CLONE_PRESENT');
+    await killPaused(second);
+    result(run(), 'UPDATE_OK'); expect(git('rev-parse', 'HEAD')).toBe(latest);
+  });
+  it.each(['before-rollback', 'after-rollback-checkout'])('keeps both pins across killed rollback at %s', async point => {
+    write(path.join(state, 'install-state.json'), '{invalid');
+    const pause = await paused(point);
+    const saved = read(path.join(state, 'INSTALL-WITH-CLAUDE.md'));
+    expect(saved).toContain(`sha: ${initial}\n`);
+    expect(saved).toContain(`pending-sha: ${latest}\n`);
+    await killPaused(pause);
+    // Complete the rollback checkout to exercise S with the already saved guide.
+    if (point === 'before-rollback') git('checkout', '--detach', initial);
+    expect(bootstrapClone(initial).stdout).toContain('code=CLONE_PRESENT');
+    fs.rmSync(path.join(state, 'install-state.json'));
+    result(run(), 'UPDATE_OK'); expect(git('rev-parse', 'HEAD')).toBe(latest);
+  });
+  it.each(['after-publish', 'after-rollback-checkout'])('preserves a usable guide when rollback publication fails at %s', async point => {
+    write(path.join(state, 'install-state.json'), '{invalid');
+    const pause = await paused(point);
+    const before = read(path.join(state, 'INSTALL-WITH-CLAUDE.md'));
+    fs.chmodSync(state, 0o500); write(pause.hook + '.resume', '');
+    try { result(await pause.done, 'UPDATE_PIN_FAILED', 20); }
+    finally { fs.chmodSync(state, 0o700); }
+    expect(read(path.join(state, 'INSTALL-WITH-CLAUDE.md'))).toBe(before);
+    const expected = point === 'after-publish' ? latest : initial;
+    expect(git('rev-parse', 'HEAD')).toBe(expected);
+    expect(bootstrapClone(expected).stdout).toContain('code=CLONE_PRESENT');
+    delete env.CAMPAIGN_BOARD_UPDATE_PAUSE; delete env.CAMPAIGN_BOARD_UPDATE_POINT;
+    fs.rmSync(path.join(state, 'install-state.json')); result(run(), 'UPDATE_OK');
+  });
+  it.each(['restage', 'publish', 'record'])('keeps recorded T and its guide when recovery fails at %s', async failure => {
+    await killPaused(await paused('after-record'));
+    const saved = read(path.join(state, 'INSTALL-WITH-CLAUDE.md'));
+    const record = read(path.join(state, 'install-state.json'));
+    const journal = read(path.join(state, 'update.pending-pin'));
+    if (failure === 'restage') {
+      fakeGit('for arg in "$@"; do [ "$arg" != show ] || exit 1; done\nexec /usr/bin/git "$@"');
+      result(run(), 'UPDATE_PIN_FAILED', 20);
+    } else {
+      const pause = await paused(failure === 'publish' ? 'before-publish' : 'after-publish');
+      if (failure === 'publish') fs.chmodSync(state, 0o500);
+      else {
+        fs.renameSync(path.join(state, 'install-state.json'), path.join(base, 'record-copy'));
+        fs.symlinkSync(path.join(base, 'record-copy'), path.join(state, 'install-state.json'));
+      }
+      write(pause.hook + '.resume', '');
+      try { result(await pause.done, failure === 'publish' ? 'UPDATE_PIN_FAILED' : 'UPDATE_CHECKOUT_FAILED', 20); }
+      finally { fs.chmodSync(state, 0o700); }
+    }
+    expect(git('rev-parse', 'HEAD')).toBe(latest);
+    expect(read(path.join(state, 'INSTALL-WITH-CLAUDE.md'))).toBe(saved);
+    expect(read(path.join(state, 'install-state.json'))).toBe(record);
+    expect(read(path.join(state, 'update.pending-pin'))).toBe(journal);
+    delete env.CAMPAIGN_BOARD_GIT;
+    delete env.CAMPAIGN_BOARD_UPDATE_PAUSE; delete env.CAMPAIGN_BOARD_UPDATE_POINT;
+    if (failure === 'record') {
+      fs.rmSync(path.join(state, 'install-state.json'));
+      fs.renameSync(path.join(base, 'record-copy'), path.join(state, 'install-state.json'));
+    }
+    result(run(), 'UPDATE_OK');
+    expect(fs.existsSync(path.join(state, 'update.pending-pin'))).toBe(false);
+  });
+  it('reports success and notes when journal cleanup fails after recording', async () => {
+    const pause = await paused('after-record');
+    fs.chmodSync(state, 0o500); write(pause.hook + '.resume', '');
+    try { result(await pause.done, 'UPDATE_OK'); }
+    finally { fs.chmodSync(state, 0o700); }
+    expect(JSON.parse(read(path.join(state, 'install-state.json'))).releaseCommit).toBe(latest);
+    expect(read(path.join(state, 'phases/update.notes'))).toContain('update.version name=mac-v1.10.0');
+    expect(read(path.join(state, 'phases/update.notes'))).toContain('update.next');
+    expect(read(path.join(state, 'logs/update-git.log'))).toContain('journal cleanup failed');
+    expect(fs.existsSync(path.join(state, 'update.pending-pin'))).toBe(true);
+    delete env.CAMPAIGN_BOARD_UPDATE_PAUSE; delete env.CAMPAIGN_BOARD_UPDATE_POINT;
+    result(run(), 'UPDATE_OK'); expect(fs.existsSync(path.join(state, 'update.pending-pin'))).toBe(false);
+  });
+  it.each(['target', 'ancestry'])('rejects a self-consistent journal with invalid release %s without changing HEAD or guide', async kind => {
+    const pause = await paused('before-checkout'); await killPaused(pause);
+    const journalFile = path.join(state, 'update.pending-pin'), journal = JSON.parse(read(journalFile));
+    if (kind === 'target') {
+      // Same verified guide/bootstrap tree, but this commit was never fetched as a release.
+      const forged = git('commit-tree', git('rev-parse', latest + '^{tree}'), '-p', latest, '-m', 'local only');
+      const folder = path.join(state, journal.dir);
+      for (const name of ['saved.md', 'recovery.md']) {
+        const body = read(path.join(folder, name)).replaceAll(latest, forged);
+        write(path.join(folder, name), body); journal[name] = createHash('sha256').update(body).digest('hex');
+      }
+      journal.target = forged;
+      write(path.join(state, 'INSTALL-WITH-CLAUDE.md'), read(path.join(folder, 'recovery.md')));
+    } else {
+      // Both pins resolve locally and the target release ref matches, but S is not an ancestor.
+      const unrelated = git('commit-tree', git('rev-parse', initial + '^{tree}'), '-m', 'unrelated');
+      journal.previous = unrelated; git('checkout', '--detach', unrelated);
+    }
+    write(journalFile, JSON.stringify(journal));
+    const before = read(path.join(state, 'INSTALL-WITH-CLAUDE.md')), head = git('rev-parse', 'HEAD');
+    result(run(), 'UPDATE_PIN_FAILED', 20);
+    expect(git('rev-parse', 'HEAD')).toBe(head);
+    expect(read(path.join(state, 'INSTALL-WITH-CLAUDE.md'))).toBe(before);
+  });
+  it.each(['missing-heading', 'pending-without-journal'])('rejects an old guide with %s before checkout', kind => {
+    const file = path.join(state, 'INSTALL-WITH-CLAUDE.md');
+    const before = kind === 'missing-heading' ? read(file).replace('## Interrupted update recovery', '## Old recovery') :
+      read(file).replace('<!-- END MAC ENTRY SHA256 -->', `pending-sha: ${latest}\npending-bootstrap-sha256: ${'a'.repeat(64)}\n<!-- END MAC ENTRY SHA256 -->`);
+    write(file, before); result(run(), 'UPDATE_PIN_FAILED', 20);
+    expect(read(file)).toBe(before); expect(git('rev-parse', 'HEAD')).toBe(initial);
+    expect(fs.existsSync(path.join(state, 'update.pending-pin'))).toBe(false);
+  });
+  it('refuses a checkout interrupted with HEAD at S and partially changed tracked files', async () => {
+    const pause = await paused('before-checkout'); await killPaused(pause);
+    write(path.join(root, 'payload'), 'latest');
+    expect(bootstrapClone(initial).stdout).not.toContain('code=CLONE_PRESENT');
+    expect(bootstrapClone(latest).stdout).not.toContain('code=CLONE_PRESENT');
+    result(run(), 'UPDATE_LOCAL_CHANGES', 10); expect(git('rev-parse', 'HEAD')).toBe(initial);
+  });
+  it('preserves the stopped notice across a killed update and a new worker attempt', async () => {
+    await server();
+    const hook = path.join(base, 'pin-pause');
+    env.CAMPAIGN_BOARD_UPDATE_PAUSE = hook; env.CAMPAIGN_BOARD_UPDATE_POINT = 'before-publish';
+    const done = runAsync(); await waitFor(hook + '.ready');
+    process.kill(-children[children.length - 1].pid!, 'SIGKILL'); await done;
+    delete env.CAMPAIGN_BOARD_UPDATE_PAUSE; delete env.CAMPAIGN_BOARD_UPDATE_POINT;
+    fs.rmSync(path.join(state, 'phases/update.notes'));
+    result(run(), 'UPDATE_OK');
+    expect(read(path.join(state, 'phases/update.notes'))).toContain('update.stopped');
+  });
+  it('releases the launcher startup lock before the server lock after publication', () => {
+    const tail = read(path.join(repo, 'install/mac/launcher.template.sh')).split('cb_server_data server-write')[1];
+    expect(tail.indexOf('exec 3>&-')).toBeLessThan(tail.indexOf('exec 6>&-'));
   });
   it('starts update through the Mac worker launcher', async () => {
     env.CAMPAIGN_BOARD_LAUNCHCTL = path.join(repo, 'tests/install/fixtures/fake-launchctl.sh');
@@ -152,8 +512,11 @@ describe.skipIf(process.platform !== 'darwin')('Mac release update', () => {
     const notes = read(path.join(state, 'phases/update.notes')); expect(notes).toContain('update.changes count=1'); expect(notes).not.toMatch(/private/);
     expect(git('tag')).toBe('');
   });
-  it('preserves untracked files', () => {
-    write(path.join(root, 'buyer notes'), 'keep'); result(run(), 'UPDATE_OK'); expect(read(path.join(root, 'buyer notes'))).toBe('keep');
+  it('preserves untracked files while refusing to verify the checkout', () => {
+    write(path.join(root, 'buyer notes'), 'keep'); result(run(), 'UPDATE_ROLLBACK_INCOMPLETE', 20);
+    expect(read(path.join(root, 'buyer notes'))).toBe('keep');
+    expect(git('rev-parse', 'HEAD')).toBe(initial);
+    expect(fs.existsSync(path.join(state, 'update.pending-pin'))).toBe(true);
   });
   it.each(['https://example.com/owner/repo', 'https://github.com/owner/repo/extra', 'https://github.com@evil.test/owner/repo', 'git@github.com:owner/repo', 'https://github.com/owner/repo?x=1', 'https://github@com/owner/repo', 'https://github/com/owner/repo', 'https://githubXcom/owner/repo', 'https://github.com/owner/.', 'https://github.com/owner/..'])('rejects origin %s before fetching', origin => {
     const capture = path.join(base, 'fetch-ran');
@@ -190,7 +553,8 @@ describe.skipIf(process.platform !== 'darwin')('Mac release update', () => {
     write(path.join(home, '.gitconfig'), '[url "file:///wrong"]\n\tinsteadOf = file://\n');
     write(path.join(state, 'env'), 'export SSL_CERT_FILE=' + quote(path.join(base, 'ca.pem')) + '\nexport CURL_CA_BUNDLE=' + quote(path.join(base, 'ca.pem')) + '\n');
     env.GIT_DIR = '/wrong'; env.GIT_CONFIG_COUNT = '1'; env.GIT_CONFIG_KEY_0 = 'core.hooksPath'; env.GIT_CONFIG_VALUE_0 = '/wrong'; env.GIT_SSL_NO_VERIFY = '1'; env.PRIVATE_TOKEN = 'secret';
-    fakeGit('/usr/bin/env > ' + quote(capture) + '\nprintf "%s\\n" "$@" >> ' + quote(capture + '-args') + '\nexec /usr/bin/git "$@"');
+    // Capture the network fetch, not the later bootstrap's isolated read-only Git calls.
+    fakeGit('for arg in "$@"; do if [ "$arg" = fetch ]; then /usr/bin/env > ' + quote(capture) + '; fi; done\nprintf "%s\\n" "$@" >> ' + quote(capture + '-args') + '\nexec /usr/bin/git "$@"');
     result(run(), 'UPDATE_OK'); expect(fs.existsSync(sentinel)).toBe(false);
     const clean = read(capture); expect(clean).toContain('HOME=' + home); expect(clean).toContain('SSL_CERT_FILE=' + path.join(base, 'ca.pem'));
     expect(clean).not.toMatch(/PRIVATE_TOKEN|GIT_SSL_NO_VERIFY|GIT_CONFIG_COUNT|GIT_DIR=/);
@@ -201,6 +565,22 @@ describe.skipIf(process.platform !== 'darwin')('Mac release update', () => {
   it('does not execute a fetched hook enabled by local configuration', () => {
     git('config', 'core.hooksPath', '.hooks'); result(run(), 'UPDATE_GIT_CONFIG', 10);
     expect(fs.existsSync(path.join(home, 'hook-ran'))).toBe(false);
+  });
+  it.each(['content', 'mode', 'hidden content'])('retains both pins and the journal after checkout partially writes %s before failing', kind => {
+    const marker = path.join(base, 'failed');
+    if (kind === 'mode') git('config', 'core.filemode', 'false');
+    if (kind === 'hidden content') git('update-index', '--assume-unchanged', 'payload');
+    const mutation = kind === 'mode' ? '/bin/chmod 700 ' : 'printf partial > ';
+    fakeGit('if [[ "$*" == *"checkout --detach"* ]] && [ ! -e ' + quote(marker) + ' ]; then\n ' +
+      mutation + quote(path.join(root, 'payload')) + '\n /usr/bin/touch ' + quote(marker) + '\n exit 1\nfi\nexec /usr/bin/git "$@"');
+    const r = run();
+    result(r, 'UPDATE_ROLLBACK_INCOMPLETE', 20);
+    expect(r.stdout).toContain('צריך לעצור ולפנות לתמיכה');
+    expect(git('rev-parse', 'HEAD')).toBe(initial);
+    const saved = read(path.join(state, 'INSTALL-WITH-CLAUDE.md'));
+    expect(saved).toContain(`sha: ${initial}\n`);
+    expect(saved).toContain(`pending-sha: ${latest}\n`);
+    expect(fs.existsSync(path.join(state, 'update.pending-pin'))).toBe(true);
   });
   it('rolls back a partially completed checkout', () => {
     const marker = path.join(base, 'failed');
@@ -366,10 +746,28 @@ describe.skipIf(process.platform !== 'darwin')('Mac release update', () => {
     git('--git-dir=' + remote, 'tag', tag, 'v9.9.9');
     result(run(), 'UPDATE_OK'); expect(git('rev-parse', 'HEAD')).toBe(latest);
   });
+  it('refuses a divergent higher release from tagged S before stopping the board or writing a journal', async () => {
+    git('checkout', '--orphan', 'divergent');
+    write(path.join(root, 'payload'), 'divergent');
+    git('add', '.'); git('commit', '-m', 'divergent release');
+    git('push', 'origin', 'HEAD:refs/tags/mac-v2.0.0');
+    git('checkout', '--detach', initial);
+    const child = await server(), record = read(path.join(state, 'server.json'));
+    const saved = read(path.join(state, 'INSTALL-WITH-CLAUDE.md'));
+    const r = await runAsync();
+    result(r, 'UPDATE_NOT_DESCENDANT', 10);
+    expect(r.stdout).toContain('העדכון אינו זמין מהגרסה הזאת');
+    expect(() => process.kill(child.pid!, 0)).not.toThrow();
+    expect(read(path.join(state, 'server.json'))).toBe(record);
+    expect(fs.existsSync(path.join(state, 'server.lock'))).toBe(false);
+    expect(fs.existsSync(path.join(state, 'update.pending-pin'))).toBe(false);
+    expect(read(path.join(state, 'INSTALL-WITH-CLAUDE.md'))).toBe(saved);
+    expect(git('rev-parse', 'HEAD')).toBe(initial);
+  });
   it('does not downgrade an untagged commit ahead of the latest release', () => {
     git('checkout', '--detach', latest); write(path.join(root, 'payload'), 'hotfix');
     git('add', 'payload'); git('commit', '-m', 'hotfix'); const before = git('rev-parse', 'HEAD');
-    result(run(), 'UPDATE_CURRENT'); expect(git('rev-parse', 'HEAD')).toBe(before);
+    result(run(), 'UPDATE_NOT_DESCENDANT', 10); expect(git('rev-parse', 'HEAD')).toBe(before);
     expect(read(path.join(root, 'payload'))).toBe('hotfix');
   });
   it.each(['current', 'fetch', 'changes'])('leaves the board running on %s without taking its lock', async condition => {
@@ -439,7 +837,7 @@ describe.skipIf(process.platform !== 'darwin')('Mac release update', () => {
   it('logs when rollback does not restore the previous HEAD', () => {
     const marker = path.join(base, 'checked-out');
     fakeGit('if [[ "$*" == *"checkout --detach"* ]]; then\n [ ! -e ' + quote(marker) + ' ] || exit 1\n /usr/bin/git "$@" || exit $?\n /usr/bin/touch ' + quote(marker) + '\n exit 1\nfi\nexec /usr/bin/git "$@"');
-    result(run(), 'UPDATE_CHECKOUT_FAILED', 20); expect(git('rev-parse', 'HEAD')).toBe(latest);
+    result(run(), 'UPDATE_ROLLBACK_INCOMPLETE', 20); expect(git('rev-parse', 'HEAD')).toBe(latest);
     expect(read(path.join(state, 'logs/update-git.log'))).toContain('rollback failed');
     expect(fs.existsSync(path.join(state, 'install-state.json'))).toBe(false);
   });

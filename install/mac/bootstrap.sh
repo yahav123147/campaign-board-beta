@@ -9,7 +9,7 @@ exec 2>/dev/null
 
 # Generated catalog messages and check hash are refreshed by build-mac-entry.mjs.
 CB_CHECK_SHA256='9b3c0e7afcefc080ea958c13c93ee715eb41ff161aa3d15c5e5b5c5d8f6394da'
-CB_INSTALL_SHA256='dd6546eb6cb3bb9f7a788bcd32125692ede4f05550e437c4218c2cd2e53ca932'
+CB_INSTALL_SHA256='1823c3e1cfc054a7c6651b177793844898c127ae2cd4a7ad9ccea994f6997db4'
 M_BOOTSTRAP_ARGUMENTS='פרטי ההתקנה אינם תקינים. צריך להדביק שוב את משפט ההתקנה המקורי.' # install.mac.BOOTSTRAP_ARGUMENTS
 M_RUN_AS_ROOT='צריך להפעיל את ההתקנה מתוך החשבון הרגיל שלך במחשב.' # install.mac.RUN_AS_ROOT
 M_PROTOCOL_ERROR='השלב לא הושלם. צריך לנסות שוב.' # install.mac.PROTOCOL_ERROR
@@ -79,13 +79,25 @@ cb_limits() {
     return 0
 }
 
-case "${3-}" in prepare|check|save-instructions|clt|wait-clt|clone) cb_command=$3 ;; esac
+case "${3-}" in prepare|check|save-instructions|save-instructions-local|clt|wait-clt|clone) cb_command=$3 ;; esac
 cb_repo_re='^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$'
 cb_sha_re='^[0-9a-f]{40}$'
-if [ "$#" -ne 3 ] || ! [[ ${1-} =~ $cb_repo_re ]] || ! [[ ${2-} =~ $cb_sha_re ]]; then cb_result fail BOOTSTRAP_ARGUMENTS; fi
-case "$3" in prepare|check|save-instructions|clt|wait-clt|clone) ;; *) cb_result fail BOOTSTRAP_ARGUMENTS ;; esac
+cb_argc=3
+[ "$cb_command" != save-instructions-local ] || cb_argc=5
+if [ "$#" -ne "$cb_argc" ] || ! [[ ${1-} =~ $cb_repo_re ]] || ! [[ ${2-} =~ $cb_sha_re ]]; then cb_result fail BOOTSTRAP_ARGUMENTS; fi
+case "$3" in prepare|check|save-instructions|save-instructions-local|clt|wait-clt|clone) ;; *) cb_result fail BOOTSTRAP_ARGUMENTS ;; esac
 cb_repo=$1 cb_sha=$2
 case "${cb_repo%%/*}:${cb_repo#*/}" in .:*|..:*|*:.|*:..) cb_result fail BOOTSTRAP_ARGUMENTS ;; esac
+cb_local_guide='' cb_local_bootstrap=''
+if [ "$cb_command" = save-instructions-local ]; then
+    cb_local_guide=$4 cb_local_bootstrap=$5
+    cb_path_valid "$4" && cb_path_valid "$5" || cb_result fail PROTOCOL_ERROR
+    cb_state=${4%/*} cb_home=${4%/*}
+    cb_pin_folder_re='^\.update-pin\.[A-Za-z0-9]{8}$'
+    [[ ${cb_state##*/} =~ $cb_pin_folder_re ]] && [ "${4##*/}" = guide.md ] &&
+        [ "$5" = "$cb_state/bootstrap.sh" ] || cb_result fail PROTOCOL_ERROR
+    [ "$EUID" -ne 0 ] || cb_result fail RUN_AS_ROOT
+else
 cb_id=$(cb_tool ID /usr/bin/id) || cb_result fail PROTOCOL_ERROR
 cb_uid=$(cb_bound 5 "$cb_id" -u) || cb_result fail PROTOCOL_ERROR
 if [ "$EUID" -eq 0 ] || [ "$cb_uid" = 0 ]; then cb_result fail RUN_AS_ROOT; fi
@@ -109,6 +121,7 @@ cb_state="$cb_home/.campaign-board"
     exit 2 unless S_ISDIR($st[2]) && $st[4] == $<;
     chmod(0700, $fh) or exit 2;
 ' "$cb_state" || cb_result fail PROTOCOL_ERROR
+fi
 cb_marker="$cb_state/clt-requested"
 [ ! -L "$cb_marker" ] && { [ ! -e "$cb_marker" ] || { [ -f "$cb_marker" ] && [ -O "$cb_marker" ]; }; } || cb_result fail PROTOCOL_ERROR
 trap cb_cleanup EXIT
@@ -265,17 +278,40 @@ cb_download() {
     local cb_curl
     cb_curl=$(cb_tool CURL /usr/bin/curl) || return 1
     /usr/bin/env -i PATH="$PATH" HOME="$cb_home" CURL_SSL_BACKEND=secure-transport \
-        /usr/bin/perl -MFcntl=:DEFAULT,:mode -MFile::Temp=tempfile -MDigest::SHA -e '
+        /usr/bin/perl -MFcntl=:DEFAULT,:mode -MFile::Temp=tempfile -MDigest::SHA -MIO::Handle -e '
         use strict; use warnings;
-        my ($dir, $name, $url, $hash, $curl, $bootstrap, $repo, $sha) = @ARGV;
+        my ($dir, $name, $url, $hash, $curl, $bootstrap, $repo, $sha, $local, $local_bootstrap) = @ARGV;
         umask 0077; alarm 150;
-        chdir $dir or exit 1;
+        sysopen(my $directory, $dir, O_RDONLY|O_NOFOLLOW|O_NONBLOCK) or exit 1;
+        my @ds = stat($directory);
+        exit 1 unless S_ISDIR($ds[2]) && $ds[4] == $< && ($ds[2] & 0777) == 0700;
+        chdir $directory or exit 1;
+        sub local_file {
+            my ($path) = @_;
+            exit 1 unless $path =~ m{\A\Q$dir\E/[^/]+\z};
+            sysopen(my $in, $path, O_RDONLY|O_NOFOLLOW|O_NONBLOCK) or exit 1;
+            my @st = stat($in);
+            exit 1 unless S_ISREG($st[2]) && $st[4] == $< && $st[3] == 1 && $st[7] <= 1048576;
+            return $in;
+        }
         sub safe {
             my @st = lstat $name;
             return !@st || (S_ISREG($st[2]) && $st[4] == $< && $st[3] == 1);
         }
         exit 1 unless safe();
         my ($out, $tmp) = tempfile(".download.XXXXXX", DIR => ".", UNLINK => 1);
+        if (length $local) {
+            my $in = local_file($local);
+            my $running = local_file($local_bootstrap);
+            # The caller executes these exact verified-object bytes.
+            sysopen(my $executing, $bootstrap, O_RDONLY|O_NOFOLLOW|O_NONBLOCK) or exit 1;
+            my @running = stat($running); my @executing = stat($executing);
+            exit 1 unless $running[0] == $executing[0] && $running[1] == $executing[1];
+            close $executing or exit 1;
+            local $/; my $body = <$in>;
+            print $out $body or exit 1;
+            close $in or exit 1; close $running or exit 1;
+        } else {
         my $pid = fork(); defined $pid or exit 1;
         if (!$pid) {
             open STDOUT, ">&", $out or exit 1;
@@ -284,15 +320,18 @@ cb_download() {
             exit 1;
         }
         waitpid($pid, 0); exit 1 unless $? == 0;
+        }
         exit 1 if -s $out > 1048576;
         seek($out, 0, 0) or exit 1;
-        if ($name eq "INSTALL-WITH-CLAUDE.md") {
+        if ($name eq "INSTALL-WITH-CLAUDE.md" || length $local) {
             local $/; my $body = <$out>;
             my $start = "<!-- BEGIN MAC ENTRY SHA256 -->", my $end = "<!-- END MAC ENTRY SHA256 -->";
             exit 1 unless (() = $body =~ /\Q$start\E/g) == 1 && (() = $body =~ /\Q$end\E/g) == 1;
             exit 1 unless $body =~ /\Q$start\E\n```text\n([a-f0-9]{64})  install\/mac\/bootstrap.sh\n```\n\Q$end\E/;
             my $pinned = $1;
-            open my $running, "<", $bootstrap or exit 1;
+            my $running;
+            if (length $local) { $running = local_file($local_bootstrap); }
+            else { open $running, "<", $bootstrap or exit 1; }
             exit 1 unless Digest::SHA->new(256)->addfile($running)->hexdigest eq $pinned;
             close $running or exit 1;
             my $normalized = $body;
@@ -304,16 +343,22 @@ cb_download() {
             truncate($out, 0) or exit 1;
             print $out $body or exit 1;
         } else { exit 1 unless Digest::SHA->new(256)->addfile($out)->hexdigest eq $hash; }
+        $out->flush or exit 1; $out->sync or exit 1;
         close $out or exit 1;
         exit 1 unless safe();
         rename($tmp, $name) or exit 1;
-    ' "$cb_state" "$1" "https://raw.githubusercontent.com/$cb_repo/$cb_sha/$2" "$3" "$cb_curl" "$cb_bootstrap_path" "$cb_repo" "$cb_sha"
+        # Directory sync is not supported on every filesystem.
+        $directory->sync;
+    ' "$cb_state" "$1" "https://raw.githubusercontent.com/$cb_repo/$cb_sha/$2" "$3" "$cb_curl" "$cb_bootstrap_path" "$cb_repo" "$cb_sha" "$cb_local_guide" "$cb_local_bootstrap"
 }
 
 cb_bootstrap_path="$(CDPATH= cd -- "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/$(/usr/bin/basename -- "${BASH_SOURCE[0]}")"
 cb_limits || cb_result fail BOOTSTRAP_ARGUMENTS
 case "$cb_command" in
     prepare) cb_result ok PREPARE_OK ;;
+    save-instructions-local)
+        cb_bound 160 cb_download saved.md unused "$CB_INSTALL_SHA256" || cb_result fail DOWNLOAD_FAILED
+        cb_result ok INSTRUCTIONS_SAVED ;;
     save-instructions)
         cb_bound 160 cb_download INSTALL-WITH-CLAUDE.md INSTALL-WITH-CLAUDE.md "$CB_INSTALL_SHA256" || cb_result fail DOWNLOAD_FAILED
         cb_result ok INSTRUCTIONS_SAVED ;;

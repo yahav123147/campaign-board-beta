@@ -539,16 +539,16 @@ sub main {
         # are eligible, with regular-file, owner and single-link checks repeated
         # at removal. Unknown names belong to the buyer. Ownership records and
         # the saved verification files go last so partial runs can be retried.
-        for my $file (glob_quoted($state,qr/\A\.(?:download|clt|env|login|doctor|launcher|launchers|marker|install-state|ops)\.[A-Za-z0-9_]{6}\z/)) {
+        for my $file (glob_quoted($state,qr/\A\.(?:download|clt|env|login|doctor|launcher|launchers|marker|install-state|ops|pin)\.[A-Za-z0-9_]{6}\z/)) {
             $add->('temporary','state',$file,'file',sub {$_[1][3] == 1},1);
         }
-        for my $file (glob_quoted($state,qr/\A\.inspection\.[A-Za-z0-9_]{6}\z/)) {
+        for my $file (glob_quoted($state,qr/\A(?:\.inspection\.[A-Za-z0-9_]{6}|\.update-pin\.[A-Za-z0-9]{8})\z/)) {
             $add->('inspection','state',$file,'dir',undef,1);
         }
         for my $name (qw(tools cache logs phases launchd support ca inbox env
             answers.json clt-requested login.command launcher.path check-mac.sh
             env.lock install-state.lock server.json server.lock starting.lock update-start.lock
-            maintenance.lock install-state.json INSTALL-WITH-CLAUDE.md checkout-verified
+            maintenance.lock install-state.json update.pending-pin INSTALL-WITH-CLAUDE.md checkout-verified
             browser-cache.json launchers.sha256)) {
             my $file="$state/$name";
             my $kind=(-d $file && !-l $file)?'dir':'file';

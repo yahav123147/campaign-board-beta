@@ -82,9 +82,10 @@ trap 'exit 20' HUP INT TERM
 cb_owned_server=$cb_server
 cb_owned_started=$(cb_proc_started "$cb_server") || exit 20
 cb_server_data server-write "$cb_state/server.json" "$cb_server" "$cb_owned_started" "$PORT" "$cb_board_root" || exit 20
+exec 3>&-
 exec 6>&-
 cb_server_lock_held=no
-exec 3>&- 4>&- 5>&-
+exec 4>&- 5>&-
 "$cb_caffeinate" -i -w "$cb_server" & cb_awake=$!
 cb_deadline=$((SECONDS + cb_http_seconds))
 cb_ready=no

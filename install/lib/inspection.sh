@@ -48,7 +48,7 @@ cb_inspection_root() {
             fi
         done
         cb_args[${#cb_args[@]}]=-c; cb_args[${#cb_args[@]}]="$cb_root"
-        cb_mac_native_bound 15 "$cb_security" verify-cert "${cb_args[@]}" >/dev/null 2>&1 || continue
+        cb_mac_native_bound 15 "$cb_security" verify-cert ${cb_args[@]+"${cb_args[@]}"} >/dev/null 2>&1 || continue
         if [ ! -f "$cb_work/selected.$cb_fp" ]; then
             /bin/cat "$cb_root" >> "$cb_work/inspection.pem" || return 2
             : > "$cb_work/selected.$cb_fp" || return 2

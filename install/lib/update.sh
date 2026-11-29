@@ -3,7 +3,7 @@ source "$cb_board_root/install/mac/ops.sh" || return 2
 source "$cb_board_root/install/lib/install-state.sh" || return 2
 
 cb_update_git() {
-    cb_mac_native_bound 300 /usr/bin/env -i "${cb_update_env[@]}" "$cb_git" \
+    cb_mac_native_bound 300 /usr/bin/env -i ${cb_update_env[@]+"${cb_update_env[@]}"} "$cb_git" \
         --no-optional-locks --no-replace-objects -C "$cb_board_root" \
         -c core.hooksPath=/dev/null -c protocol.allow=never \
         -c core.fsmonitor=false -c core.askPass= \
@@ -13,7 +13,7 @@ cb_update_git() {
         -c protocol.https.allow=always -c credential.helper= \
         -c fetch.fsckObjects=true -c http.followRedirects=false \
         -c fetch.recurseSubmodules=false -c submodule.recurse=false \
-        "${cb_update_transport[@]}" "$@" 3>&- 4>&- 5>&- 6>&-
+        ${cb_update_transport[@]+"${cb_update_transport[@]}"} "$@" 3>&- 4>&- 5>&- 6>&-
 }
 
 # Inspect both scopes without following includes before worktree or network
@@ -66,7 +66,7 @@ cb_update_idle() {
     cb_ops_result() {
         case "$2" in
             STOP_NOT_RUNNING) return 0 ;;
-            STOP_OK) cb_note update.stopped ;;
+            STOP_OK) cb_update_stopped=yes; cb_note update.stopped ;;
             STOP_RUN_ACTIVE) cb_mac_result update need-user UPDATE_RUN_ACTIVE ;;
             STOP_BUSY|STOP_PORT_BUSY) cb_mac_result update fail UPDATE_STOP_FAILED ;;
             *) return 2 ;;
@@ -76,8 +76,70 @@ cb_update_idle() {
     cb_stop
 }
 
+# Keep this helper in memory: checkout may replace its on-disk source.
+cb_update_pin() { /usr/bin/perl -e "$cb_update_pin_source" -- "$1" "$cb_state" "${@:2}"; }
+cb_update_pause() {
+    [ "${CAMPAIGN_BOARD_TEST-}" = 1 ] && [ "${CAMPAIGN_BOARD_UPDATE_POINT-}" = "$1" ] || return 0
+    local cb_hook=${CAMPAIGN_BOARD_UPDATE_PAUSE-} cb_until=$((SECONDS + 60))
+    [ -n "$cb_hook" ] || return 0
+    : > "$cb_hook.ready" || return 2
+    while [ ! -f "$cb_hook.resume" ]; do
+        [ "$SECONDS" -lt "$cb_until" ] || return 2
+        /bin/sleep 0.02
+    done
+}
+cb_update_stage_pin() {
+    local cb_coordinates cb_pin_env=()
+    cb_coordinates=$(cb_update_pin repo) || return 1
+    cb_pin_repo=${cb_coordinates%%$'\n'*}
+    cb_pin_dir=$(/usr/bin/mktemp -d "$cb_state/.update-pin.XXXXXXXX") || return 1
+    cb_update_git show "$cb_target:INSTALL-WITH-CLAUDE.md" > "$cb_pin_dir/guide.md" &&
+        cb_update_git show "$cb_target:install/mac/bootstrap.sh" > "$cb_pin_dir/bootstrap.sh" || return 1
+    if [ "${CAMPAIGN_BOARD_TEST-}" = 1 ]; then
+        cb_pin_env=(CAMPAIGN_BOARD_TEST=1)
+    fi
+    # Local mode needs no account queries, tools, network or inherited environment.
+    /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin ${cb_pin_env[@]+"${cb_pin_env[@]}"} \
+        /bin/bash "$cb_pin_dir/bootstrap.sh" "$cb_pin_repo" "$cb_target" save-instructions-local \
+        "$cb_pin_dir/guide.md" "$cb_pin_dir/bootstrap.sh" >/dev/null 3>&- 4>&- 5>&- 6>&-
+}
+
+# Run the exact bootstrap a resumed conversation would verify and execute.
+# The caller supplies freshly staged commit bytes, never a checkout executable.
+cb_update_verify() {
+    local cb_expected=$1 cb_bootstrap=$2 cb_repo cb_output cb_name cb_verify_env=()
+    cb_repo=$(cb_update_pin verify-bootstrap "$cb_expected" "$cb_bootstrap") || return 1
+    [ "$cb_board_root" = "$cb_account_home/campaign-board" ] && [ -d "$cb_board_root" ] &&
+        [ ! -L "$cb_board_root" ] || return 1
+    if [ "${CAMPAIGN_BOARD_TEST-}" = 1 ]; then
+        cb_verify_env=(CAMPAIGN_BOARD_TEST=1)
+        for cb_name in CAMPAIGN_BOARD_DSCL CAMPAIGN_BOARD_ID CAMPAIGN_BOARD_XCODE_SELECT CAMPAIGN_BOARD_GIT CAMPAIGN_BOARD_VERIFY_SECONDS; do
+            [ "${!cb_name+x}" != x ] || cb_verify_env[${#cb_verify_env[@]}]="$cb_name=${!cb_name}"
+        done
+    fi
+    cb_output=$(/usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin ${cb_verify_env[@]+"${cb_verify_env[@]}"} \
+        /bin/bash "$cb_bootstrap" "$cb_repo" "$cb_expected" clone 3>&- 4>&- 5>&- 6>&-) || return 1
+    # Require exactly one protocol line, in final position, with no extra fields.
+    printf '%s\n' "$cb_output" | /usr/bin/perl -e '
+        local $/; my $out = <STDIN>;
+        exit 1 unless (() = $out =~ /^\@\@board[^\n]*$/mg) == 1;
+        exit($out =~ /(?:\A|\n)\@\@board step=bootstrap-clone status=skip code=CLONE_PRESENT\n\z/ ? 0 : 1);
+    '
+}
+
+cb_update_verify_previous() {
+    local cb_previous_dir cb_verify_rc=1
+    cb_previous_dir=$(/usr/bin/mktemp -d "$cb_state/.update-pin.XXXXXXXX") || return 1
+    if cb_update_git show "$cb_previous:install/mac/bootstrap.sh" > "$cb_previous_dir/bootstrap.sh"; then
+        cb_update_verify "$cb_previous" "$cb_previous_dir/bootstrap.sh"; cb_verify_rc=$?
+    fi
+    /bin/rm -rf -- "$cb_previous_dir"
+    return "$cb_verify_rc"
+}
+
 cb_update_main() {
     local LC_ALL=C
+    local cb_pin_dir='' cb_pin_repo cb_pending='' cb_pin_failure=UPDATE_CHECKOUT_FAILED cb_update_stopped=no cb_update_recorded=no
     local cb_origin cb_effective cb_top cb_previous cb_changes cb_count cb_tags cb_current cb_latest cb_target cb_after cb_repo cb_file cb_step_name cb_rc cb_rollback
     local cb_origin_re='^https://github\.com/[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}(\.git)?$'
     # Keep the startup reservation separate from phase worker liveness locks.
@@ -107,7 +169,29 @@ cb_update_main() {
         cb_mac_result update fail UPDATE_NOT_A_RELEASE; return $?
     }
     cb_previous=$(cb_update_git rev-parse --verify HEAD) || return 2
+    if [ -e "$cb_state/update.pending-pin" ] || [ -L "$cb_state/update.pending-pin" ]; then
+        cb_pending=$(cb_update_pin read) || { cb_mac_result update fail UPDATE_PIN_FAILED; return $?; }
+        local cb_pending_lines=()
+        while IFS= read -r cb_file; do cb_pending_lines[${#cb_pending_lines[@]}]=$cb_file; done <<< "$cb_pending"
+        cb_target=${cb_pending_lines[1]} cb_latest=${cb_pending_lines[2]}
+        cb_pin_dir="$cb_state/${cb_pending_lines[3]}"
+        [ "$cb_previous" = "${cb_pending_lines[0]}" ] || [ "$cb_previous" = "$cb_target" ] || {
+            cb_mac_result update fail UPDATE_PIN_FAILED; return $?
+        }
+        if [ "$cb_previous" = "$cb_target" ] && cb_update_pin recorded "$cb_board_root" "$cb_target"; then
+            cb_update_recorded=yes
+        fi
+        cb_previous=${cb_pending_lines[0]}
+        # State alone cannot authorize a release or a downgrade.
+        cb_after=$(cb_update_git rev-parse --verify "refs/campaign-board/release/$cb_latest^{commit}") &&
+            [ "$cb_after" = "$cb_target" ] &&
+            cb_update_git merge-base --is-ancestor "$cb_previous" "$cb_target" || {
+                cb_mac_result update fail UPDATE_PIN_FAILED; return $?
+            }
+        if [ "${cb_pending_lines[4]}" = yes ]; then cb_update_stopped=yes; cb_note update.stopped || return 2; fi
+    fi
     cb_update_clean || return $?
+    if [ -z "$cb_pending" ]; then
     if ! cb_update_git fetch --no-tags --prune --refmap= origin '+refs/tags/mac-v*:refs/campaign-board/release/mac-v*'; then
         cb_mac_result update fail UPDATE_FETCH_FAILED; return $?
     fi
@@ -121,11 +205,9 @@ cb_update_main() {
         cb_mac_result update skip UPDATE_CURRENT; return $?
     fi
     cb_target=$(cb_update_git rev-parse --verify "refs/campaign-board/release/$cb_latest^{commit}") || return 2
-    if [ -z "$cb_current" ]; then
-        cb_update_git merge-base --is-ancestor HEAD "$cb_target"; cb_rc=$?
-        # A hotfix or divergent checkout must never be moved backwards.
-        if [ "$cb_rc" -eq 1 ]; then cb_mac_result update skip UPDATE_CURRENT; return $?; fi
-        [ "$cb_rc" -eq 0 ] || return 2
+    cb_update_git merge-base --is-ancestor HEAD "$cb_target"; cb_rc=$?
+    if [ "$cb_rc" -eq 1 ]; then cb_mac_result update need-user UPDATE_NOT_DESCENDANT; return $?; fi
+    [ "$cb_rc" -eq 0 ] || return 2
     fi
     # No new step can start while the exclusive startup reservation is held.
     # Existing workers remain visible through their own phase locks.
@@ -147,25 +229,72 @@ cb_update_main() {
     if [ "$cb_rc" -eq 30 ]; then cb_mac_result update need-user UPDATE_BUSY; return $?; fi
     [ "$cb_rc" -eq 0 ] || return 2
     cb_update_clean || return $?
-    if cb_update_git checkout --detach --no-overwrite-ignore "$cb_target" &&
-        cb_after=$(cb_update_git rev-parse --verify HEAD) && [ "$cb_after" = "$cb_target" ] &&
-        cb_changes=$(cb_update_git status --porcelain --untracked-files=no) && [ -z "$cb_changes" ]; then
-        # An update deliberately crosses the worker's initial release identity.
-        # Record only after verification; ordinary stored-result reconciliation
-        # remains guarded by the old attempt identity and cannot replay it.
-        if cb_record_attempt='' cb_install_record update; then
-            cb_note update.version "name=$cb_latest" && cb_note update.next || return 2
-            cb_mac_result update ok UPDATE_OK; return $?
+    if [ -z "$cb_pending" ]; then
+        if ! cb_update_stage_pin; then
+            [ -z "$cb_pin_dir" ] || /bin/rm -rf -- "$cb_pin_dir"
+            cb_mac_result update fail UPDATE_PIN_FAILED; return $?
+        fi
+        if ! cb_update_pin prepare "${cb_pin_dir##*/}" "$cb_previous" "$cb_target" "$cb_latest" "$cb_update_stopped"; then
+            # If publication reached the journal, retain it for verified recovery.
+            [ -f "$cb_state/update.pending-pin" ] || /bin/rm -rf -- "$cb_pin_dir"
+            cb_mac_result update fail UPDATE_PIN_FAILED; return $?
         fi
     fi
+    cb_update_pause before-recovery-guide || return 2
+    # A journal may precede its guide, or survive restoration of the S guide.
+    # Republish its validated two-pin copy before every checkout using it.
+    if [ "$cb_update_recorded" != yes ]; then
+        cb_update_pin recover || { cb_mac_result update fail UPDATE_PIN_FAILED; return $?; }
+    fi
+    cb_update_pause before-checkout || return 2
+    if [ "$cb_update_recorded" = yes ] || cb_update_git checkout --detach --no-overwrite-ignore "$cb_target"; then
+        # Re-read T through hardened Git after checkout, including
+        # on recovery. Never run a working-tree bootstrap or a previously staged executable.
+        local cb_original_pin_dir=$cb_pin_dir
+        if cb_update_stage_pin && /usr/bin/cmp -s "$cb_pin_dir/saved.md" "$cb_original_pin_dir/saved.md"; then
+            if cb_update_verify "$cb_target" "$cb_pin_dir/bootstrap.sh"; then
+                /bin/rm -rf -- "$cb_pin_dir"
+                cb_pin_dir=$cb_original_pin_dir
+                cb_update_pause before-publish || return 2
+                if cb_update_pin publish; then
+                    cb_update_pause after-publish || return 2
+                    if cb_record_attempt='' cb_install_record update; then
+                        cb_update_pause after-record || return 2
+                        cb_update_pin clear || printf 'journal cleanup failed after successful release recording\n' >&2
+                        cb_note update.version "name=$cb_latest" && cb_note update.next || return 2
+                        cb_mac_result update ok UPDATE_OK; return $?
+                    fi
+                else
+                    cb_pin_failure=UPDATE_PIN_FAILED
+                fi
+            fi
+        else
+            cb_pin_failure=UPDATE_PIN_FAILED
+        fi
+        [ "$cb_pin_dir" = "$cb_original_pin_dir" ] || /bin/rm -rf -- "$cb_pin_dir"
+        cb_pin_dir=$cb_original_pin_dir
+    fi
+    if [ "$cb_update_recorded" = yes ]; then
+        cb_mac_result update fail "$cb_pin_failure"; return $?
+    fi
+    # Publication may already have replaced the two-pin guide with T alone.
+    # Never move HEAD back to S until recovery instructions are safely published.
+    cb_update_pin recover || { cb_mac_result update fail UPDATE_PIN_FAILED; return $?; }
+    cb_update_pause before-rollback || return 2
     cb_update_git checkout --detach --no-overwrite-ignore "$cb_previous"; cb_rollback=$?
     cb_after=$(cb_update_git rev-parse --verify HEAD) || cb_after=unknown
-    if [ "$cb_rollback" -eq 0 ] && [ "$cb_after" = "$cb_previous" ]; then
+    if [ "$cb_rollback" -eq 0 ] && cb_update_verify_previous; then
+        cb_update_pause after-rollback-checkout || return 2
+        cb_update_pin rollback || { cb_mac_result update fail UPDATE_PIN_FAILED; return $?; }
+        cb_update_pause after-rollback || return 2
+        cb_update_pin clear || { cb_mac_result update fail UPDATE_PIN_FAILED; return $?; }
         printf 'rollback verified: HEAD=%s\n' "$cb_after" >&2
     else
         printf 'rollback failed: checkout=%s expected=%s HEAD=%s\n' "$cb_rollback" "$cb_previous" "$cb_after" >&2
+        cb_mac_result update fail UPDATE_ROLLBACK_INCOMPLETE; return $?
     fi
-    cb_mac_result update fail UPDATE_CHECKOUT_FAILED
+    if [ "$cb_pin_failure" = UPDATE_PIN_FAILED ]; then cb_mac_result update fail UPDATE_PIN_FAILED;
+    else cb_mac_result update fail UPDATE_CHECKOUT_FAILED; fi
 }
 
 cb_update_clean() {
@@ -180,6 +309,8 @@ cb_update_clean() {
 
 cb_update_run() (
     umask 077
+    local cb_update_pin_source
+    cb_update_pin_source=$(/bin/cat "$cb_board_root/install/lib/update-pin.pl") || return 2
     local cb_state cb_account_home cb_git cb_name cb_rc cb_log
     local cb_update_env=() cb_update_transport=(-c protocol.file.allow=never)
     local cb_tools cb_node_dir cb_node_version cb_node_platform cb_uv_target

@@ -24,7 +24,7 @@ cb_finish_init() {
     done
 }
 
-cb_finish_node() { /usr/bin/env -i "${cb_env[@]}" "$cb_node_dir/bin/node" "$@"; }
+cb_finish_node() { /usr/bin/env -i ${cb_env[@]+"${cb_env[@]}"} "$cb_node_dir/bin/node" "$@"; }
 
 cb_finish_claude_valid() {
     cb_claude_valid_path "${CAMPAIGN_COUNCIL_CLAUDE_BIN-}" || return 2
@@ -46,7 +46,7 @@ cb_finish_claude_env() {
         my @info = stat($lock); exit 2 unless -f _ && $info[4] == $< && $info[3] == 1;
         alarm 30; flock($lock, LOCK_EX) or exit 2; alarm 0;
         system @ARGV; exit($? == 0 ? 0 : 2);
-    ' "$cb_board_root/.campaign-board-configure.lock" /usr/bin/env -i "${cb_env[@]}" "$cb_node_dir/bin/node" "$cb_helper" claude-env "$cb_board_root/.env.local" "$CAMPAIGN_COUNCIL_CLAUDE_BIN"
+    ' "$cb_board_root/.campaign-board-configure.lock" /usr/bin/env -i ${cb_env[@]+"${cb_env[@]}"} "$cb_node_dir/bin/node" "$cb_helper" claude-env "$cb_board_root/.env.local" "$CAMPAIGN_COUNCIL_CLAUDE_BIN"
 }
 
 cb_configure_result() {
@@ -108,7 +108,7 @@ cb_doctor_body() {
     cb_port=$(cb_finish_node "$cb_helper" port) || return 2
     cb_preview=$(cb_finish_node "$cb_helper" preview "$cb_board_root/.env.local") || return 2
     [[ $cb_port =~ ^431[0-9]$ ]] && [[ $cb_preview =~ ^[0-9]{4,5}$ ]] || return 2
-    /usr/bin/env -i "${cb_env[@]}" PORT="$cb_port" PREVIEW_PORT="$cb_preview" "$cb_node_dir/bin/node" "$cb_board_root/scripts/doctor.mjs" --json > "$cb_doctor_file" 2>/dev/null; cb_rc=$?
+    /usr/bin/env -i ${cb_env[@]+"${cb_env[@]}"} PORT="$cb_port" PREVIEW_PORT="$cb_preview" "$cb_node_dir/bin/node" "$cb_board_root/scripts/doctor.mjs" --json > "$cb_doctor_file" 2>/dev/null; cb_rc=$?
     if [ "$cb_node_platform" = linux-x64 ]; then
         /bin/cat "$cb_doctor_file" >> "$cb_state/logs/doctor.log" || return 2
     fi

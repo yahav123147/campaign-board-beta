@@ -48,6 +48,7 @@ const REQUIRED_ARCHIVE_FILES = Object.freeze([
   "install/lib/ops.pl",
   "install/lib/server.sh",
   "install/lib/update.sh",
+  "install/lib/update-pin.pl",
   "install/lib/support.mjs",
   "install/mac/launcher.template.sh",
   "install/lib/worker-signals.sh",

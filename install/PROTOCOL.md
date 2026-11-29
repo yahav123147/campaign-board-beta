@@ -695,8 +695,18 @@ Docker integration tests require
 
 ## Verified Mac entry
 
+FROZEN interface between releases: `save-instructions-local <guide> <bootstrap>`
+validates the two inputs and writes `saved.md` beside the guide. S's updater runs
+T's bootstrap using this interface, so future releases must preserve it. The
+inputs must be named exactly `guide.md` and `bootstrap.sh` in an owned mode 700
+folder whose basename matches `^\.update-pin\.[A-Za-z0-9]{8}$`.
+The existing-target branch of `clone` is also frozen: `<repo> <sha> clone`
+performs read-only reuse verification and returns
+`@@board step=bootstrap-clone status=skip code=CLONE_PRESENT` only on success.
+It must never fetch, write or move the existing checkout.
+
 `install/mac/bootstrap.sh <owner/repo> <sha>` accepts `prepare`,
-`save-instructions`, `check`, `clt`, `wait-clt` and `clone`. The entry guide
+`save-instructions`, `save-instructions-local <guide> <bootstrap>`, `check`, `clt`, `wait-clt` and `clone`. The entry guide
 requires a fresh mktemp directory and shasum check-file verification before
 running bootstrap. `prepare` creates or validates an owned real state directory
 and sets mode 700, emitting only its machine line on PREPARE_OK. Failures retain
@@ -1193,6 +1203,9 @@ The server lock covers only record checks and spawn/publication. A separate
 renders `launcher.already_starting` until the recorded server answers HTTP 200,
 then opens its port and renders `launcher.already_open`. The exit trap removes only its own record and
 cleans up caffeinate. Records never authorize group signals.
+The launcher releases starting.lock (fd 3) before server.lock (fd 6) after server
+publication, so an updater cannot stop a published server while its launcher
+still holds the startup reservation.
 
 Stop removes an unchanged stale record and returns `skip/STOP_NOT_RUNNING`.
 For a live server, pinned Node parses the recorded board root's `.env.local` as data through `finish.mjs`,
@@ -1265,14 +1278,14 @@ With `--yes`, removal proceeds in this order:
    `clt-requested`, `login.command`, `launcher.path`, `env.lock`,
    `INSTALL-WITH-CLAUDE.md`, `check-mac.sh`,
    `install-state.lock`, `server.json`, `server.lock`, `starting.lock`, `update-start.lock`,
-   `maintenance.lock`, `install-state.json`, `browser-cache.json`, and
+   `maintenance.lock`, `install-state.json`, `update.pending-pin`, `browser-cache.json`, and
    `launchers.sha256`. The inventory follows the tool, browser and CLT steps,
    protocol and completion records, CA export, answer receiver, server,
    support report, verified bootstrap downloads, Claude login and launcher writers.
    Abandoned files matching
-   `\A\.(download|clt|env|login|doctor|launcher|launchers|marker|install-state|ops)\.[A-Za-z0-9_]{6}\z`
+   `\A\.(download|clt|env|login|doctor|launcher|launchers|marker|install-state|ops|pin)\.[A-Za-z0-9_]{6}\z`
    are removed only when owned, regular and single-linked, checked again at removal.
-   Owned directories matching `\A\.inspection\.[A-Za-z0-9_]{6}\z` are removed
+   Owned directories matching `\A\.inspection\.[A-Za-z0-9_]{6}\z` or `\A\.update-pin\.[A-Za-z0-9]{8}\z` are removed
    through the same directory handles, owner checks and device checks as other
    owned state directories. Unknown entries and other temporary directories are
    kept as buyer files.
@@ -1419,10 +1432,13 @@ A held reservation returns `need-user/UPDATE_BUSY` with exit 10.
    `(0|[1-9][0-9]*)`; other lanes, suffixes and leading zeros are ignored.
    Local tags and shadowing short refs cannot influence either comparison.
    No newer release returns `skip/UPDATE_CURRENT` with the board untouched.
-   Resolve the fully qualified target ref once to a commit SHA. With no current
-   release ref, require `merge-base --is-ancestor HEAD <target>`; a newer or
-   divergent untagged HEAD also returns `skip/UPDATE_CURRENT` and stays in place.
-   This skip deliberately preserves hotfixes instead of risking a downgrade.
+   Resolve the fully qualified target ref once to a commit SHA. Always require
+   `merge-base --is-ancestor HEAD <target>`, whether HEAD has a release tag or
+   not. A non-descendant target returns `need-user/UPDATE_NOT_DESCENDANT` with
+   exit 10 and a Hebrew line explaining that the update is unavailable from
+   this version and to contact support. Refuse before stopping the board or
+   creating a journal; the running board and current checkout stay untouched.
+   Recovery enforces the same ancestry rule for the journal's S and T.
 6. Probe every other phase lock, as uninstall does. A held lock returns
    `need-user/UPDATE_BUSY` before stopping the board. For other steps,
    `board.sh start` takes a nonblocking shared reservation on
@@ -1445,14 +1461,90 @@ A held reservation returns `need-user/UPDATE_BUSY` with exit 10.
    After `cb_stop` returns with the server lock held, independently open and
    probe `<state>/starting.lock` with `LOCK_EX|LOCK_NB`. A held startup lock
    means a launcher is in its doctor window and returns `need-user/UPDATE_BUSY`.
-8. Recheck tracked changes under the server lock, then check out the resolved
-   SHA detached. Verify HEAD and tracked-tree cleanliness, then atomically
-   record the release in `install-state.json`. This explicitly crosses the
-   worker's initial commit identity; old stored results retain the normal
-   identity guard. A failed checkout, verification, or release recording
-   attempts to restore the previous HEAD without forcing, verifies HEAD against
-   the previous commit, logs whether rollback succeeded, and returns
-   `fail/UPDATE_CHECKOUT_FAILED`. Failed checkout does not change install state.
+8. Recheck tracked changes under the server lock. Read T's guide and bootstrap
+   with hardened `git show T:<path>` into a fresh owned mode 700
+   `.update-pin.XXXXXXXX` folder. T's bootstrap `save-instructions-local <guide>
+   <bootstrap>` uses the same normalized guide and bootstrap byte hash checks as
+   save-instructions, without curl or network. It requires owned regular single-link
+   inputs in that private folder and writes a mode 600 `saved.md` there. The
+   repository comes from the old saved guide's block, never the origin or marker.
+   Require the old guide's "Interrupted update recovery" heading and reject
+   pending lines without a journal. Atomically record `update.pending-pin` and
+   add `pending-sha` and
+   `pending-bootstrap-sha256` to the old saved guide's own block, leaving its
+   primary sha S. Only now check out T detached and verify HEAD and cleanliness.
+   The publication gate is the published commit's own bootstrap reuse
+   verification, exactly as a resumed conversation runs it. Re-read T's two
+   objects and repeat `save-instructions-local` verification after checkout.
+   Run that freshly verified T bootstrap with `<repo> <T> clone` against the
+   real account's board folder, using `env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin`
+   and closing inherited descriptors 3 through 6. Test overrides are passed
+   only under `CAMPAIGN_BOARD_TEST=1`. Require exit zero and exactly one final
+   protocol line equal to `@@board step=bootstrap-clone status=skip code=CLONE_PRESENT`.
+   Every other result, including CLONE_FOLDER_EXISTS, CLONE_FAILED and
+   CLT_MISSING, fails verification. The existing-target branch only invokes
+   bounded `cb_clean_head` verification and emits results; it does not fetch
+   or alter the checkout. This gate is required before publication and journal
+   cleanup on both forward and rollback paths.
+   Atomically publish the prepared T guide, then record the release, clear the
+   journal, and report success. All guide writes open an owned real private state
+   directory and use mode 600 temporary files, refusing any destination except
+   an absent or owned regular single-link file. Flush and sync temporary files
+   before rename, and sync their directory where supported. Helpers are loaded
+   before checkout. A cleanup failure after successful recording is logged and
+   still reports UPDATE_OK with update.version and update.next.
+   A pin/guide failure returns `fail/UPDATE_PIN_FAILED` with a catalog line;
+   checkout or release-recording failure returns `fail/UPDATE_CHECKOUT_FAILED`.
+   Before rollback, republish the validated two-pin recovery guide. Roll back to S
+   without force. Stage S's bootstrap with hardened
+   `git show S:install/mac/bootstrap.sh` in a fresh private pin folder and
+   require its SHA-256 to equal the bootstrap hash in the old saved guide's
+   block. Run that bootstrap with `<repo> <S> clone` through the same gate.
+   Only verified bootstrap bytes and CLONE_PRESENT for S permit restoring
+   the byte-identical old saved guide and clearing
+   the journal. Release state remains unchanged on these failures. If rollback
+   checkout or verification fails, keep the two-pin recovery guide and journal,
+   log the failure, and return `fail/UPDATE_ROLLBACK_INCOMPLETE` with exit 20.
+   Its Hebrew line tells the buyer to stop and contact support without renaming
+   the folder. Never claim UPDATE_OK.
+
+   A `prepare` failure after the journal is published keeps the journal and
+   staging folder for verified recovery and leaves HEAD and the saved guide at S;
+   the next run republishes both pins before any checkout.
+
+   Crash recovery: before journal publication HEAD and the saved pin are S.
+   Between journal and recovery-guide publication they still name S; a resumed
+   update publishes both pins before checkout. After recovery-guide publication,
+   the saved primary pin is still S and its recovery coordinates permit trying
+   T then S without renaming the folder.
+   Between checkout and final publication HEAD is T and the recovery block still
+   names both pins. After publication both HEAD and the guide name T; the journal
+   may remain until release recording finishes. A rerun of start/wait update
+   processes that journal before fetching or returning UPDATE_CURRENT, verifies
+   that `refs/campaign-board/release/<tag>^{commit}` equals the journal target and
+   that S is an ancestor of T. Failure leaves HEAD and the guide unchanged and
+   returns UPDATE_PIN_FAILED. If HEAD already equals T and install-state records
+   T for this checkout, recovery preserves that completed release: keep its
+   current guide, repeat staging and T's bootstrap gate, then retry publication
+   and recording without a checkout or a two-pin publication.
+   Any later failure keeps HEAD and the guide at T, returns the corresponding
+   failure code, and leaves the journal for the next run. It never rolls back
+   a release already recorded at T. Otherwise, before every checkout using an existing journal,
+   idempotently republish its validated two-pin guide, including when interrupted
+   between journal and guide publication or after restoring S's guide but before
+   journal cleanup. Recovery verifies the checkout and target guide again,
+   publishes T, records its release, and clears the journal. The journal preserves `update.stopped` for the new attempt.
+   A new conversation follows the saved guide's Interrupted
+   update recovery section: verify the explicit pending pin with its pinned
+   bootstrap, fall back to the explicit S pin if needed, then rerun update.
+   Defer save-instructions during this recovery so neither pin is erased.
+   Bootstrap never reads the journal, install-state.json or checkout content as
+   authority for a pin. No pre-verification checkout command is permitted.
+   A kill during rollback is handled by the same two-pin recovery. A crash inside
+   git checkout itself can leave HEAD at S with tracked files partly at T. Neither
+   pin verifies in that case: the saved guide sends the buyer to support without
+   renaming the folder, and a rerun returns UPDATE_LOCAL_CHANGES. Abandoned
+   staging directories contain only installation files and are uninstall targets.
 9. Success returns `ok/UPDATE_OK` with `update.version name=<tag>` and
    `update.next`. Claude then runs `start/wait deps`, `start/wait python`,
    `start/wait browser`, and `doctor`, in that order. These existing steps use
@@ -1461,8 +1553,8 @@ A held reservation returns `need-user/UPDATE_BUSY` with exit 10.
    follow the same dependency and doctor checks; the updater has left the board
    untouched, so there is no stopped board to reopen. Configuration, origin,
    initial local-change, fetch and busy failures also leave the board untouched.
-   If a later failure reports `update.stopped`, retain that notice when
-   explaining the result and resolve the update and checks before `first-start`.
+   If a later need-user or fail result reports `update.stopped`, run doctor and
+   first-start only if doctor passes; otherwise show `update.board_closed`.
 
 Only tests with `CAMPAIGN_BOARD_TEST=1` may set
 `CAMPAIGN_BOARD_UPDATE_FILE_ORIGIN` to the exact `file:///...` origin of a local
@@ -1572,8 +1664,7 @@ If the request names the saved `~/.campaign-board/INSTALL-WITH-CLAUDE.md` or the
 original raw.githubusercontent installation sentence, or the conversation
 already follows one of those, a refused skill steps aside for that instruction,
 never the checkout copy. Other refusals ask buyers to repeat their own request
-with the saved instruction named. After a match, an update request may receive
-the no-update line and stop before verification. For other requests the skill reads only the saved
+with the saved instruction named. After a match, every request reads only the saved
 `<account home>/.campaign-board/INSTALL-WITH-CLAUDE.md`, never the checkout copy.
 The saved instruction's resume steps 0-2 verify the checkout before any board
 command or fixes read. A missing saved copy has its own message directing buyers
@@ -1582,7 +1673,7 @@ request. This Mac skill does not run on Windows.
 
 Open maps to `first-start`, stop to `stop`, diagnosis to `doctor` (which runs
 `doctor --json` internally), support to `support-bundle --reveal`, and removal to
-the instruction's explicit-consent `uninstall` flow. This release has no update
-command; the skill explains that limitation without attempting an update.
+the instruction's explicit-consent `uninstall` flow, and update to the `start/wait update` flow
+followed by the deps, python and browser steps, doctor, and first-start when `update.stopped` was reported.
 Repairs have at most two attempts per failing id, then support. The agent never
 reads the support file or buyer content.
