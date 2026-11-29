@@ -278,7 +278,7 @@ describe.skipIf(process.platform !== 'darwin')('Mac stop, support and uninstall'
   it('removes only the installer fixed state entries',()=>{
     fs.unlinkSync(node);
     for(const name of ['cache','logs','phases','launchd','support','ca','inbox'])write(path.join(state,name,'fixture'),'ours');
-    for(const name of ['answers.json','checkout-verified','clt-requested','login.command','launcher.path','env.lock','install-state.lock','starting.lock'])write(path.join(state,name),'ours');
+    for(const name of ['answers.json','checkout-verified','clt-requested','login.command','launcher.path','env.lock','install-state.lock','starting.lock','update-start.lock'])write(path.join(state,name),'ours');
     result(run('uninstall','--yes'),'UNINSTALL_OK');expect(fs.existsSync(state)).toBe(false);
   });
   it('protects aliases by directory identity and missing descendant ancestors',()=>{

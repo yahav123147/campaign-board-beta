@@ -32,7 +32,7 @@ function quote(value: string) {
   return spawnSync("/bin/bash", ["-c", 'LC_ALL=C; printf "%q" "$1"', "quote", value], { encoding: "utf8" }).stdout;
 }
 function shell(script: string, args: string[] = []) {
-  return spawnSync("/bin/bash", ["-uc", script, "test", ...args], { env: asEnv(env), cwd: base, encoding: "utf8", timeout: 28000 });
+  return spawnSync("/bin/bash", ["--norc", "-uc", script, "test", ...args], { env: asEnv(env), cwd: base, encoding: "utf8", timeout: 28000 });
 }
 function expectCode(r: ReturnType<typeof run>, code: string, status = 0) {
   expect(r.error).toBeUndefined(); expect(r.status, r.stdout + r.stderr).toBe(status);

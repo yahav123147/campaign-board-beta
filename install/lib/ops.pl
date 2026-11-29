@@ -547,7 +547,7 @@ sub main {
         }
         for my $name (qw(tools cache logs phases launchd support ca inbox env
             answers.json clt-requested login.command launcher.path check-mac.sh
-            env.lock install-state.lock server.json server.lock starting.lock
+            env.lock install-state.lock server.json server.lock starting.lock update-start.lock
             maintenance.lock install-state.json INSTALL-WITH-CLAUDE.md checkout-verified
             browser-cache.json launchers.sha256)) {
             my $file="$state/$name";

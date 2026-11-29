@@ -308,7 +308,8 @@ cb_get_current() {
     printf '%s\n' "$cb_id"
 }
 
-# Fds 7 (state writer's step lock), 8 (mutex), and 9 (worker lock) are reserved.
+# Fds 3 (Mac startup reservation), 7 (state writer's step lock), 8 (mutex),
+# and 9 (worker lock) are reserved.
 # Never unlink a lock file or explicitly LOCK_UN: descendants share fd 9.
 cb__flock_fd() {
     /usr/bin/perl -MFcntl=:flock -e '

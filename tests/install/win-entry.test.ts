@@ -580,10 +580,14 @@ function Test-Path { param($LiteralPath) $false }
 $value = @{ native = (Invoke-NativeWslCommand @('--status')); distributions = @(Get-EntryDistributions); restart = (Test-EntryRestart $null); now = Get-EntryNowUnix }
 $value | ConvertTo-Json -Depth 20 -Compress
 `);
+    // Node on Windows keeps only one of the case-variant keys SYSTEMROOT/SystemRoot, so the inherited
+    // SYSTEMROOT wins over a fixture value; expect the real system root. The fake wsl.exe hooks stay set
+    // with CAMPAIGN_BOARD_TEST=0 and must be ignored.
+    const systemRoot = process.env.SystemRoot || f.dir;
     const before = Date.now();
-    const output = await run(shell, f, harness, [], { CAMPAIGN_BOARD_TEST: "0", ENTRY_LIBRARY: path.join(root, "lib/entry.ps1"), SystemRoot: f.dir, CAMPAIGN_BOARD_NOW_OFFSET_S: "10000000" });
+    const output = await run(shell, f, harness, [], { CAMPAIGN_BOARD_TEST: "0", ENTRY_LIBRARY: path.join(root, "lib/entry.ps1"), SystemRoot: systemRoot, CAMPAIGN_BOARD_NOW_OFFSET_S: "10000000" });
     expect(output.code).toBe(0); const value = JSON.parse(output.stdout);
-    expect(value.native.File.replaceAll("\\", "/")).toBe(`${f.dir.replaceAll("\\", "/")}/System32/wsl.exe`);
+    expect(value.native.File.replaceAll("\\", "/")).toBe(`${systemRoot.replaceAll("\\", "/")}/System32/wsl.exe`);
     expect(value.native.Arguments).toEqual(["--status"]); expect(value.distributions).toEqual([]); expect(value.restart).toBe(false);
     expect(Math.abs(value.now * 1000 - before)).toBeLessThan(30000);
   });

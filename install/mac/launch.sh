@@ -215,6 +215,24 @@ cb_mac_start() {
     cb_valid_step "$1" || return 2
     cb_mac_tools || { cb_line "$1" fail WORKER_START; return 20; }
     cb_mac_root=$(cb_home) && cb_mac_uid=$(/usr/bin/id -u) || return 2
+    if [ "$1" != update ]; then
+        # Hold a shared reservation until startup acknowledges a worker
+        # holding its own phase lock. A probe alone leaves a checkout/start race.
+        /bin/mkdir -p "$cb_mac_root" || return 2
+        (umask 077; : >> "$cb_mac_root/update-start.lock") || return 2
+        /bin/chmod 600 "$cb_mac_root/update-start.lock" || return 2
+        exec 3>>"$cb_mac_root/update-start.lock" || return 2
+        /usr/bin/perl -MFcntl=:flock -e '
+            open(my $f, ">&=", 3) or exit 2;
+            flock($f, LOCK_SH|LOCK_NB) or exit(($!{EWOULDBLOCK} || $!{EAGAIN}) ? 30 : 2);
+        '; cb_result=$?
+        if [ "$cb_result" -eq 30 ]; then
+            cb_message install.mac.UPDATE_BUSY || return 2
+            cb_line "$1" need-user UPDATE_BUSY
+            return 10
+        fi
+        [ "$cb_result" -eq 0 ] || return 2
+    fi
     if cb__mutex_acquire "$1" 20; then :; else
         cb_result=$?
         if [ "$cb_result" -eq 30 ]; then cb_id=$(cb_get_current "$1") || cb_id=''; cb__running_line "$1" "$cb_id"; fi
@@ -229,7 +247,7 @@ cb_mac_start() {
     [ "$cb_start_deadline" -le "$cb_mac_deadline" ] || cb_start_deadline=$cb_mac_deadline
     cb_mac_label="il.campaign-board.$1.$cb_start_attempt"
     cb_mac_plist="$cb_mac_root/launchd/$cb_mac_label.plist"
-    if cb_mac_plist && "$cb_launchctl" bootstrap "gui/$cb_mac_uid" "$cb_mac_plist" 4>&- 5>&- 8>&- >/dev/null 2>&1; then :
+    if cb_mac_plist && "$cb_launchctl" bootstrap "gui/$cb_mac_uid" "$cb_mac_plist" 3>&- 4>&- 5>&- 8>&- >/dev/null 2>&1; then :
     else cb_start_deadline=$SECONDS; fi
     if cb_start_commit; then cb_result=0; else cb_result=$?; fi
     case "$cb_result" in

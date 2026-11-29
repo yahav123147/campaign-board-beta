@@ -28,6 +28,7 @@ const installerFiles = [
   "board.sh", "orchestrator/claudeBin.mjs", "requirements-image-core.lock.txt",
   "install/mac/launch.sh", "install/mac/worker.sh", "install/mac/claude.sh",
   "install/mac/ops.sh", "install/lib/ops.pl", "install/lib/server.sh", "install/lib/support.mjs",
+  "install/lib/update.sh", "install/steps/update.sh",
   "install/mac/finish.sh", "install/mac/launcher.template.sh", "install/lib/finish.mjs", "install/lib/install-state.sh", "install/steps/configure.sh",
   "install/lib/worker-signals.sh", "install/lib/tools.sh", "install/lib/mac-steps.sh", "install/lib/inspection.sh",
   "install/steps/selftest.sh", "install/steps/platform.sh", "install/steps/clt.sh", "install/steps/node.sh",
@@ -527,8 +528,8 @@ it("golden-hash fixture is portable across native platforms", async () => {
   const tarHash = digest(gunzipSync(await fs.readFile(result.archive)));
   // Archive cleanup removes the installer ignore source and strips its comments.
   expect({ zipHash, tarHash }).toEqual({
-    zipHash: "d7ad3983dd37a31f75fd0e7788f41089a4d7f0182d287709eede70aa25a85f68",
-    tarHash: "63b8edd9f8a1aaacc579bb58bca158032987c8385e9a4a4b8167d838b0b03eb8",
+    zipHash: "f98a47b0afa6131c7bdb8baa4c0fcf867d14085395ef65265712d01491d4ceb3",
+    tarHash: "f2d794c4f870cea2a0ba1f7a0f3781401636aefbf86c4b858dd80ec16ee86d3c",
   });
   expect(await fs.readFile(result.checksum.replace(/\.sha256$/, '.info'), 'utf8'))
     .toBe(`# tar ${tarHash}\n# zlib ${process.versions.zlib}\n`);

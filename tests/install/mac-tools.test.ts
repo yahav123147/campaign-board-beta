@@ -34,7 +34,7 @@ function run(step: string, extra: Record<string, string | undefined> = {}) {
   });
 }
 function lib(code: string, args: string[] = [], extra: Record<string, string | undefined> = {}) {
-  return spawnSync("/bin/bash", ["-uc", 'source "$1"; shift\n' + code, "test", path.join(root, "install/lib/tools.sh"), ...args], {
+  return spawnSync("/bin/bash", ["--norc", "-uc", 'source "$1"; shift\n' + code, "test", path.join(root, "install/lib/tools.sh"), ...args], {
     env: asEnv({ ...env, ...extra }), encoding: "utf8", timeout: 15000,
   });
 }
@@ -559,7 +559,7 @@ it("keeps new installer scripts constrained and ASCII", () => {
 it.skipIf(process.env.CAMPAIGN_BOARD_REAL_DOWNLOADS !== "1" || process.platform !== "darwin")("verifies, extracts and runs real pinned Node and uv downloads", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "real-tools-"));
   try {
-    const actual = spawnSync("/bin/bash", ["-uc", `source "$1/install/lib/tools.sh"
+    const actual = spawnSync("/bin/bash", ["--norc", "-uc", `source "$1/install/lib/tools.sh"
 cb_tools_platform || exit
 for key in "node.assets.$cb_node_platform" "uv.assets.$cb_uv_target"; do
   cb_fetch_verified "$(cb_tools_lock "$key.url")" "$(cb_tools_lock "$key.sha256")" "$2/\${key%%.*}-archive" || exit

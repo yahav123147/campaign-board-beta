@@ -221,7 +221,8 @@ cb_platform_running_code selftest
       { CAMPAIGN_BOARD_TEST: "0", CAMPAIGN_BOARD_LAUNCHCTL: "/bad", CAMPAIGN_BOARD_KILL: "/bad", CAMPAIGN_BOARD_PGREP: "/bad" });
     expect(result.stdout).toBe("/bin/launchctl\n");
   });
-  it("translates stored user action to exit 10 for both status and wait", async () => {
+  // Linux exposes only run/help; status and wait are Darwin entry contracts.
+  it.skipIf(process.platform !== "darwin")("translates stored user action to exit 10 for both status and wait", async () => {
     const attempt = "a".repeat(32);
     const line = `@@board step=selftest status=need-user code=TEST_ACTION attempt=${attempt}`;
     expect((await run("/bin/bash", ["--norc", "-uc", 'source "$1"; cb_set_current selftest "$2" && cb_write_status selftest "$2" need-user 10 null null "$3"', "seed", path.join(repo, "install/lib/protocol.sh"), attempt, line])).code).toBe(0);

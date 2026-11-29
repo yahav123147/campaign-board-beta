@@ -14,7 +14,7 @@ function write(file: string, body: string, mode = 0o600) {
   fs.writeFileSync(file, body, { mode });
 }
 function shell(code: string, args: string[] = []) {
-  return spawnSync("/bin/bash", ["-uc", 'source "$1/install/lib/tools.sh"; shift\n' + code, "test", root, ...args], { env, encoding: "utf8", timeout: 15000 });
+  return spawnSync("/bin/bash", ["--norc", "-uc", 'source "$1/install/lib/tools.sh"; shift\n' + code, "test", root, ...args], { env, encoding: "utf8", timeout: 15000 });
 }
 function system(name: string, machine = "x86_64") {
   write(path.join(base, "uname"), `#!/bin/bash\ncase "$1" in -s) echo '${name}' ;; -m) echo '${machine}' ;; esac\n`, 0o700);
@@ -521,7 +521,7 @@ cb_linux_run node`;
   });
   it("refuses Linux run as root before loading any library and names the step", () => {
     fs.rmSync(path.join(root, "install/lib"), { recursive: true });
-    const r = spawnSync("/bin/bash", ["-uc", `function /usr/bin/id() { echo 0; }
+    const r = spawnSync("/bin/bash", ["--norc", "-uc", `function /usr/bin/id() { echo 0; }
 function /usr/bin/plutil() { return 1; }
 source "$1/board.sh" run node`, "test", root], { env, encoding: "utf8" });
     expect(r.status).toBe(20);
@@ -533,7 +533,9 @@ source "$1/board.sh" run node`, "test", root], { env, encoding: "utf8" });
     env.CB_NOTE_STEP = "node";
     env.CB_NOTE_ATTEMPT = "a".repeat(32);
     for (const args of [["run", "node"], ["unknown"], ["answers-ready"], ["stop"], ["support-bundle"], ["uninstall"]]) {
-      const r = shell('function /usr/bin/id() { echo 0; }; source "$cb_board_root/board.sh" "$@"', args);
+      // The Hebrew line comes from Apple plutil; off macOS a stand-in prints it so the root-before-grammar order is still proven.
+      const plutil = process.platform === "darwin" ? "" : "function /usr/bin/plutil() { printf 'message\\n'; }; ";
+      const r = shell(plutil + 'function /usr/bin/id() { echo 0; }; source "$cb_board_root/board.sh" "$@"', args);
       expect(r.status).toBe(20);
       expect(r.stdout.trim().split("\n")).toHaveLength(2);
       expect(r.stdout).toContain("code=RUN_AS_ROOT");

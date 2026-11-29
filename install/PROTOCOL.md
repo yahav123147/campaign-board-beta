@@ -152,6 +152,16 @@ implements the equivalent worker and child-lifetime protection.
 
 ## Start, recovery, and wait
 
+On Mac, `start` for a step other than update first takes a nonblocking shared
+reservation on `<state>/update-start.lock` using fd 3. If the updater holds
+it exclusively, start prints `status=need-user code=UPDATE_BUSY`, returns 10
+without an attempt, and leaves the current attempt and stored result unchanged.
+The reservation lasts until startup acknowledges the worker's own phase lock.
+An update worker takes the same reservation exclusively and nonblocking;
+if a starter holds it, the new update attempt returns `need-user/UPDATE_BUSY`
+with exit 10. Its phase lock remains separate, so a start reservation never
+looks like a running update or causes an old update result to be reused.
+
 Platform launchers MUST call `cb_start_prepare <step>` directly in their shell
 (not through command substitution). Under the mutex it takes the step lock
 non-blocking on fd 7. If busy, it MUST leave `.current` untouched, release the
@@ -1038,7 +1048,7 @@ With `--yes`, removal proceeds in this order:
    `support`, `ca`, `inbox`, `env`, `answers.json`, `checkout-verified`,
    `clt-requested`, `login.command`, `launcher.path`, `env.lock`,
    `INSTALL-WITH-CLAUDE.md`, `check-mac.sh`,
-   `install-state.lock`, `server.json`, `server.lock`, `starting.lock`,
+   `install-state.lock`, `server.json`, `server.lock`, `starting.lock`, `update-start.lock`,
    `maintenance.lock`, `install-state.json`, `browser-cache.json`, and
    `launchers.sha256`. The inventory follows the tool, browser and CLT steps,
    protocol and completion records, CA export, answer receiver, server,
@@ -1126,6 +1136,123 @@ returns `need-user/UNINSTALL_PARTIAL` (helper exit 6, command exit 10), with kep
 notes and a catalog instruction to repeat the same request. It never prints the
 uninstalled message. Complete removal returns `ok/UNINSTALL_OK`; a repeat with no state is
 `skip/UNINSTALL_NOTHING`. Only `--yes` is accepted; the board and business folders always remain.
+
+## Mac release update
+
+`board.sh start update`, `board.sh wait update`, and `board.sh status update`
+use the worker protocol. Repeat `wait` on exit 30. The update worker only moves
+the checkout; Claude runs the remaining setup steps after success.
+
+Before creating state or reading saved settings, the update takes
+`cb_maintenance_lock shared` and holds it through checkout, release recording,
+and its final result. This matches the shared gate held by `start`, `wait`, and
+`status`, so those commands can coexist. Uninstall takes the gate exclusively,
+so an update during removal returns `need-user/UNINSTALL_IN_PROGRESS`, and
+uninstall during update returns `need-user/UNINSTALL_BUSY`. The stable
+account-home lock also prevents recreating state after removal unlinks the
+maintenance lock. The worker's step lock protects terminal phase publication.
+
+Before preflight, the update worker takes `<state>/update-start.lock`
+exclusively and nonblocking on fd 3 and holds it until the update ends.
+A held reservation returns `need-user/UPDATE_BUSY` with exit 10.
+
+1. Require the board root itself to be a Git checkout. Before status, fetch or
+   checkout, list local configuration with
+   `git config --local --no-includes --name-only --list`. When
+   `extensions.worktreeConfig` is enabled, also list
+   `git config --worktree --no-includes --name-only --list` before deciding.
+   Allow only `core.repositoryformatversion`, `core.filemode`, `core.bare`,
+   `core.logallrefupdates`, `core.ignorecase`, `core.precomposeunicode`,
+   `extensions.objectformat`, `remote.origin.url`, `remote.origin.fetch`,
+   and `branch.<name>.remote` or `branch.<name>.merge`. Any other key, including
+   includes and the worktreeConfig extension itself, returns
+   `need-user/UPDATE_GIT_CONFIG`. This strict policy rejects configuration that
+   could run commands or override network protections.
+   If present, `remote.origin.fetch` must have exactly one value,
+   `+refs/heads/*:refs/remotes/origin/*`; any other or repeated value also
+   returns `need-user/UPDATE_GIT_CONFIG`.
+2. Require exactly one origin URL matching
+   `^https://github\.com/<owner>/<repo>(\.git)?$`.
+   Owner and repository match `[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}`;
+   repository names `.` and `..` are refused, including before a `.git` suffix.
+   Reject invalid origins with `fail/UPDATE_NOT_A_RELEASE`. No network operation
+   precedes configuration and origin validation.
+3. Inspect `git status --porcelain --untracked-files=no`. Tracked changes return
+   `need-user/UPDATE_LOCAL_CHANGES` with `update.changes count=<number>` only.
+   Never reset, stash, or overwrite those changes. Untracked files are kept;
+   checkout also refuses collisions with ignored files. The board stays open.
+4. Fetch `--no-tags --prune --refmap= origin
+   '+refs/tags/mac-v*:refs/campaign-board/release/mac-v*'`, bounded to 300 seconds.
+   The empty refmap suppresses configured opportunistic mappings, keeping
+   fetched refs inside `refs/campaign-board/release/`.
+   Git runs via `/usr/bin/env -i` with a system PATH, account HOME, TMPDIR,
+   LANG=C, CURL_SSL_BACKEND=secure-transport, GIT_NO_REPLACE_OBJECTS=1, and saved
+   CA variables from `<state>/env`. Inherited Git configuration variables are
+   dropped; system and global Git config are disabled. Every Git call uses
+   `--no-replace-objects`, closes fds 3, 4, 5 and 6, and sets
+   `core.hooksPath=/dev/null`, `core.fsmonitor=false`, `core.askPass=`,
+   `core.alternateRefsCommand=`, `core.attributesFile=/dev/null`,
+   `protocol.allow=never`, `protocol.https.allow=always`, `credential.helper=`,
+   `fetch.fsckObjects=true`, `http.sslVerify=true`, `http.proxy=`,
+   `http.curloptResolve=`, `http.followRedirects=false`, `maintenance.auto=false`,
+   and `gc.auto=0`. Fetch failure returns `fail/UPDATE_FETCH_FAILED` with the
+   board still open. Diagnostics stay in private logs.
+5. Use `for-each-ref` exclusively within `refs/campaign-board/release/` to select
+   the highest numeric `mac-v<major>.<minor>.<patch>` release and the highest
+   current release pointing at HEAD. Each component must match
+   `(0|[1-9][0-9]*)`; other lanes, suffixes and leading zeros are ignored.
+   Local tags and shadowing short refs cannot influence either comparison.
+   No newer release returns `skip/UPDATE_CURRENT` with the board untouched.
+   Resolve the fully qualified target ref once to a commit SHA. With no current
+   release ref, require `merge-base --is-ancestor HEAD <target>`; a newer or
+   divergent untagged HEAD also returns `skip/UPDATE_CURRENT` and stays in place.
+   This skip deliberately preserves hotfixes instead of risking a downgrade.
+6. Probe every other phase lock, as uninstall does. A held lock returns
+   `need-user/UPDATE_BUSY` before stopping the board. For other steps,
+   `board.sh start` takes a nonblocking shared reservation on
+   `<state>/update-start.lock` until the worker holds its own phase lock. An update
+   holding that lock exclusively makes those starts return
+   `need-user/UPDATE_BUSY`; the reservation also closes the startup race.
+   `phases/update.lock` is solely the update worker's own phase lock.
+7. Only now call the final stop package's `cb_stop` in the update shell,
+   retaining its server lock through checkout and release recording. Its
+   active-run scan returns `need-user/UPDATE_RUN_ACTIVE` for a verified live
+   server with an active run. An idle server receives TERM to its verified
+   individual PID; the shared stop helper waits up to 15 seconds, rechecks
+   identity before KILL if needed, then uses `ops.pl port-free` with its
+   five-second bound. A busy server lock or occupied port returns
+   `fail/UPDATE_STOP_FAILED`; an unknown identity or failed port probe returns
+   `fail/PROTOCOL_ERROR`. There is no force bypass. After stopping, save
+   `update.stopped` so Claude explains that the board will reopen at the end.
+   Stale records authorize no signal and are removed only if unchanged.
+   Update contains no separate stop loop or socket probe.
+   After `cb_stop` returns with the server lock held, independently open and
+   probe `<state>/starting.lock` with `LOCK_EX|LOCK_NB`. A held startup lock
+   means a launcher is in its doctor window and returns `need-user/UPDATE_BUSY`.
+8. Recheck tracked changes under the server lock, then check out the resolved
+   SHA detached. Verify HEAD and tracked-tree cleanliness, then atomically
+   record the release in `install-state.json`. This explicitly crosses the
+   worker's initial commit identity; old stored results retain the normal
+   identity guard. A failed checkout, verification, or release recording
+   attempts to restore the previous HEAD without forcing, verifies HEAD against
+   the previous commit, logs whether rollback succeeded, and returns
+   `fail/UPDATE_CHECKOUT_FAILED`. Failed checkout does not change install state.
+9. Success returns `ok/UPDATE_OK` with `update.version name=<tag>` and
+   `update.next`. Claude then runs `start/wait deps`, `start/wait python`,
+   `start/wait browser`, and `doctor`, in that order. These existing steps use
+   their completion markers to skip unchanged dependencies. If `update.stopped`
+   was reported, run `first-start` after the checks pass. On `UPDATE_CURRENT`,
+   follow the same dependency and doctor checks; the updater has left the board
+   untouched, so there is no stopped board to reopen. Configuration, origin,
+   initial local-change, fetch and busy failures also leave the board untouched.
+   If a later failure reports `update.stopped`, retain that notice when
+   explaining the result and resolve the update and checks before `first-start`.
+
+Only tests with `CAMPAIGN_BOARD_TEST=1` may set
+`CAMPAIGN_BOARD_UPDATE_FILE_ORIGIN` to the exact `file:///...` origin of a local
+bare fixture. That gate enables the file transport solely for those tests.
+Production accepts only the GitHub HTTPS shape. Release tag immutability is
+enforced by the release repository's rulesets, not by buyer-side signature checks.
 
 ## WSL root provisioner launch and recovery
 

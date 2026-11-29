@@ -17,7 +17,8 @@ it("accepts the real provisioner and package list in the release scanner", async
   }
 });
 
-it("checks the standalone root provisioner and opt-in Linux integration", () => {
+// The provisioner requires POSIX filesystem APIs and runs inside Ubuntu, not Windows.
+it.skipIf(process.platform === "win32")("checks the standalone root provisioner and opt-in Linux integration", () => {
   const result = spawnSync("python3", ["-m", "unittest", "discover", "-s", "tests/install", "-p", "test_root_provision.py", "-v"], {
     encoding: "utf8", timeout: 300000,
   });

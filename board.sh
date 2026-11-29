@@ -25,7 +25,7 @@ cb_usage() {
         return
     fi
     printf '%s\n' 'Usage: board.sh {start|wait|status} <step> | claude-find | claude-login | claude-status | doctor | launcher | first-start | answers-ready [--replace] | stop [--force] | support-bundle [--reveal] | uninstall [--yes] | help' \
-        'Steps: selftest platform clt node python claude-install deps browser configure'
+        'Steps: selftest platform clt node python claude-install deps browser configure update'
 }
 
 cb_status() {
@@ -64,7 +64,7 @@ case "$cb_command" in
         case "$cb_step" in node|python|claude-install|deps|browser|configure|doctor) ;; *) cb_usage >&2; exit 2 ;; esac ;;
     start|wait|status)
         [ "$#" -eq 2 ] || { cb_usage >&2; exit 2; }
-        case "$cb_step" in selftest|platform|clt|node|python|claude-install|deps|browser|configure) ;; *) cb_usage >&2; exit 2 ;; esac ;;
+        case "$cb_step" in selftest|platform|clt|node|python|claude-install|deps|browser|configure|update) ;; *) cb_usage >&2; exit 2 ;; esac ;;
     answers-ready)
         { [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && [ "$2" = --replace ]; }; } || { cb_usage >&2; exit 2; }
         cb_step=$cb_command ;;
