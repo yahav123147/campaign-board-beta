@@ -1,0 +1,45 @@
+# Base packages for Ubuntu 24.04.
+ca-certificates
+curl
+git
+xz-utils
+bubblewrap
+socat
+webp
+python3.12
+python3.12-venv
+# Chromium: Playwright 1.62.1, playwright install-deps --dry-run chromium,
+# generated on ubuntu:24.04 amd64. Kept in sync with wsl/root-provision.sh.
+libasound2t64
+libatk-bridge2.0-0t64
+libatk1.0-0t64
+libatspi2.0-0t64
+libcairo2
+libcups2t64
+libdbus-1-3
+libdrm2
+libgbm1
+libglib2.0-0t64
+libnspr4
+libnss3
+libpango-1.0-0
+libx11-6
+libxcb1
+libxcomposite1
+libxdamage1
+libxext6
+libxfixes3
+libxkbcommon0
+libxrandr2
+xvfb
+fonts-noto-color-emoji
+fonts-unifont
+libfontconfig1
+libfreetype6
+xfonts-cyrillic
+xfonts-scalable
+fonts-liberation
+fonts-ipafont-gothic
+fonts-wqy-zenhei
+fonts-tlwg-loma-otf
+fonts-freefont-ttf

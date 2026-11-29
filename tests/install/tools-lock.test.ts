@@ -29,7 +29,7 @@ describe("installer supply chain locks", () => {
     expect(lock.python.installMirror).toBe("https://github.com/astral-sh/python-build-standalone/releases/download");
     for (const asset of Object.values(lock.node.assets) as { maxBytes: number }[]) expect(asset.maxBytes).toBe(120_000_000);
     for (const asset of Object.values(lock.uv.assets) as { maxBytes: number }[]) expect(asset.maxBytes).toBe(60_000_000);
-    expect(lock.claude).toEqual({ installerUrl: "https://claude.ai/install.sh", maxBytes: 1_000_000 });
+    expect(lock.claude).toEqual({ installerUrl: "https://claude.ai/install.sh", manifestBaseUrl: "https://downloads.claude.ai/claude-code-releases", maxBytes: 1_000_000 });
     expect(Object.values(lock.node.assets as Record<string, { sha256: string }>).map(v => v.sha256).sort()).toEqual([
       "ff6e17d4874b76d272212b908cc020d6e815fba5a6c7eaaa06add725840307fd",
       "977614af0504c81045e7fd85596dbca0e5f951b96681516dadafedcca8c447f7",

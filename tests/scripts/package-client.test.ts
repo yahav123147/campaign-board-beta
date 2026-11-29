@@ -17,6 +17,7 @@ const execFileAsync = promisify(execFile);
 const temporaryRoots: string[] = [];
 
 const macInstallerFiles = [
+  "install/linux-apt-packages.txt", "install/wsl/root-provision.sh",
   "INSTALL-WITH-CLAUDE.md", "install/mac/bootstrap.sh",
   "board.sh", "orchestrator/claudeBin.mjs", "requirements-image-core.lock.txt",
   "install/mac/launch.sh", "install/mac/worker.sh", "install/mac/claude.sh",
@@ -499,8 +500,8 @@ it("golden-hash fixture is portable across native platforms", async () => {
   const zipHash = digest(await fs.readFile(result.zip));
   const tarHash = digest(gunzipSync(await fs.readFile(result.archive)));
   expect({ zipHash, tarHash }).toEqual({
-    zipHash: "0e8ecde1542a20f2bf529167297f2a1c8de0a55a58e7a4e155b5f9ef5536535e",
-    tarHash: "84c059130a9e018ed3e92d066f4ff3bc808b806cd535c21fa5b730e81e97a720",
+    zipHash: "42606edc9e83a8b06c42d1ceaf11037a782712f3866ddfcf8528f69314d21de0",
+    tarHash: "ad3065c487dc0c4db38cec733b0b82ea22e876356099735a208e3190e59e651b",
   });
   expect(await fs.readFile(result.checksum.replace(/\.sha256$/, '.info'), 'utf8'))
     .toBe(`# tar ${tarHash}\n# zlib ${process.versions.zlib}\n`);

@@ -99,6 +99,8 @@ describe("standalone check generator", () => {
     for (const match of configure.matchAll(/\["(configure\.[a-z_]+)"/g)) used.add(match[1]);
     const receiver = await fs.readFile("install/wsl/receive.sh", "utf8");
     for (const match of receiver.matchAll(/(?:\bfinish |\bRefused\("|\bcode = ")(HOME_INVALID|RECEIVE_[A-Z_]+)\b/g)) used.add(match[1]);
+    const rootProvisioner = await fs.readFile("install/wsl/root-provision.sh", "utf8");
+    for (const match of rootProvisioner.matchAll(/(?:\bfail |")((?:ROOT|APT|PACKAGES|USER|WSLCONF|CA)_[A-Z_]+)\b/g)) used.add(match[1]);
     const native = await fs.readFile("install/windows/lib/native.ps1", "utf8");
     for (const match of native.matchAll(/\$result\.Code = '(NATIVE_UNAVAILABLE)'/g)) used.add(match[1]);
     const tools = await fs.readFile("install/lib/tools.sh", "utf8");

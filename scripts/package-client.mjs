@@ -59,6 +59,8 @@ const REQUIRED_ARCHIVE_FILES = Object.freeze([
   "install/rules.json",
   "install/messages-he.json",
   "install/endpoints.txt",
+  "install/linux-apt-packages.txt",
+  "install/wsl/root-provision.sh",
   "install/mozilla-roots.txt",
   "install/check/check-mac.sh",
   "install/check/check-windows.ps1",

@@ -1,4 +1,4 @@
-# Shared native Mac installers, compatible with the system Bash 3.2.
+# Shared native Mac and Linux installers, compatible with the system Bash 3.2.
 # The worker sources the account's saved environment before invoking a step.
 cb_board_root=$(CDPATH= cd -- "$(/usr/bin/dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
 source "$cb_board_root/install/lib/protocol.sh"
@@ -10,9 +10,106 @@ cb_tools_path() {
     [ "$1" != / ] || return 2
 }
 
+# Test tool overrides use the same gated, absolute-path contract as curl/sysctl.
+cb_tools_uname() {
+    if [ "${CAMPAIGN_BOARD_TEST-}" = 1 ] && [ "${CAMPAIGN_BOARD_UNAME+x}" = x ]; then
+        cb_tools_path "$CAMPAIGN_BOARD_UNAME" || return 2
+        "$CAMPAIGN_BOARD_UNAME" "$@"
+        return $?
+    fi
+    case "${1-}" in
+        -s) /usr/bin/uname -s ;;
+        -m) /usr/bin/uname -m ;;
+        *) return 2 ;;
+    esac
+}
+
+# Resolve once per sourced library, including in test shells.
+cb_tools_system=$(cb_tools_uname -s) || return 2
+
+# Read dotted lock/rule paths without evaluating JSON or a shell environment.
+cb_tools_json() {
+    [ "$#" -eq 2 ] || return 2
+    case "$cb_tools_system" in
+        Darwin) /usr/bin/plutil -extract "$1" raw -o - "$2" ;;
+        Linux) /usr/bin/python3 -I -c '
+import json, re, sys
+try:
+    with open(sys.argv[2], encoding="utf-8") as source:
+        value = json.load(source)
+    for key in re.split(r"(?<!\\)\.", sys.argv[1]):
+        value = value[key.replace("\\.", ".")]
+    if not isinstance(value, (str, int, float, bool)):
+        raise ValueError()
+    print(str(value).lower() if isinstance(value, bool) else value)
+except Exception:
+    sys.exit(2)
+' "$1" "$2" ;;
+        *) return 2 ;;
+    esac
+}
+
+cb_tools_linux_ca() {
+    unset CURL_SSL_BACKEND
+    export CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
+    export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+    export REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
+    export NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt
+    export npm_config_cafile=/etc/ssl/certs/ca-certificates.crt
+}
+
+# No caller HOME or package-manager environment determines Linux tool paths.
+cb_tools_linux_env() {
+    local cb_expected cb_tmp cb_account
+    cb_expected=$(cb_home) || return 2
+    /bin/mkdir -p "$cb_expected" || return 2
+    [ ! -L "$cb_expected/env" ] || return 2
+    if [ ! -e "$cb_expected/env" ]; then
+        cb_tmp=$(/usr/bin/mktemp "$cb_expected/.env.XXXXXX") || return 2
+        printf 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin\n' > "$cb_tmp" || return 2
+        /bin/ln "$cb_tmp" "$cb_expected/env" 2>/dev/null || :
+        /bin/rm -f "$cb_tmp" || return 2
+    fi
+    [ -f "$cb_expected/env" ] && /bin/chmod 600 "$cb_expected/env" || return 2
+    unset CURL_CA_BUNDLE SSL_CERT_FILE REQUESTS_CA_BUNDLE NODE_EXTRA_CA_CERTS npm_config_cafile
+    unset NODE_OPTIONS NODE_PATH CAMPAIGN_COUNCIL_CLAUDE_BIN
+    unset BASH_ENV ENV XDG_CACHE_HOME XDG_DATA_HOME XDG_CONFIG_HOME XDG_STATE_HOME SSL_CERT_DIR
+    PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH
+    source "$cb_expected/env" || return 2
+    [ "$(cb_home)" = "$cb_expected" ] || return 2
+    cb_account=$(cb_tools_account_home) || return 2
+    export HOME="$cb_account"
+    cb_tools_linux_ca
+}
+
 cb_tools_platform() {
-    local cb_sysctl=/usr/sbin/sysctl cb_chip cb_machine
-    [ "$(/usr/bin/uname -s)" = Darwin ] || return 2
+    local cb_sysctl=/usr/sbin/sysctl cb_chip cb_machine cb_release=/etc/os-release
+    case "$cb_tools_system" in
+        Linux)
+            [ "$(cb_tools_uname -m)" = x86_64 ] || return 2
+            if [ "${CAMPAIGN_BOARD_TEST-}" = 1 ] && [ "${CAMPAIGN_BOARD_OS_RELEASE+x}" = x ]; then
+                cb_tools_path "$CAMPAIGN_BOARD_OS_RELEASE" || return 2
+                cb_release=$CAMPAIGN_BOARD_OS_RELEASE
+            fi
+            # os-release is data, never source an override as executable shell.
+            /usr/bin/awk '
+                /^[[:space:]]*(ID|VERSION_ID)[[:space:]]*=/ {
+                    line=$0; sub(/^[[:space:]]*/, "", line)
+                    key=line; sub(/[[:space:]]*=.*/, "", key)
+                    value=line; sub(/^[^=]*=[[:space:]]*/, "", value)
+                    sub(/[[:space:]]*$/, "", value)
+                    if (seen[key]++) bad=1
+                    if (value ~ /^"[^"]*"$/ || value ~ /^\047[^\047]*\047$/)
+                        value=substr(value, 2, length(value)-2)
+                    fields[key]=value
+                }
+                END { exit (bad || fields["ID"] != "ubuntu" || fields["VERSION_ID"] != "24.04") }
+            ' "$cb_release" || return 2
+            cb_node_platform=linux-x64; cb_uv_target=x86_64-unknown-linux-gnu
+            return 0 ;;
+        Darwin) ;;
+        *) return 2 ;;
+    esac
     if [ "${CAMPAIGN_BOARD_TEST-}" = 1 ] && [ "${CAMPAIGN_BOARD_SYSCTL+x}" = x ]; then
         cb_tools_path "$CAMPAIGN_BOARD_SYSCTL" || return 2
         cb_sysctl=$CAMPAIGN_BOARD_SYSCTL
@@ -23,7 +120,7 @@ cb_tools_platform() {
     if [ "$cb_chip" = missing ]; then
         cb_chip=0
         cb_machine=$("$cb_sysctl" -n hw.machine 2>/dev/null) || cb_machine=''
-        if [ "$cb_machine" = arm64 ] || [ "$(/usr/bin/uname -m)" = arm64 ]; then
+        if [ "$cb_machine" = arm64 ] || [ "$(cb_tools_uname -m)" = arm64 ]; then
             cb_chip=1
         fi
     fi
@@ -35,13 +132,14 @@ cb_tools_platform() {
 }
 
 cb_tools_url() {
-    local cb_authority cb_rest cb_host cb_platform cb_extra LC_ALL=C
+    local cb_authority cb_rest cb_host cb_platform cb_extra cb_lane LC_ALL=C
     case "${1-}" in https://*) ;; *) return 2 ;; esac
     case "$1" in *[[:cntrl:]]*|*[[:space:]]*|*\\*) return 2 ;; esac
+    case "$cb_tools_system" in Darwin) cb_lane=mac ;; Linux) cb_lane=windows ;; *) return 2 ;; esac
     cb_rest=${1#https://}; cb_authority=${cb_rest%%/*}
     # Exact authority matching excludes credentials, ports and lookalike hosts.
     while read -r cb_host cb_platform cb_extra; do
-        case "$cb_platform" in both|mac)
+        case "$cb_platform" in both|"$cb_lane")
             [ "$cb_authority" != "$cb_host" ] || return 0 ;;
         esac
     done < "$cb_board_root/install/endpoints.txt"
@@ -55,12 +153,12 @@ cb_tools_lock() {
         cb_tools_path "$CAMPAIGN_BOARD_TOOLS_LOCK" || return 2
         cb_file=$CAMPAIGN_BOARD_TOOLS_LOCK
     fi
-    [ "$(/usr/bin/plutil -extract schema raw -o - "$cb_file")" = 1 ] || return 2
-    cb_value=$(/usr/bin/plutil -extract "$1" raw -o - "$cb_file") || return 2
+    [ "$(cb_tools_json schema "$cb_file")" = 1 ] || return 2
+    cb_value=$(cb_tools_json "$1" "$cb_file") || return 2
     case "$1" in
         node.version|uv.version|python.version) cb_re='^[0-9]+\.[0-9]+\.[0-9]+$'; [[ $cb_value =~ $cb_re ]] || return 2 ;;
         node.assets.*.sha256|uv.assets.*.sha256) cb_re='^[0-9a-f]{64}$'; [[ $cb_value =~ $cb_re ]] || return 2 ;;
-        node.assets.*.url|uv.assets.*.url|claude.installerUrl|python.installMirror) cb_tools_url "$cb_value" || return 2 ;;
+        node.assets.*.url|uv.assets.*.url|claude.installerUrl|claude.manifestBaseUrl|python.installMirror) cb_tools_url "$cb_value" || return 2 ;;
         node.assets.*.maxBytes|uv.assets.*.maxBytes|claude.maxBytes)
             cb_re='^[1-9][0-9]{0,8}$'; [[ $cb_value =~ $cb_re ]] || return 2 ;;
         *) return 2 ;;
@@ -79,7 +177,11 @@ cb_tools_curl() {
 cb_tools_sha() (
     [ "$#" -eq 1 ] || return 2
     set -o pipefail
-    /usr/bin/shasum -a 256 "$1" | /usr/bin/awk '{print $1}'
+    case "$cb_tools_system" in
+        Linux) /usr/bin/sha256sum < "$1" ;;
+        Darwin) /usr/bin/shasum -a 256 "$1" ;;
+        *) return 2 ;;
+    esac | /usr/bin/awk '{print $1}'
 )
 
 # Find the byte cap in the same lock entry as the requested asset URL.
@@ -94,12 +196,13 @@ cb_tools_download_limit() {
 }
 
 # Downloads are private until verified. Return 3 only for a hash mismatch.
-# An empty digest is reserved for the changing official Claude installer.
+# An empty digest is reserved for the official Claude installer and manifest.
 cb_tools_fetch() (
     [ "$#" -eq 4 ] || return 2
     umask 077
     local cb_url=$1 cb_digest=$2 cb_dest=$3 cb_tmp='' cb_headers='' cb_curl cb_rc cb_hops=0 cb_next cb_origin cb_limit=$4 cb_size cb_re='^[0-9a-f]{64}$'
     cb_tools_url "$cb_url" && cb_tools_curl || return 2
+    if [ "$cb_tools_system" = Linux ]; then cb_tools_linux_ca; fi
     [ -z "$cb_digest" ] || [[ $cb_digest =~ $cb_re ]] || return 2
     cb_tools_path "$cb_dest" || return 2
     [[ $cb_limit =~ ^[1-9][0-9]{0,8}$ ]] || return 2
@@ -264,6 +367,7 @@ cb_tools_message() {
         PYTHON_PRESENT) cb_key=install.python.present ;;
         PYTHON_OK) cb_key=install.python.ok ;;
         PYTHON_FAILED) cb_key=install.python.failed ;;
+        PYTHON_MISSING_APT) cb_key=install.python.missing_apt ;;
         CLAUDE_PRESENT) cb_key=install.claude.present ;;
         CLAUDE_INSTALLED) cb_key=install.claude.installed ;;
         CLAUDE_INSTALL_FAILED) cb_key=install.claude.failed ;;
@@ -284,7 +388,9 @@ cb_tools_message() {
 
 cb_tools_account_home() {
     local cb_default
-    if [ "${CAMPAIGN_BOARD_TEST-}" = 1 ]; then
+    if [ "$cb_tools_system" = Linux ] && [ "${CAMPAIGN_BOARD_TEST-}" = 1 ] && [ "${CAMPAIGN_BOARD_STATE_DIR+x}" = x ]; then
+        cb_home
+    elif [ "$cb_tools_system" != Linux ] && [ "${CAMPAIGN_BOARD_TEST-}" = 1 ]; then
         if [ -n "${CAMPAIGN_BOARD_ACCOUNT_HOME-}" ]; then
             cb_tools_path "$CAMPAIGN_BOARD_ACCOUNT_HOME" || return 2
             printf '%s\n' "$CAMPAIGN_BOARD_ACCOUNT_HOME"
@@ -320,10 +426,17 @@ cb_tools_clean_env() {
 cb_tools_run() {
     [ "$#" -eq 3 ] || return 2
     umask 077
+    if [ "$cb_tools_system" = Linux ]; then
+        cb_tools_linux_env || return 2
+    fi
     cb_tools_clean_env
     cb_step=$1; cb_code=$3; cb_status=fail
     if cb_tools_init 2>/dev/null; then
-        "$2" >> "$cb_log" 2>&1 || cb_status=fail
+        if [ "$cb_tools_system" = Linux ] && ! cb_tools_platform >> "$cb_log" 2>&1; then
+            cb_code=PLATFORM_UNSUPPORTED
+        else
+            "$2" >> "$cb_log" 2>&1 || cb_status=fail
+        fi
     fi
     cb_tools_message "$cb_code" 2>/dev/null || return 2
     cb_line "$cb_step" "$cb_status" "$cb_code"
@@ -365,4 +478,23 @@ cb_tools_marker() (
     trap '[ -z "$cb_tmp" ] || /bin/rm -f "$cb_tmp"' EXIT
     cb_tmp=$(/usr/bin/mktemp "${1%/*}/.marker.XXXXXX") || return 2
     printf '%s\n' "$2" > "$cb_tmp" && /bin/mv -f "$cb_tmp" "$1"
+)
+
+# Offline structural check for configure, launcher and doctor. Never executes.
+cb_tools_linux_claude() {
+    [ "$#" -eq 2 ] && [ -x "$1" ] || return 2
+    /usr/bin/python3 -I "$cb_board_root/install/lib/linux-claude.py" check "$1" "$2"
+}
+
+cb_tools_linux_claude_version() (
+    [ "$#" -eq 2 ] || return 2
+    local cb_manifest='' cb_version=${1##*/} cb_base_url
+    umask 077
+    trap '[ -z "$cb_manifest" ] || /bin/rm -f "$cb_manifest"' EXIT
+    trap 'exit 2' HUP INT TERM
+    [[ $cb_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 2
+    cb_base_url=$(cb_tools_lock claude.manifestBaseUrl) || return 2
+    cb_manifest=$(/usr/bin/mktemp "$cb_tools/.downloads/.claude-manifest.XXXXXX") || return 2
+    cb_tools_fetch "$cb_base_url/$cb_version/manifest.json" '' "$cb_manifest" 65536 || return 2
+    /usr/bin/python3 -I "$cb_board_root/install/lib/linux-claude.py" run "$1" "$2" "$cb_manifest"
 )

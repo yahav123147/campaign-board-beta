@@ -3,22 +3,30 @@ set -u
 source "$(/usr/bin/dirname "${BASH_SOURCE[0]}")/../lib/mac-steps.sh"
 
 cb_claude_current() {
-    local cb_candidate cb_version cb_min cb_path cb_curl cb_first cb_re='^[0-9]+\.[0-9]+\.[0-9]+$'
-    cb_min=$(/usr/bin/plutil -extract claude.minVersion raw -o - "$cb_board_root/install/rules.json") || return 2
+    local cb_candidate cb_version cb_min cb_path cb_curl cb_first cb_link cb_target cb_re='^[0-9]+\.[0-9]+\.[0-9]+$'
+    if [ "$cb_tools_system" = Linux ]; then
+        /usr/bin/python3 -I "$cb_board_root/install/lib/linux-claude.py" repair "$cb_account_home" || return 2
+    fi
+    cb_min=$(cb_tools_json claude.minVersion "$cb_board_root/install/rules.json") || return 2
     [[ $cb_min =~ $cb_re ]] || return 2
     cb_path=$(command -v claude) || cb_path=''
     for cb_candidate in "${CAMPAIGN_COUNCIL_CLAUDE_BIN-}" "$cb_path" "$cb_account_home/.local/bin/claude"; do
         case "$cb_candidate" in /*) ;; *) continue ;; esac
         [ -x "$cb_candidate" ] || continue
-        # Only the test curl serving a fake script can bypass native code signing.
-        cb_tools_curl || continue
-        cb_first=$(/usr/bin/head -c 2 "$cb_candidate") || continue
-        if [ "${CAMPAIGN_BOARD_TEST-}" = 1 ] && [ "$cb_curl" != /usr/bin/curl ] && [ "$cb_first" = '#!' ]; then
-            :
+        if [ "$cb_tools_system" = Linux ]; then
+            cb_candidate=$(/usr/bin/python3 -I "$cb_board_root/install/lib/linux-claude.py" path "$cb_candidate" "$cb_account_home") || continue
+            cb_version=$(cb_tools_linux_claude_version "$cb_candidate" "$cb_account_home") || continue
         else
-            /usr/bin/codesign --verify --strict -R='anchor apple generic and certificate leaf[subject.OU] = "Q6L2SF6YDW"' "$cb_candidate" || continue
+            # Only the test curl serving a fake script can bypass native code signing.
+            cb_tools_curl || continue
+            cb_first=$(/usr/bin/head -c 2 "$cb_candidate") || continue
+            if [ "${CAMPAIGN_BOARD_TEST-}" = 1 ] && [ "$cb_curl" != /usr/bin/curl ] && [ "$cb_first" = '#!' ]; then
+                :
+            else
+                /usr/bin/codesign --verify --strict -R='anchor apple generic and certificate leaf[subject.OU] = "Q6L2SF6YDW"' "$cb_candidate" || continue
+            fi
+            cb_version=$("$cb_candidate" --version) || continue
         fi
-        cb_version=$("$cb_candidate" --version) || continue
         printf '%s\n' "$cb_version"
         cb_version=${cb_version%% *}
         [[ $cb_version =~ $cb_re ]] || continue
@@ -28,6 +36,16 @@ cb_claude_current() {
             exit 0;
         }'; then
             cb_claude=$cb_candidate
+            if [ "$cb_tools_system" = Linux ]; then
+                # Keep the official link so native self-updates remain visible.
+                cb_link="$cb_account_home/.local/bin/claude"
+                if [ -L "$cb_link" ] &&
+                    cb_target=$(/usr/bin/python3 -I "$cb_board_root/install/lib/linux-claude.py" path "$cb_link" "$cb_account_home") &&
+                    [ "$cb_target" = "$cb_candidate" ] &&
+                    cb_tools_linux_claude "$cb_link" "$cb_account_home"; then
+                    cb_claude=$cb_link
+                fi
+            fi
             cb_mac_env_block claude "export CAMPAIGN_COUNCIL_CLAUDE_BIN=$(cb_mac_quote "$cb_claude")" || return 2
             printf 'Board Claude executable: %s\n' "$cb_claude"
             return 0

@@ -4,7 +4,7 @@ set -u
 # Root is refused before any library or state-controlled path can be loaded.
 if [ "$(/usr/bin/id -u)" = 0 ]; then
     cb_step=${1-board}
-    case "$cb_step" in start|wait|status) cb_step=${2-board} ;; esac
+    case "$cb_step" in start|wait|status|run) cb_step=${2-board} ;; esac
     [[ $cb_step =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || cb_step=board
     cb_board_root=$(CDPATH= cd -- "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || exit 20
     /usr/bin/plutil -extract 'install\.mac\.RUN_AS_ROOT' raw -o - "$cb_board_root/install/messages-he.json" 2>/dev/null
@@ -12,11 +12,18 @@ if [ "$(/usr/bin/id -u)" = 0 ]; then
     exit 20
 fi
 
+unset CB_NOTE_STEP CB_NOTE_ATTEMPT
 cb_board_root=$(CDPATH= cd -- "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || exit 20
 source "$cb_board_root/install/lib/protocol.sh" || exit 20
 source "$cb_board_root/install/lib/install-state.sh" || exit 20
+source "$cb_board_root/install/lib/tools.sh" || exit 20
 
 cb_usage() {
+    if [ "$(cb_tools_uname -s)" = Linux ]; then
+        printf '%s\n' 'Usage: board.sh run <step> | help' \
+            'Steps: node python claude-install deps browser configure doctor'
+        return
+    fi
     printf '%s\n' 'Usage: board.sh {start|wait|status} <step> | claude-find | claude-login | claude-status | doctor | launcher | first-start | answers-ready [--replace] | stop [--force] | support-bundle [--reveal] | uninstall [--yes] | help' \
         'Steps: selftest platform clt node python claude-install deps browser configure'
 }
@@ -38,13 +45,23 @@ cb_status() {
 
 cb_command=${1-}
 cb_step=${2-board}
+if [ "$(cb_tools_uname -s)" = Linux ]; then
+    case "$cb_command" in run|help) ;; *) cb_usage >&2; exit 2 ;; esac
+fi
 case "$cb_command" in
     help)
         [ "$#" -eq 1 ] || { cb_usage >&2; exit 2; }
         cb_usage
-        printf '%s\n' 'start: launch a worker; wait: poll for up to 110 seconds.' \
-            'status: read the current result without waiting. selftest is for tests and CI only.'
+        if [ "$(cb_tools_uname -s)" = Linux ]; then
+            printf '%s\n' 'run: execute one step in the foreground; retry after STEP_BUSY.'
+        else
+            printf '%s\n' 'start: launch a worker; wait: poll for up to 110 seconds.' \
+                'status: read the current result without waiting. selftest is for tests and CI only.'
+        fi
         exit 0 ;;
+    run)
+        [ "$#" -eq 2 ] && [ "$(cb_tools_uname -s)" = Linux ] || { cb_usage >&2; exit 2; }
+        case "$cb_step" in node|python|claude-install|deps|browser|configure|doctor) ;; *) cb_usage >&2; exit 2 ;; esac ;;
     start|wait|status)
         [ "$#" -eq 2 ] || { cb_usage >&2; exit 2; }
         case "$cb_step" in selftest|platform|clt|node|python|claude-install|deps|browser|configure) ;; *) cb_usage >&2; exit 2 ;; esac ;;
@@ -88,6 +105,9 @@ if [ "$(/usr/bin/uname -s)" = Darwin ]; then
     source "$cb_board_root/install/mac/launch.sh" || { cb_line "$cb_step" fail WORKER_START; exit 20; }
 fi
 case "$cb_command" in
+    run)
+        source "$cb_board_root/install/linux/run.sh" || { cb_line "$cb_step" fail PROTOCOL_ERROR; exit 20; }
+        cb_linux_run "$cb_step" ;;
     answers-ready)
         cb_answers_state=$(cb_home) || cb_answers_state=''
         if cb_answers_code=$(/usr/bin/perl -MFcntl=:DEFAULT,:mode -e '
@@ -168,6 +188,7 @@ case "$cb_result" in
     0|10|20|30) exit "$cb_result" ;;
     *)
         if [ -n "${cb_protocol_error-}" ]; then printf '%s\n' "$cb_protocol_error"
+        elif [ "$cb_tools_system" = Linux ]; then cb_message install.mac.PROTOCOL_ERROR 2>/dev/null
         else /usr/bin/plutil -extract 'install\.mac\.PROTOCOL_ERROR' raw -o - "$cb_board_root/install/messages-he.json" 2>/dev/null; fi
         cb_line "$cb_step" fail PROTOCOL_ERROR; exit 20 ;;
 esac

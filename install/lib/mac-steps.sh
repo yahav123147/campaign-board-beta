@@ -70,7 +70,7 @@ cb_mac_version_ge() {
         for(i=1;i<=3;i++) {if(v[i]+0>m[i]+0) exit 0; if(v[i]+0<m[i]+0) exit 1} exit 0
     }'
 }
-cb_mac_rule() { /usr/bin/plutil -extract "$1" raw -o - "$cb_board_root/install/rules.json"; }
+cb_mac_rule() { cb_tools_json "$1" "$cb_board_root/install/rules.json"; }
 
 # Single native tools in workers retain the worker process group and lock fd.
 cb_mac_native_bound() { /usr/bin/perl -e 'alarm shift; exec @ARGV; exit 2' "$@"; }

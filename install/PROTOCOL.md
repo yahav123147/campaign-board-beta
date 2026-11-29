@@ -19,8 +19,8 @@ no other text. Hebrew text MUST come from `install/messages-he.json`, selected
 by code, and MUST be printed on its own line before the machine line.
 
 Every entry command MUST return 0 for done (`ok` or `skip`), 10 for user action,
-or 20 for failure. Only `start` and `wait` MAY return 30 for work still running;
-the caller MUST call `wait` again. Library validation or I/O errors return 2;
+or 20 for failure. Only `start`, `wait`, and Linux `run` MAY return 30 for work still running;
+the caller MUST poll the worker again (or retry Linux `run` after busy). Library validation or I/O errors return 2;
 entry commands MUST translate those errors to a failure line and exit 20.
 Library functions return to their caller except the documented worker signal
 path: `cb_run_attempt` re-raises to its real PID and exits with 128 plus the
@@ -226,7 +226,7 @@ temporary plists, created as `.job.<step>.XXXXXX`. Other steps' temporary files 
 
 `board.sh status` takes an immediate read-only snapshot. A terminal snapshot
 prints its stored last line and returns 0, 10 or 20. Running snapshots print
-`running/WORKER_RUNNING` with exit 0 (only start and wait use exit 30). Missing
+`running/WORKER_RUNNING` with exit 0 (start, wait, and Linux run use exit 30). Missing
 status returns `fail/WORKER_LOST` with exit 20, without marking state lost.
 On Mac, when the matching owner records a gone or reused worker PID, the current status is still running,
 and the step lock remains held, running `wait` and `status` responses instead print
@@ -595,6 +595,94 @@ Thus their phase snapshot remains read-only, but the completion marker may be
 created or refreshed. Running, failed, stale and user-action results do not
 complete a step. An I/O failure is surfaced as `PROTOCOL_ERROR` by board.sh.
 
+
+## Linux foreground core
+
+`board.sh run <step>` is available only on Linux. Its fixed step list is `node`,
+`python`, `claude-install`, `deps`, `browser`, `configure`, and `doctor`.
+Darwin and invalid arguments return usage/2. On Linux, commands other than
+`run` and `help` also return usage/2. Root returns `RUN_AS_ROOT`/20 before any library loads or argument validation
+on both platforms. For `run <step>`, the result names the requested step.
+Ubuntu 24.04 on x86_64 is required, otherwise `PLATFORM_UNSUPPORTED`/20.
+Before `run`, the root packages action must provide `python3` and `perl`
+with `perl-modules` (including JSON::PP, Fcntl and File::Temp).
+The Windows worker holds this process in its foreground; there is no Linux
+background worker, launcher, or separate attempt publication for this command.
+
+`run` acquires the protocol step lock on fd 9 and retains it through the step
+and its children. Busy returns one `running/STEP_BUSY` line and 30. Completed
+commands print their catalog notices and exactly one validated result line
+as the last non-empty line,
+with exit 0, 10, or 20. Tool output stays in private step logs. Doctor appends
+its JSON summary to `logs/doctor.log`. Successful steps record installation
+completion under the same lock.
+
+The saved account `env` is loaded before each Linux step. Account database
+paths determine the home, and Linux CA variables use
+`/etc/ssl/certs/ca-certificates.crt`. Linux downloads use the `both`/`windows`
+endpoint entries, isolated system Python for JSON, and `sha256sum` for hashes.
+They never select a curl SSL backend. Linux uses pinned Node and uv archives,
+apt `/usr/bin/python3.12` with uv Python downloads disabled, and Chromium
+without system package installation. Missing apt Python is
+`PYTHON_MISSING_APT`/20. Platform detection parses os-release without Python.
+Linux Claude candidates from saved state, PATH or `.local/bin/claude` must
+resolve directly into the account's `.local/share/claude/versions/` directory,
+with a strict numeric `major.minor.patch` filename. The target must be an owned
+regular ELF executable with one link and no group/other write permission.
+Before executing any candidate, fetch its version's `manifest.json` from
+`https://downloads.claude.ai/claude-code-releases/` through the allowlisted
+HTTPS fetch with a 64 KB cap. Isolated Python validates the `linux-x64` entry's
+lowercase SHA-256 checksum and positive integer size. The binary is opened
+once, checked and hashed through that descriptor, then executed through
+`/proc/self/fd/<n>` using the same descriptor. This prevents path replacement
+between the check and the `--version` probe; it does not freeze file contents.
+A process running as the buyer's own user can change those contents, the
+board's own scripts and its settings. Such same-user tampering is outside
+what any check here can stop; the Mac codesign check has the same limit.
+Missing or mismatching manifests
+reject the candidate without execution. The official installer is the fallback;
+its installed candidate must pass the same checks and minimum version probe.
+Saved `CAMPAIGN_COUNCIL_CLAUDE_BIN` is `<account home>/.local/bin/claude` when
+that account-owned symlink points in exactly one hop to the verified versions
+file, so native self-updates remain visible. Its raw link text must equal the
+canonical absolute versions path or its canonical relative path from `.local/bin`.
+Its parent must be the literal, resolved `<account home>/.local/bin` path.
+For both links and direct versions paths, every directory from home through
+`.local/share/claude/versions` must be a real directory owned by the account,
+with no group/other write permission. Links also require that rule for `.local/bin`.
+Every ancestor from `/` to home's parent must be a real directory owned by root
+or the account, with no group/other write permission unless sticky. Home itself
+must satisfy the stricter account-owned, non-writable rule even when sticky.
+Before validating candidates, Linux `claude-install` removes group/other write
+permission from exactly these existing account-owned real directories:
+`.local`, `.local/bin`, `.local/share`, `.local/share/claude` and
+`.local/share/claude/versions`. It never follows a directory link, changes home
+itself or a foreign-owned directory, or adds permissions. This repairs existing
+0775 directories from umask 002 to 0755; offline checks remain strict and never
+repair permissions. Without a safe link, save the verified versions file path
+only when its own directory checks pass. Unsafe directories that cannot be
+repaired cause `CLAUDE_INSTALL_FAILED`, without saving a path inside them.
+Linux configure, launcher and doctor
+repeat the offline structural checks on the saved path's current target:
+location, owner, mode, single link and ELF, plus these strict symlink rules
+whenever the saved path differs from its resolved target. Doctor fails with
+`DOCTOR_FAIL` before running `doctor.mjs` if the saved path fails those checks.
+The app runs the saved path on every agent start without repeating the check.
+A self-updated version is checked structurally only; the release-manifest hash
+covers the version installed by `claude-install`.
+Mac signature checks remain Mac-only.
+Configure uses the shared finish implementation with
+`inbox/answers.json`; successful configuration removes that answers file.
+
+`CAMPAIGN_BOARD_TEST=1` additionally gates absolute `CAMPAIGN_BOARD_UNAME` and
+`CAMPAIGN_BOARD_OS_RELEASE` fixtures. Production always uses `/usr/bin/uname`
+and `/etc/os-release`; curl and tools-lock overrides are also test-only.
+Linux `run` unsets `CAMPAIGN_BOARD_STATE_DIR` before acquiring its lock unless
+`CAMPAIGN_BOARD_TEST=1`, keeping production state in the account's default path.
+Docker integration tests require
+`CAMPAIGN_BOARD_DOCKER=1`; real Node/uv/Python/Claude downloads additionally require
+`CAMPAIGN_BOARD_REAL_DOWNLOADS=1`.
+
 ## Verified Mac entry
 
 `install/mac/bootstrap.sh <owner/repo> <sha>` accepts `prepare`,
@@ -837,3 +925,68 @@ returns `need-user/UNINSTALL_PARTIAL` (helper exit 6, command exit 10), with kep
 notes and a catalog instruction to repeat the same request. It never prints the
 uninstalled message. Complete removal returns `ok/UNINSTALL_OK`; a repeat with no state is
 `skip/UNINSTALL_NOTHING`. Only `--yes` is accepted; the board and business folders always remain.
+
+## WSL root provisioner launch and recovery
+
+Copy the verified script to `/root/campaign-board-provision.sh` with mode 0700
+and root ownership. The Windows caller must use this exact launch boundary,
+passing each argument separately:
+
+```text
+wsl.exe -d Ubuntu-24.04 -u root --exec /usr/bin/env -i /usr/bin/bash -p /root/campaign-board-provision.sh <action> [name]
+```
+
+Both `env -i` and `bash -p` are required. Sanitizing inside a script cannot
+prevent Bash from reading an inherited startup file before the first line.
+The script also re-executes with a minimal environment and starts isolated
+Python with explicit environment values. Test overrides are allowed only with
+`CAMPAIGN_BOARD_TEST=1` and only for the fixed hook names in the script.
+
+Package output goes to `/var/lib/campaign-board/provision.log` (0600), in a
+root-owned 0700 directory. Nothing under `/var/log` is required. Package runs
+record the initial `unattended-upgrades` state and restore either active or
+inactive on success, failure, or interruption. HUP, INT, and TERM are recorded
+while a child runs; apt and dpkg finish before restoration. Service operations
+are bounded; a timeout reports `APT_BUSY`. `apt-daily-upgrade.timer` is not
+paused, so package lock retries remain necessary.
+
+All actions start in `/` and hold the same safe 0600
+`/var/lib/campaign-board/lock` for their duration. Contention waits up to 60
+seconds, then returns `ROOT_BUSY`. A cleaned shell with an unexpected
+variable returns `ROOT_FAILED` instead of re-executing again.
+
+Created-user ownership records contain `name:uid:token`, with
+`1000 <= uid < 60000` and a random 16-hex token matching the account GECOS
+`campaign-board-<token>`. A durable `name:pending:token` precedes useradd.
+Creation refuses any existing `/home/<name>` or `/var/mail/<name>` path and
+passes `/home/<name>` explicitly as the new home. A read-only parse of
+`/etc/login.defs` also checks `MAIL_DIR/<name>` (default `/var/mail`). When
+`MAIL_FILE` is set, the home check already covers that spool.
+Creation finalizes ownership and locks the password before reporting an
+interruption. Retry recovers only accounts matching the token. Legacy
+`name:uid` records are not ownership proof and were never released.
+Uninstall keeps ownership until all other cleanup records for that name are
+gone, so failures after user deletion remain retryable.
+
+Before an owned account replaces a buyer default, the configuration undo record
+`/etc/wsl.conf.campaign-board.undo` saves the current value or absence; it stays
+unchanged across owned defaults and is refreshed whenever a buyer default is
+replaced.
+Uninstall restores that state only when removing the current default account,
+preserves buyer edits, removes only the default line if no record exists, and
+deletes the file only when it was originally absent and is empty after restoration.
+The record is removed once no owned default remains, pending accounts cannot be
+selected, and the first backup is diagnostic only and is never restored.
+A buyer who selects one of our accounts by hand gets the state saved at our last takeover when that account is uninstalled.
+
+Package, account, and certificate update children use separate sessions so
+terminal signals reach the Python supervisor, which waits before restoring
+service state. Both dpkg and apt
+output are captured and appended to the log. Apt lock diagnostics retry every
+10 seconds within the same 300-second deadline; timeout returns `APT_BUSY`.
+
+CA import accepts exactly one certificate, including exactly one DER payload
+inside the PEM block. It stores and hashes canonical OpenSSL PEM output, and
+records success only after the trust-store update completes and the expected
+`/etc/ssl/certs/campaign-board-filter.pem` symlink resolves to that certificate.
+An identical file without verified success is retried.

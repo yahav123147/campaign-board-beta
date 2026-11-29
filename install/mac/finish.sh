@@ -2,6 +2,7 @@
 source "$cb_board_root/install/mac/claude.sh" || return 2
 
 cb_finish_init() {
+    if [ "$(cb_tools_uname -s)" = Linux ]; then cb_tools_linux_env || return 2; fi
     cb_mac_init || return 2
     cb_tools="$cb_state/tools"
     cb_tools_node_path || return 2
@@ -16,6 +17,7 @@ cb_finish_init() {
     # env is generated shell, just as in the worker. Source it after clearing
     # inherited values so only the saved values enter the allowlist.
     source "$cb_state/env" || return 2
+    if [ "$cb_node_platform" = linux-x64 ]; then cb_tools_linux_ca; fi
     cb_env=("PATH=$cb_node_dir/bin:/usr/bin:/bin:/usr/sbin:/sbin" "HOME=$cb_account_home" "NPM_CONFIG_UPDATE_NOTIFIER=false" "npm_config_ignore_scripts=true" "npm_config_userconfig=/dev/null" "npm_config_strict_ssl=true")
     for cb_name in TMPDIR CURL_CA_BUNDLE SSL_CERT_FILE NODE_EXTRA_CA_CERTS npm_config_cafile REQUESTS_CA_BUNDLE CAMPAIGN_COUNCIL_CLAUDE_BIN; do
         [ -z "${!cb_name-}" ] || cb_env[${#cb_env[@]}]="$cb_name=${!cb_name}"
@@ -23,6 +25,13 @@ cb_finish_init() {
 }
 
 cb_finish_node() { /usr/bin/env -i "${cb_env[@]}" "$cb_node_dir/bin/node" "$@"; }
+
+cb_finish_claude_valid() {
+    cb_claude_valid_path "${CAMPAIGN_COUNCIL_CLAUDE_BIN-}" || return 2
+    if [ "$cb_tools_system" = Linux ]; then
+        cb_tools_linux_claude "$CAMPAIGN_COUNCIL_CLAUDE_BIN" "$cb_account_home" || return 2
+    fi
+}
 
 cb_configure_ready() {
     local cb_state cb_tools cb_node_dir cb_node_version cb_node_platform cb_uv_target cb_account_home cb_helper cb_env=()
@@ -48,11 +57,12 @@ cb_configure_result() {
 
 cb_configure() {
     local cb_state cb_tools cb_node_dir cb_node_version cb_node_platform cb_uv_target cb_account_home cb_helper cb_env=()
-    local cb_output cb_rc cb_line_value cb_status=fail cb_code=CONFIGURE_FAILED cb_key=configure.failed
-    if cb_finish_init 2>/dev/null && cb_claude_valid_path "${CAMPAIGN_COUNCIL_CLAUDE_BIN-}" &&
+    local cb_answers=${1-} cb_output cb_rc cb_line_value cb_status=fail cb_code=CONFIGURE_FAILED cb_key=configure.failed
+    if cb_finish_init 2>/dev/null && cb_finish_claude_valid &&
         cb_finish_node "$cb_helper" claude-path "$CAMPAIGN_COUNCIL_CLAUDE_BIN" >/dev/null 2>&1; then
+        [ -n "$cb_answers" ] || cb_answers="$cb_state/answers.json"
         CDPATH= cd -- "$cb_board_root" || return 2
-        if [ ! -e "$cb_state/answers.json" ] && [ ! -L "$cb_state/answers.json" ] && [ -f "$cb_board_root/.env.local" ]; then
+        if [ ! -e "$cb_answers" ] && [ ! -L "$cb_answers" ] && [ -f "$cb_board_root/.env.local" ]; then
             cb_finish_node "$cb_helper" configure-present "$cb_board_root" >/dev/null 2>&1; cb_rc=$?
             if [ "$cb_rc" -eq 10 ]; then
                 cb_status=need-user; cb_code=CONFIGURE_BUSY; cb_key=configure.busy
@@ -61,12 +71,12 @@ cb_configure() {
             fi
             cb_configure_result "$cb_status" "$cb_code" "$cb_key"; return $?
         fi
-        cb_output=$(cb_finish_node "$cb_board_root/scripts/configure-client.mjs" --answers "$cb_state/answers.json" 2>/dev/null); cb_rc=$?
+        cb_output=$(cb_finish_node "$cb_board_root/scripts/configure-client.mjs" --answers "$cb_answers" 2>/dev/null); cb_rc=$?
         cb_line_value=$(printf '%s\n' "$cb_output" | /usr/bin/awk '/^@@board / {line=$0} END {print line}')
         # Fixed code mapping also rejects a script crash or unexpected output.
         case "$cb_rc:$cb_line_value" in
             '0:@@board step=configure status=ok code=CONFIGURE_OK')
-                if /bin/rm -f "$cb_state/answers.json" 2>/dev/null && cb_finish_claude_env 2>/dev/null; then
+                if /bin/rm -f "$cb_answers" 2>/dev/null && cb_finish_claude_env 2>/dev/null; then
                     cb_status=ok; cb_code=CONFIGURE_OK; cb_key=configure.ok
                 fi ;;
             '10:@@board step=configure status=need-user code=CONFIGURE_BUSY') cb_status=need-user; cb_code=CONFIGURE_BUSY; cb_key=configure.busy ;;
@@ -75,12 +85,12 @@ cb_configure() {
             '20:@@board step=configure status=fail code=CONFIGURE_ANSWERS_INVALID') cb_code=CONFIGURE_ANSWERS_INVALID; cb_key=configure.answers_invalid ;;
             '20:@@board step=configure status=fail code=CONFIGURE_EXISTS')
                 cb_code=CONFIGURE_EXISTS; cb_key=configure.exists
-                cb_finish_node "$cb_helper" configure-present "$cb_board_root" "$cb_state/answers.json" >/dev/null 2>&1; cb_rc=$?
+                cb_finish_node "$cb_helper" configure-present "$cb_board_root" "$cb_answers" >/dev/null 2>&1; cb_rc=$?
                 if [ "$cb_rc" -eq 10 ]; then
                     cb_status=need-user; cb_code=CONFIGURE_BUSY; cb_key=configure.busy
                 elif [ "$cb_rc" -eq 0 ]; then
                     cb_code=CONFIGURE_FAILED; cb_key=configure.failed
-                    if /bin/rm -f "$cb_state/answers.json" 2>/dev/null && cb_finish_claude_env 2>/dev/null; then
+                    if /bin/rm -f "$cb_answers" 2>/dev/null && cb_finish_claude_env 2>/dev/null; then
                         cb_status=ok; cb_code=CONFIGURE_PRESENT; cb_key=configure.ok
                     fi
                 fi ;;
@@ -99,6 +109,9 @@ cb_doctor_body() {
     cb_preview=$(cb_finish_node "$cb_helper" preview "$cb_board_root/.env.local") || return 2
     [[ $cb_port =~ ^431[0-9]$ ]] && [[ $cb_preview =~ ^[0-9]{4,5}$ ]] || return 2
     /usr/bin/env -i "${cb_env[@]}" PORT="$cb_port" PREVIEW_PORT="$cb_preview" "$cb_node_dir/bin/node" "$cb_board_root/scripts/doctor.mjs" --json > "$cb_doctor_file" 2>/dev/null; cb_rc=$?
+    if [ "$cb_node_platform" = linux-x64 ]; then
+        /bin/cat "$cb_doctor_file" >> "$cb_state/logs/doctor.log" || return 2
+    fi
     cb_ids=$(cb_finish_node "$cb_helper" doctor-result "$cb_doctor_file" 2>/dev/null); cb_parse=$?
     while IFS= read -r cb_id; do
         [[ $cb_id =~ ^[a-z0-9-]{1,40}$ ]] || continue
@@ -120,6 +133,9 @@ cb_doctor() (
     trap cb_doctor_exit EXIT
     trap 'cb_rc=20; exit 20' HUP INT TERM
     cb_finish_init 2>/dev/null || exit 20
+    if [ "$cb_tools_system" = Linux ]; then
+        cb_finish_claude_valid || exit 20
+    fi
     cb_mktemp=$(cb_mac_tool DOCTOR_MKTEMP /usr/bin/mktemp) && cb_rm=$(cb_mac_tool DOCTOR_RM /bin/rm) || exit 20
     cb_doctor_file=$("$cb_mktemp" "$cb_state/.doctor.XXXXXX" 2>/dev/null) || { cb_doctor_file=''; exit 20; }
     cb_mac_foreground_bound 90 cb_doctor_body 2>/dev/null; cb_rc=$?
@@ -156,7 +172,7 @@ cb_launcher() {
     local cb_state cb_tools cb_node_dir cb_node_version cb_node_platform cb_uv_target cb_account_home cb_helper cb_env=()
     local cb_name cb_target cb_code=LAUNCHER_OK
     cb_finish_init 2>/dev/null || return 2
-    cb_claude_valid_path "${CAMPAIGN_COUNCIL_CLAUDE_BIN-}" || return 2
+    cb_finish_claude_valid || return 2
     cb_name=$(cb_message launcher.name) || return 2
     case "$cb_name" in ''|*/*|*[[:cntrl:]]*) return 2 ;; esac
     cb_target="$cb_account_home/Desktop/$cb_name"
