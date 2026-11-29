@@ -284,6 +284,7 @@ class PureTests(unittest.TestCase):
         with self.assertRaises((ValueError, OSError)):
             self.write_owned_config("board")
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the root script validates certificates with Ubuntu OpenSSL; other OpenSSL builds parse truncated PEM differently")
     def test_ca_validation(self):
         openssl = shutil.which("openssl")
         self.assertIsNotNone(openssl)

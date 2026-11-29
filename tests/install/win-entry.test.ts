@@ -142,7 +142,7 @@ for (const shell of powershells.length ? powershells : ["unavailable"]) describe
     expect((await fs.stat(path.join(f.release, "hello.txt"))).mtimeMs).toBe(before.mtimeMs);
     for (const record of (await fs.readFile(f.env.RECORD, "utf8")).trim().split("\n").map(line => JSON.parse(line))) {
       expect(record.args).toEqual(["-q", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-filesize", "268435456", "--ssl-revoke-best-effort", "--retry", "3", "-o", expect.stringMatching(/^board-[a-f0-9]{32}\.zip\.part$/), url]);
-      expect(record.args.join(" ")).not.toContain(f.local); expect(record.cwd).toBe(path.join(f.state, "dl"));
+      expect(record.args.join(" ")).not.toContain(f.local); expect(await fs.realpath(record.cwd)).toBe(await fs.realpath(path.join(f.state, "dl"))); // macOS reports temp folders under /private
     }
     await fs.writeFile(path.join(f.release, "hello.txt"), "broken");
     result(await run(shell, f, script), "BOOT_OK", 0);
