@@ -1044,7 +1044,23 @@ with tarfile.open(sys.argv[1]) as t, zipfile.ZipFile(sys.argv[2]) as z:
         for file in ['SKILL.md', 'fixes.md', 'messages-he.md']:
             assert read('campaign-council/.claude/skills/campaign-board/' + file) == (pathlib.Path(sys.argv[3]) / 'client/claude-skill/campaign-board' / file).read_bytes()
         assert read('campaign-council/.gitignore') == b'/dist\\n/AGENTS.md\\n/CLAUDE.md\\n/.claude/settings.local.json\\n'
-    t.extractall(sys.argv[4], filter='data')
+    if hasattr(tarfile, 'data_filter'):
+        t.extractall(sys.argv[4], filter='data')
+    else:
+        destination = pathlib.Path(sys.argv[4]).resolve()
+        def inside(name):
+            resolved = (destination / name).resolve()
+            return resolved == destination or destination in resolved.parents
+        for member in t.getmembers():
+            name = pathlib.PurePosixPath(member.name)
+            assert not name.is_absolute() and '..' not in name.parts
+            assert inside(name) and (member.isfile() or member.isdir() or member.issym() or member.islnk())
+            if member.issym() or member.islnk():
+                link = pathlib.PurePosixPath(member.linkname)
+                assert not link.is_absolute() and '..' not in link.parts
+                target = name.parent / link if member.issym() else link
+                assert inside(target)
+        t.extractall(sys.argv[4])
     zip_root = pathlib.Path(sys.argv[4] + '-zip')
     z.extractall(zip_root)
     folders = lambda root: {str(p.relative_to(root)) for p in root.rglob('*') if p.is_dir()}

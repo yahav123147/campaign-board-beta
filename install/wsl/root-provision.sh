@@ -574,6 +574,22 @@ def validate_ca(data):
         raise Refused("CA_INVALID")
     try:
         der = base64.b64decode(re.sub(rb"\s", b"", match[1]), validate=True)
+        # Require exactly one minimally encoded, definite-length DER SEQUENCE.
+        # Do this independently of OpenSSL, which may tolerate extra bytes.
+        if len(der) < 2 or der[0] != 0x30:
+            raise ValueError()
+        length = der[1]
+        offset = 2
+        if length & 0x80:
+            count = length & 0x7f
+            if not 1 <= count <= 4 or len(der) < offset + count or der[offset] == 0:
+                raise ValueError()
+            length = int.from_bytes(der[offset:offset + count], "big")
+            offset += count
+            if length < 128:
+                raise ValueError()
+        if offset + length != len(der):
+            raise ValueError()
         for args in (["-outform", "DER"], ["-noout", "-ext", "basicConstraints"], ["-outform", "PEM"]):
             result = execute([command("openssl"), "x509", *args], input=data, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
             if result.returncode or (args == ["-outform", "DER"] and result.stdout != der) or (args[0] == "-noout" and not re.search(rb"\bCA:TRUE\b", result.stdout)):

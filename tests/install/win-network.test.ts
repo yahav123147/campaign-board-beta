@@ -19,7 +19,34 @@ const copiedSkiRoot = fixtureCert("copied-ski-root"), nonCaRoot = fixtureCert("n
 const mozillaList = `${hash(mozillaRoot.raw)} ${"11".repeat(20)}\n`;
 const issuerMozilla = fixtureCert("issuer-mozilla-root"), issuerWindows = fixtureCert("issuer-windows-root");
 const issuerCross = fixtureCert("issuer-cross"), issuerNoKey = fixtureCert("issuer-cross-no-key");
+const issuerLeaf = fixtureCert("issuer-leaf"), issuerIntermediate = fixtureCert("issuer-intermediate");
+const copiedSkiLeaf = fixtureCert("copied-ski-leaf"), wrongKeyCross = fixtureCert("issuer-cross-wrong-key");
+const encodedSelfSigned = fixtureCert("encoded-self-signed-root");
+const encodedDistinctSki = fixtureCert("encoded-self-signed-distinct-ski");
 const issuerMozillaList = `${hash(issuerMozilla.raw)} ${"33".repeat(20)}\n`;
+// Shared by the Windows persistence tests and the portable PowerShell classifier tests.
+const akiCases = [
+  { name: "real cross-sign sent outside the built chain", list: issuerMozillaList,
+    built: [issuerLeaf, issuerIntermediate, issuerWindows], sent: [issuerLeaf, issuerIntermediate, issuerCross], exported: null },
+  { name: "full built chain through the Mozilla root", list: issuerMozillaList,
+    built: [issuerLeaf, issuerIntermediate, issuerCross, issuerMozilla], sent: [], exported: null },
+  // No Mozilla fingerprint or non-root SKI matches; only the built AKI call can pass.
+  { name: "cross-sign as Windows anchor with only the Mozilla issuer key listed", list: `${"0".repeat(64)} ${"33".repeat(20)}\n`,
+    built: [issuerLeaf, issuerIntermediate, issuerCross], sent: [], exported: null },
+  { name: "different-subject Mozilla AKI in a valid built chain", list: mozillaList,
+    built: [copiedSkiLeaf, copiedSkiRoot], sent: [], exported: copiedSkiRoot },
+  { name: "different-subject Mozilla AKI in a sent certificate", list: mozillaList,
+    built: [copiedSkiRoot], sent: [copiedSkiLeaf], exported: copiedSkiRoot },
+  { name: "sent certificate copying the root subject with a different public key", list: issuerMozillaList,
+    built: [issuerLeaf, issuerIntermediate, issuerWindows], sent: [wrongKeyCross], exported: issuerWindows },
+  { name: "self-signed anchor with differently encoded names and Mozilla AKI equal to SKI", list: issuerMozillaList,
+    built: [encodedSelfSigned], sent: [], exported: encodedSelfSigned },
+  { name: "sent self-signed certificate with differently encoded names and Mozilla AKI equal to SKI", list: issuerMozillaList,
+    built: [encodedSelfSigned], sent: [encodedSelfSigned], exported: encodedSelfSigned },
+  // SKI differs from the Mozilla AKI, so only the decoded-name self-issued rule rejects it.
+  { name: "self-signed anchor with differently encoded names and a Mozilla AKI different from its SKI", list: issuerMozillaList,
+    built: [encodedDistinctSki], sent: [], exported: encodedDistinctSki },
+];
 async function directory() { const dir = await fs.mkdtemp(path.join(os.tmpdir(), "board-network-")); temporary.push(dir); return dir; }
 afterEach(async () => { await Promise.all(temporary.splice(0).map(dir => fs.rm(dir, { recursive: true, force: true }))); });
 async function run(file: string, args: string[], cwd: string, env: NodeJS.ProcessEnv) {
@@ -70,8 +97,10 @@ process.stdin.on('data', x=>chunks.push(x)); process.stdin.on('end',()=>{
   const calls = async (): Promise<{ args: string[]; bytes: string }[]> => (await fs.readFile(record, "utf8")).trim().split("\n").map(line => JSON.parse(line));
   return { dir, state, release, observation, record, env, invoke, observe, calls };
 }
-for (const shell of powershells.length ? powershells : ["unavailable"]) // Private-file protection uses Windows ACLs and the module only runs on Windows; pwsh on the macOS and
-// Ubuntu runners cannot exercise it, so these cases run on Windows only.
+// On macOS/Ubuntu pwsh, the old chmod fallback rejected the fixture path's space
+// and apostrophe (NATIVE_ARGUMENT_INVALID -> ENTRY_STATE), and Get-Item without
+// -Force missed dot-temp files. Private-file protection now rejects Unix by design.
+for (const shell of powershells.length ? powershells : ["unavailable"])
   describe.skipIf(!powershells.length || process.platform !== "win32")(`Windows network (${shell})`, { timeout: 120000 }, () => {
   it("compiles the native TLS helper on the selected PowerShell", async () => {
     const dir = await directory();
@@ -111,7 +140,7 @@ for (const shell of powershells.length ? powershells : ["unavailable"]) // Priva
     result(await f.invoke("ca"), "ca", "skip", "NET_CLEAN", 0);
     await expect(fs.stat(f.record)).rejects.toThrow();
   });
-  it.each([true, false])("does not trust a copied Mozilla SKI on the root (Windows trusted: %s)", async trusted => {
+  it.each([true, false])("does not trust a self-issued root with copied Mozilla SKI and matching AKI (Windows trusted: %s)", async trusted => {
     const f = await windowsFixture(mozillaList, shell);
     await f.observe([chain("a", [copiedSkiRoot], trusted), chain("b", [copiedSkiRoot], trusted)]);
     result(await f.invoke("network"), "network", trusted ? "ok" : "fail", trusted ? "NET_INSPECTED" : "NET_UNTRUSTED", trusted ? 0 : 20);
@@ -125,18 +154,34 @@ for (const shell of powershells.length ? powershells : ["unavailable"]) // Priva
       await expect(fs.stat(path.join(f.state, "network.json"))).rejects.toThrow();
     }
   });
-  it.each(["sent", "built"])("recognizes a Mozilla issuer AKI in the %s certificates", async location => {
-    const f = await windowsFixture(issuerMozillaList, shell);
-    const built = location === "sent" ? [issuerWindows] : [issuerCross, issuerWindows];
-    const sent = location === "sent" ? [issuerCross] : [];
+  it.each(akiCases)("classifies $name and persists the expected PEM", async ({ list, built, sent, exported }) => {
+    const f = await windowsFixture(list, shell);
     await f.observe([chain("a", built, true, true, false, sent), chain("b", built, true, true, false, sent)]);
-    result(await f.invoke("network"), "network", "ok", "NET_CLEAN", 0);
+    result(await f.invoke("network"), "network", "ok", exported ? "NET_INSPECTED" : "NET_CLEAN", 0);
     const record = JSON.parse(await fs.readFile(path.join(f.state, "network.json"), "utf8"));
-    expect(record.inspectionRootFingerprint).toBeNull();
-    expect(record.hosts.every((host: { Mozilla: boolean }) => host.Mozilla)).toBe(true);
-    await expect(fs.stat(path.join(f.state, "filter.pem"))).rejects.toThrow();
-    result(await f.invoke("ca"), "ca", "skip", "NET_CLEAN", 0);
-    await expect(fs.stat(f.record)).rejects.toThrow();
+    expect(record.inspectionRootFingerprint).toBe(exported ? hash(exported.raw) : null);
+    expect(record.hosts.every((host: { Mozilla: boolean }) => host.Mozilla === !exported)).toBe(true);
+    if (exported) expect(await fs.readFile(path.join(f.state, "filter.pem"), "utf8")).toBe(exported.toString());
+    else {
+      await expect(fs.stat(path.join(f.state, "filter.pem"))).rejects.toThrow();
+      result(await f.invoke("ca"), "ca", "skip", "NET_CLEAN", 0);
+      await expect(fs.stat(f.record)).rejects.toThrow();
+    }
+  });
+  it("protects private files even when the OS environment variable is spoofed", async () => {
+    const dir = await directory(), target = path.join(dir, "private file's.tmp");
+    await fs.writeFile(target, "unchanged");
+    const script = `
+$ErrorActionPreference = 'Stop'
+. $env:NETWORK_LIBRARY
+Set-NetworkPrivateFile $env:TARGET
+$acl = Get-Acl -LiteralPath $env:TARGET
+if (!$acl.AreAccessRulesProtected -or @($acl.Access | Where-Object IsInherited).Count) { exit 1 }
+`;
+    const r = await run(shell, ["-NoProfile", "-NonInteractive", "-Command", script], dir,
+      { ...process.env, OS: "Unix", TARGET: target, NETWORK_LIBRARY: path.join(root, "install/windows/lib/network.ps1") });
+    expect(r.stderr).toBe(""); expect(r.code).toBe(0);
+    expect(await fs.readFile(target, "utf8")).toBe("unchanged");
   });
   it.each([true, false])("exports only a trusted filter CA when no Mozilla identifier matches (trusted: %s)", async trusted => {
     const f = await windowsFixture(issuerMozillaList, shell);
@@ -151,13 +196,16 @@ for (const shell of powershells.length ? powershells : ["unavailable"]) // Priva
 $ErrorActionPreference = 'Stop'
 . $env:NETWORK_LIBRARY
 Initialize-NetworkProbe
-foreach ($name in @('issuer-cross', 'issuer-cross-no-key')) {
+foreach ($name in @('issuer-cross', 'issuer-cross-no-key', 'copied-ski-root')) {
     $cert = New-Object Security.Cryptography.X509Certificates.X509Certificate2 (Join-Path $env:CERTS ($name + '.crt.txt'))
     try {
         $aki = @($cert.Extensions | Where-Object { $_.Oid.Value -ceq '2.5.29.35' })[0]
         $key = [CampaignBoardNetworkProbe]::AuthorityKeyIdentifier($aki.RawData)
         if ($name -ceq 'issuer-cross') {
             if ($key -cne ('33' * 20)) { throw 'wrong issuer key' }
+        } elseif ($name -ceq 'copied-ski-root') {
+            if ($key -cne ('11' * 20)) { throw 'wrong copied issuer key' }
+            if ([Convert]::ToBase64String($cert.SubjectName.RawData) -cne [Convert]::ToBase64String($cert.IssuerName.RawData)) { throw 'not self-issued' }
         } elseif ($null -ne $key) { throw 'issuer/serial is not a keyIdentifier' }
     } finally { $cert.Dispose() }
 }
@@ -200,7 +248,7 @@ $originalPrivate = (Get-Command Set-NetworkPrivateFile).ScriptBlock
 $script:protectedPaths = @()
 function Set-NetworkPrivateFile {
     param([string]$Path)
-    if ($Path.EndsWith('.tmp') -and (Get-Item -LiteralPath $Path).Length -ne 0) { throw 'data before privacy' }
+    if ($Path.EndsWith('.tmp') -and (Get-Item -LiteralPath $Path -Force).Length -ne 0) { throw 'data before privacy' }
     $script:protectedPaths += $Path
     & $originalPrivate $Path
 }
@@ -284,6 +332,49 @@ for ($round = 0; $round -lt 2; $round++) {
   });
 });
 
+for (const shell of powershells.length ? powershells : ["unavailable"])
+  it.skipIf(!powershells.length || process.platform === "win32")(`refuses private-file protection on Unix despite a spoofed OS (${shell})`, async () => {
+    const dir = await directory(), target = path.join(dir, "private file's.tmp");
+    await fs.writeFile(target, "unchanged");
+    const script = `
+$ErrorActionPreference = 'Stop'
+. $env:NETWORK_LIBRARY
+try { Set-NetworkPrivateFile $env:TARGET; exit 1 }
+catch { if ($_.Exception.Message -cne 'ENTRY_STATE') { throw } }
+`;
+    const r = await run(shell, ["-NoProfile", "-NonInteractive", "-Command", script], dir,
+      { ...process.env, OS: "Windows_NT", TARGET: target, NETWORK_LIBRARY: path.join(root, "install/windows/lib/network.ps1") });
+    expect(r.stderr).toBe(""); expect(r.code).toBe(0);
+    expect(await fs.readFile(target, "utf8")).toBe("unchanged");
+  });
+
+// Exercise the real classifier on any PowerShell host without changing certificate
+// stores or bypassing the Windows-only private-file protection in production.
+for (const shell of powershells.length ? powershells : ["unavailable"])
+  describe.skipIf(!powershells.length)(`Network AKI classification (${shell})`, () => {
+    it.each(akiCases)("classifies $name", async ({ list, built, sent, exported }) => {
+      const f = await windowsFixture(list, shell);
+      await f.observe([chain("a", built, true, true, false, sent), chain("b", built, true, true, false, sent)]);
+      const script = `
+$ErrorActionPreference = 'Stop'
+foreach ($name in @('native', 'entry', 'phases', 'network')) { . (Join-Path $env:LIB ($name + '.ps1')) }
+$observation = @(Get-NetworkObservation)
+@{ Decision = (Get-NetworkDecision $observation); Hosts = $observation } | ConvertTo-Json -Depth 20 -Compress
+`;
+      const r = await run(shell, ["-NoProfile", "-NonInteractive", "-Command", script], f.dir,
+        { ...f.env, LIB: path.join(f.release, "install/windows/lib") });
+      expect(r.stderr).toBe(""); expect(r.code, r.stdout).toBe(0);
+      const output = JSON.parse(r.stdout);
+      expect(output.Decision).toMatchObject({ Status: "ok", Code: exported ? "NET_INSPECTED" : "NET_CLEAN", ExitCode: 0 });
+      expect(output.Hosts).toHaveLength(2);
+      for (const host of output.Hosts) {
+        expect(host.Mozilla).toBe(!exported);
+        if (exported) expect(Buffer.from(host.Pem).toString("ascii")).toBe(exported.toString());
+        else expect(host.Pem).toBeNull();
+      }
+    }, 120000);
+  });
+
 async function bashFixture() {
   const dir = await directory(), stage = path.join(dir, "stage"), home = path.join(dir, "account"); await fs.mkdir(stage, { mode: 0o700 }); await fs.mkdir(home);
   await fs.copyFile(path.join(root, "install/wsl/net-probe.sh"), path.join(stage, "net-probe.sh"));
@@ -347,6 +438,42 @@ it("models a Windows-only root cross-signed by a different Mozilla issuer key", 
   expect(issuerCross.publicKey.export({ type: "spki", format: "der" })).not.toEqual(issuerMozilla.publicKey.export({ type: "spki", format: "der" }));
   expect(issuerMozillaList).not.toContain(hash(issuerCross.raw));
   expect(issuerMozillaList).not.toContain(hash(issuerWindows.raw));
+  expect(issuerCross.subject).not.toBe(issuerCross.issuer);
+  expect(issuerCross.subject).not.toBe(windowsRoot.subject);
+  expect(issuerLeaf.verify(issuerIntermediate.publicKey)).toBe(true);
+  expect(issuerIntermediate.verify(issuerCross.publicKey)).toBe(true);
+  expect(issuerIntermediate.issuer).toBe(issuerCross.subject);
+});
+it("uses a valid copied-SKI leaf chain and a same-subject certificate with a different key", () => {
+  expect(copiedSkiLeaf.ca).toBe(false);
+  expect(copiedSkiLeaf.issuer).toBe(copiedSkiRoot.subject);
+  expect(copiedSkiLeaf.verify(copiedSkiRoot.publicKey)).toBe(true);
+  expect(copiedSkiLeaf.subject).not.toBe(copiedSkiRoot.subject);
+  expect(wrongKeyCross.subject).toBe(issuerWindows.subject);
+  expect(wrongKeyCross.subject).not.toBe(wrongKeyCross.issuer);
+  expect(wrongKeyCross.publicKey.export({ type: "spki", format: "der" })).not.toEqual(issuerWindows.publicKey.export({ type: "spki", format: "der" }));
+});
+it("uses a self-signed fixture with differently encoded names and an SKI different from its AKI", () => {
+  expect(encodedDistinctSki.verify(encodedDistinctSki.publicKey)).toBe(true);
+  expect(encodedDistinctSki.subject).toBe(encodedDistinctSki.issuer);
+  const name = Buffer.from("Board test encoded root");
+  expect(encodedDistinctSki.raw.includes(Buffer.concat([Buffer.from([0x13, name.length]), name]))).toBe(true);
+  expect(encodedDistinctSki.raw.includes(Buffer.concat([Buffer.from([0x0c, name.length]), name]))).toBe(true);
+  expect(encodedDistinctSki.raw.includes(Buffer.concat([Buffer.from("0603551d0e04160414", "hex"), Buffer.alloc(20, 0x22)]))).toBe(true);
+  expect(encodedDistinctSki.raw.includes(Buffer.concat([Buffer.from("0603551d23041830168014", "hex"), Buffer.alloc(20, 0x33)]))).toBe(true);
+});
+it("uses a self-signed fixture whose equal names have different DER encodings", () => {
+  expect(encodedSelfSigned.verify(encodedSelfSigned.publicKey)).toBe(true);
+  expect(encodedSelfSigned.subject).toBe(encodedSelfSigned.issuer);
+  expect(encodedSelfSigned.ca).toBe(true);
+  const name = Buffer.from("Board test encoded root");
+  expect(encodedSelfSigned.raw.includes(Buffer.concat([Buffer.from([0x13, name.length]), name]))).toBe(true);
+  expect(encodedSelfSigned.raw.includes(Buffer.concat([Buffer.from([0x0c, name.length]), name]))).toBe(true);
+  // DER encodings of SKI (OCTET STRING) and AKI (SEQUENCE, context tag 0).
+  const ski = Buffer.concat([Buffer.from("0603551d0e04160414", "hex"), Buffer.alloc(20, 0x33)]);
+  const aki = Buffer.concat([Buffer.from("0603551d23041830168014", "hex"), Buffer.alloc(20, 0x33)]);
+  expect(encodedSelfSigned.raw.includes(ski)).toBe(true);
+  expect(encodedSelfSigned.raw.includes(aki)).toBe(true);
 });
 it("retains server-sent ExtraStore certificates in the TLS validation callback", async () => {
   const network = await fs.readFile("install/windows/lib/network.ps1", "utf8");

@@ -107,7 +107,7 @@ cb_update_stage_pin() {
 # Run the exact bootstrap a resumed conversation would verify and execute.
 # The caller supplies freshly staged commit bytes, never a checkout executable.
 cb_update_verify() {
-    local cb_expected=$1 cb_bootstrap=$2 cb_repo cb_output cb_name cb_verify_env=()
+    local cb_expected=$1 cb_bootstrap=$2 cb_repo cb_output cb_name cb_verify_status cb_verify_env=()
     cb_repo=$(cb_update_pin verify-bootstrap "$cb_expected" "$cb_bootstrap") || return 1
     [ "$cb_board_root" = "$cb_account_home/campaign-board" ] && [ -d "$cb_board_root" ] &&
         [ ! -L "$cb_board_root" ] || return 1
@@ -118,13 +118,16 @@ cb_update_verify() {
         done
     fi
     cb_output=$(/usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin ${cb_verify_env[@]+"${cb_verify_env[@]}"} \
-        /bin/bash "$cb_bootstrap" "$cb_repo" "$cb_expected" clone 3>&- 4>&- 5>&- 6>&-) || return 1
+        /bin/bash "$cb_bootstrap" "$cb_repo" "$cb_expected" clone 3>&- 4>&- 5>&- 6>&-); cb_verify_status=$?
     # Require exactly one protocol line, in final position, with no extra fields.
     printf '%s\n' "$cb_output" | /usr/bin/perl -e '
+        my $status = shift;
         local $/; my $out = <STDIN>;
         exit 1 unless (() = $out =~ /^\@\@board[^\n]*$/mg) == 1;
-        exit($out =~ /(?:\A|\n)\@\@board step=bootstrap-clone status=skip code=CLONE_PRESENT\n\z/ ? 0 : 1);
-    '
+        # The frozen bootstrap maps its clean-head bound timeout to CLONE_FAILED.
+        exit 75 if $status == 20 && $out =~ /(?:\A|\n)\@\@board step=bootstrap-clone status=fail code=CLONE_FAILED\n\z/;
+        exit($status == 0 && $out =~ /(?:\A|\n)\@\@board step=bootstrap-clone status=skip code=CLONE_PRESENT\n\z/ ? 0 : 1);
+    ' "$cb_verify_status"
 }
 
 cb_update_verify_previous() {
@@ -132,6 +135,9 @@ cb_update_verify_previous() {
     cb_previous_dir=$(/usr/bin/mktemp -d "$cb_state/.update-pin.XXXXXXXX") || return 1
     if cb_update_git show "$cb_previous:install/mac/bootstrap.sh" > "$cb_previous_dir/bootstrap.sh"; then
         cb_update_verify "$cb_previous" "$cb_previous_dir/bootstrap.sh"; cb_verify_rc=$?
+        if [ "$cb_verify_rc" -eq 75 ]; then
+            cb_update_verify "$cb_previous" "$cb_previous_dir/bootstrap.sh"; cb_verify_rc=$?
+        fi
     fi
     /bin/rm -rf -- "$cb_previous_dir"
     return "$cb_verify_rc"

@@ -1500,6 +1500,10 @@ A held reservation returns `need-user/UPDATE_BUSY` with exit 10.
    `git show S:install/mac/bootstrap.sh` in a fresh private pin folder and
    require its SHA-256 to equal the bootstrap hash in the old saved guide's
    block. Run that bootstrap with `<repo> <S> clone` through the same gate.
+   Retry the S gate exactly once only when its first answer is CLONE_FAILED,
+   including the 120-second clean-head bound timeout (reported as CLONE_FAILED
+   by the bootstrap). Do not retry any other answer. Keep both pins and the
+   journal until the gate passes; a second failure remains incomplete rollback.
    Only verified bootstrap bytes and CLONE_PRESENT for S permit restoring
    the byte-identical old saved guide and clearing
    the journal. Release state remains unchanged on these failures. If rollback
@@ -1669,7 +1673,7 @@ with the saved instruction named. After a match, every request reads only the sa
 The saved instruction's resume steps 0-2 verify the checkout before any board
 command or fixes read. A missing saved copy has its own message directing buyers
 to copy the original installation sentence from the signup page and add their
-request. This Mac skill does not run on Windows.
+request. This Mac skill does not run on Windows or Linux.
 
 Open maps to `first-start`, stop to `stop`, diagnosis to `doctor` (which runs
 `doctor --json` internally), support to `support-bundle --reveal`, and removal to
@@ -1694,12 +1698,25 @@ and subject key identifier are compared with the shipped, manifest-verified
 fingerprint is listed, or a non-root element's key identifier is listed (a
 cross-signed Mozilla key). The last element is the root and counts as Mozilla
 only by its full fingerprint, never by its subject key identifier alone.
-A host is also Mozilla-clean when any sent or built certificate has an Authority
-Key Identifier (OID 2.5.29.35) keyIdentifier matching a listed Mozilla key id.
+A host is also Mozilla-clean when a sent or built certificate has an Authority
+Key Identifier (OID 2.5.29.35) keyIdentifier matching a listed Mozilla key id,
+provided its subject differs from its issuer (both as encoded bytes and as decoded
+names), its encoded subject
+equals the last built-chain element's encoded subject, and its public key equals
+that element's public key (algorithm OID, encoded key value and encoded parameters
+must all match exactly). The AKI keyIdentifier must also differ from the
+certificate's own subject key identifier. These checks restrict the AKI rule to
+the shape of a cross-sign of the built root and reject self-signed certificates,
+including those whose equal issuer and subject names have different encodings.
+Absent algorithm parameters (null on .NET 7 and later, empty on .NET Framework)
+compare as equal to each other and never equal to encoded parameters.
 The C# helper parses this `[0] IMPLICIT OCTET STRING` directly from raw DER
 without additional assemblies. An AKI containing only issuer and serial number
 is ignored. This covers a server-sent cross certificate issued by a Mozilla key
 even when Windows builds a chain ending at its self-signed Windows-only form.
+A known limitation is that an intermediate cross-signed directly by a Mozilla
+root, while Windows builds through a Windows-only root, is classed inspected:
+the Windows-only root is exported if it meets the export checks below.
 A forged or copied AKI match is harmless to certificate export: it can only
 suppress export, never cause an additional certificate to be trusted in Linux.
 If Linux cannot validate that connection, trust fails visibly in `net-probe`.

@@ -147,15 +147,41 @@ public sealed class CampaignBoardNetworkProbe : IDisposable {
 '@ -ErrorAction Stop
 }
 
+function ConvertTo-NetworkParameters {
+    param($Key)
+    # .NET 7+ may return null for absent algorithm parameters (for example Ed25519);
+    # .NET Framework returns an empty array. Treat both as absent.
+    if ($null -eq $Key.EncodedParameters -or $null -eq $Key.EncodedParameters.RawData) { return '' }
+    return [Convert]::ToBase64String($Key.EncodedParameters.RawData)
+}
+
 function Test-NetworkMozillaIssuer {
-    param($Certificate, $Keys)
+    param($Certificate, $Keys, [byte[]]$RootSubject, $RootPublicKey)
+    # Only a non-self-issued cross-sign of the built root can use the AKI rule.
+    # Compare encoded names, not their display strings.
+    $subject = [Convert]::ToBase64String($Certificate.SubjectName.RawData)
+    # Decoded names also count, so a self-signed certificate cannot escape by
+    # encoding its equal issuer and subject names differently.
+    if ($subject -ceq [Convert]::ToBase64String($Certificate.IssuerName.RawData) -or
+        $Certificate.SubjectName.Name -ceq $Certificate.IssuerName.Name -or
+        $subject -cne [Convert]::ToBase64String($RootSubject)) { return $false }
+    # A cross-sign certifies the same key, not merely the same subject name.
+    $publicKey = $Certificate.PublicKey
+    if ($publicKey.Oid.Value -cne $RootPublicKey.Oid -or
+        [Convert]::ToBase64String($publicKey.EncodedKeyValue.RawData) -cne $RootPublicKey.KeyValue -or
+        (ConvertTo-NetworkParameters $publicKey) -cne $RootPublicKey.Parameters) { return $false }
+    $subjectKeyId = $null; $issuerKeyId = $null
     foreach ($extension in $Certificate.Extensions) {
+        if ($extension.Oid.Value -ceq '2.5.29.14') {
+            $ski = New-Object Security.Cryptography.X509Certificates.X509SubjectKeyIdentifierExtension $extension, $extension.Critical
+            $subjectKeyId = $ski.SubjectKeyIdentifier.ToLowerInvariant()
+        }
         if ($extension.Oid.Value -ceq '2.5.29.35') {
             $issuerKeyId = [CampaignBoardNetworkProbe]::AuthorityKeyIdentifier($extension.RawData)
-            if ($issuerKeyId -and $Keys.ContainsKey($issuerKeyId)) { return $true }
         }
     }
-    return $false
+    # Self-signed certificates can encode equal issuer and subject names differently.
+    return ($issuerKeyId -and $issuerKeyId -cne $subjectKeyId -and $Keys.ContainsKey($issuerKeyId))
 }
 
 function Get-NetworkObservation {
@@ -186,6 +212,17 @@ function Get-NetworkObservation {
         $invalid = (Get-EntryOptionalField $raw 'InvalidCertificate') -eq $true
         if ($raw.Reachable -eq $true -and $raw.ChainDer) {
             $chain = @($raw.ChainDer)
+            [byte[]]$lastDer = if ($chain[-1] -is [string]) { [Convert]::FromBase64String($chain[-1]) } else { [byte[]]$chain[-1] }
+            $lastCert = New-Object Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList @(,$lastDer)
+            try {
+                [byte[]]$rootSubject = $lastCert.SubjectName.RawData
+                $lastKey = $lastCert.PublicKey
+                $rootPublicKey = @{
+                    Oid = $lastKey.Oid.Value
+                    KeyValue = [Convert]::ToBase64String($lastKey.EncodedKeyValue.RawData)
+                    Parameters = (ConvertTo-NetworkParameters $lastKey)
+                }
+            } finally { $lastCert.Dispose() }
             for ($index = 0; $index -lt $chain.Count; $index++) {
                 [byte[]]$der = if ($chain[$index] -is [string]) { [Convert]::FromBase64String($chain[$index]) } else { [byte[]]$chain[$index] }
                 $cert = New-Object Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList @(,$der)
@@ -206,7 +243,7 @@ function Get-NetworkObservation {
                     $isRoot = $index -eq ($chain.Count - 1)
                     # Cross-signed Mozilla keys count only before the root element.
                     if ($roots.ContainsKey($elementFingerprint) -or (!$isRoot -and $elementKeyId -and $keys.ContainsKey($elementKeyId))) { $mozilla = $true }
-                    if (Test-NetworkMozillaIssuer $cert $keys) { $mozilla = $true }
+                    if (Test-NetworkMozillaIssuer $cert $keys $rootSubject $rootPublicKey) { $mozilla = $true }
                     if ($isRoot) {
                         $fingerprint = $elementFingerprint; $keyId = $elementKeyId
                         $rootCa = $elementCa; $rootDer = $cert.RawData
@@ -219,7 +256,7 @@ function Get-NetworkObservation {
                 if ($null -eq $sent) { continue }
                 [byte[]]$der = if ($sent -is [string]) { [Convert]::FromBase64String($sent) } else { [byte[]]$sent }
                 $cert = New-Object Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList @(,$der)
-                try { if (Test-NetworkMozillaIssuer $cert $keys) { $mozilla = $true } }
+                try { if (Test-NetworkMozillaIssuer $cert $keys $rootSubject $rootPublicKey) { $mozilla = $true } }
                 finally { $cert.Dispose() }
             }
             # Export only the last element, a CA matched by fingerprint in Windows Root.
@@ -252,7 +289,7 @@ function Get-NetworkDecision {
 
 function Set-NetworkPrivateFile {
     param([string]$Path)
-    if ($env:OS -ceq 'Windows_NT') {
+    if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
         $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
         $acl = New-Object Security.AccessControl.FileSecurity
         $acl.SetOwner($sid)
@@ -260,8 +297,7 @@ function Set-NetworkPrivateFile {
         $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule $sid, 'FullControl', 'Allow'))
         Set-Acl -LiteralPath $Path -AclObject $acl
     } else {
-        $chmod = Invoke-Native -File '/bin/chmod' -Arguments @('0600', $Path) -TimeoutMs 10000
-        if ($chmod.ExitCode -ne 0 -or $chmod.TimedOut -or $chmod.Code) { throw 'ENTRY_STATE' }
+        throw 'ENTRY_STATE'
     }
 }
 

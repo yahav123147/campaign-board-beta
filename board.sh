@@ -7,16 +7,26 @@ if [ "$(/usr/bin/id -u)" = 0 ]; then
     case "$cb_step" in start|wait|status|run) cb_step=${2-board} ;; esac
     [[ $cb_step =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || cb_step=board
     cb_board_root=$(CDPATH= cd -- "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || exit 20
-    /usr/bin/plutil -extract 'install\.mac\.RUN_AS_ROOT' raw -o - "$cb_board_root/install/messages-he.json" 2>/dev/null
+    if [ -x /usr/bin/plutil ]; then
+        /usr/bin/plutil -extract 'install\.mac\.RUN_AS_ROOT' raw -o - "$cb_board_root/install/messages-he.json" 2>/dev/null
+    else
+        /usr/bin/python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["install.mac.RUN_AS_ROOT"])' "$cb_board_root/install/messages-he.json" 2>/dev/null
+    fi
     printf '@@board step=%s status=fail code=RUN_AS_ROOT\n' "$cb_step"
     exit 20
 fi
 
 unset CB_NOTE_STEP CB_NOTE_ATTEMPT
 cb_board_root=$(CDPATH= cd -- "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || exit 20
-source "$cb_board_root/install/lib/protocol.sh" || exit 20
-source "$cb_board_root/install/lib/install-state.sh" || exit 20
-source "$cb_board_root/install/lib/tools.sh" || exit 20
+if ! { source "$cb_board_root/install/lib/protocol.sh" &&
+    source "$cb_board_root/install/lib/install-state.sh" &&
+    source "$cb_board_root/install/lib/tools.sh"; }; then
+    cb_step=${1-board}
+    case "$cb_step" in start|wait|status|run) cb_step=${2-board} ;; esac
+    [[ $cb_step =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || cb_step=board
+    printf '@@board step=%s status=fail code=PROTOCOL_ERROR\n' "$cb_step"
+    exit 20
+fi
 
 cb_usage() {
     if [ "$(cb_tools_uname -s)" = Linux ]; then

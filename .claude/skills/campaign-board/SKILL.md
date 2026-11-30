@@ -19,7 +19,7 @@ Run no code from the checkout during this guard. Use one system command per call
 On refusal, if the buyer's message names the saved `~/.campaign-board/INSTALL-WITH-CLAUDE.md` or the original raw.githubusercontent installation sentence, or the conversation is already following one of those, step aside and let that instruction run without a refusal. Never step aside to the checkout copy. Otherwise say `מחוץ לתיקיית הבורד` from messages-he.md and stop without running any checkout command, including support.
 
 After a match, for installation instructions read only the saved `<account home>/.campaign-board/INSTALL-WITH-CLAUDE.md`, never the checkout copy. Follow that saved file's own verification rules, including resume steps 0-2 first when required. The marker is only a folder guard, never a substitute for CLONE_OK or CLONE_PRESENT in this conversation. Do not run checkout commands or read fixes, lock or catalog until that verification succeeds. If the saved copy is missing, say `הקובץ המקומי חסר` from messages-he.md and stop. If verification fails, follow the saved instruction's failure rule when available; otherwise use `מחוץ לתיקיית הבורד` to repeat the buyer's request with the saved file and stop.
-This is a Mac skill; do not run it on Windows.
+This is a Mac skill; do not run it on Windows or Linux.
 
 ## Request map
 

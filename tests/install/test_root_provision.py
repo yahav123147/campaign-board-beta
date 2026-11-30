@@ -15,7 +15,7 @@ import tempfile
 import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import mock_open, patch
+from unittest.mock import Mock, mock_open, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "install/wsl/root-provision.sh"
@@ -401,7 +401,49 @@ class PureTests(unittest.TestCase):
         with self.assertRaises((ValueError, OSError)):
             self.write_owned_config("board")
 
-    @unittest.skipUnless(sys.platform.startswith("linux"), "the root script validates certificates with Ubuntu OpenSSL; other OpenSSL builds parse truncated PEM differently")
+    def test_ca_der_envelope_rejected_before_openssl(self):
+        good = (ROOT / "tests/install/fixtures/network-certs/windows-root.crt.txt").read_bytes()
+        der = base64.b64decode(b"".join(good.splitlines()[1:-1]))
+        length_bytes = der[1] & 0x7f
+        self.assertTrue(der[1] & 0x80)
+        content = der[2 + length_bytes:]
+        variants = {
+            "trailing bytes": der + b"junk",
+            "second sequence": der + der,
+            "truncated sequence": der[:-1],
+            "indefinite length": b"\x30\x80" + content + b"\x00\x00",
+            "non-minimal leading zero": b"\x30" + bytes([0x81 + length_bytes, 0]) + der[2:],
+            "non-minimal long form": b"\x30\x81\x01\x00",
+            "five length bytes": b"\x30\x85\x00\x00\x00" + len(content).to_bytes(2, "big") + content,
+            "truncated length": b"\x30\x82\x01",
+            "non-SEQUENCE tag": b"\x31" + der[1:],
+            "missing length": b"\x30",
+            "empty payload": b"",
+        }
+        for variant, payload in variants.items():
+            with self.subTest(variant=variant):
+                data = b"-----BEGIN CERTIFICATE-----\n" + base64.encodebytes(payload) + b"-----END CERTIFICATE-----\n"
+                openssl = Mock(return_value=SimpleNamespace(returncode=0, stdout=payload))
+                with patch.dict(LIB, execute=openssl), self.assertRaises(LIB["Refused"]) as raised:
+                    LIB["validate_ca"](data)
+                self.assertEqual(str(raised.exception), "CA_INVALID")
+                openssl.assert_not_called()
+
+    def test_ca_valid_der_envelope_reaches_openssl(self):
+        good = (ROOT / "tests/install/fixtures/network-certs/windows-root.crt.txt").read_bytes()
+        der = base64.b64decode(b"".join(good.splitlines()[1:-1]))
+        # OpenSSL still owns certificate semantics after the independent envelope check.
+        for variant, payload in (("fixture", der), ("short form", b"\x30\x00"),
+                                 ("long form", b"\x30\x81\x80" + b"\x00" * 128)):
+            with self.subTest(variant=variant):
+                data = b"-----BEGIN CERTIFICATE-----\n" + base64.encodebytes(payload) + b"-----END CERTIFICATE-----\n"
+                openssl = Mock(side_effect=[SimpleNamespace(returncode=0, stdout=value)
+                                           for value in (payload, b"CA:TRUE", good)])
+                with patch.dict(LIB, execute=openssl):
+                    self.assertEqual(LIB["validate_ca"](data), good)
+                self.assertEqual(openssl.call_count, 3)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "LibreSSL lacks x509 -ext; certificate semantics require Ubuntu OpenSSL")
     def test_ca_validation(self):
         openssl = shutil.which("openssl")
         self.assertIsNotNone(openssl)
@@ -415,9 +457,10 @@ class PureTests(unittest.TestCase):
             LIB["validate_ca"](good)
             LIB["validate_ca"](b" \n" + good + b"\t")
             for data in (*hidden, good + good, (self.root / "leaf.pem").read_bytes(), b"junk" + good, good + b"junk", b" " * 65537, b"-----BEGIN CERTIFICATE-----\ninvalid\n-----END CERTIFICATE-----"):
-                with self.subTest(data=data[:30]), self.assertRaises(LIB["Refused"]) as raised:
-                    LIB["validate_ca"](data)
-                self.assertEqual(str(raised.exception), "CA_INVALID")
+                with self.subTest(data=data[:30]):
+                    with self.assertRaises(LIB["Refused"]) as raised:
+                        LIB["validate_ca"](data)
+                    self.assertEqual(str(raised.exception), "CA_INVALID")
 
 
     @unittest.skipUnless(os.name == "posix", "POSIX shell")

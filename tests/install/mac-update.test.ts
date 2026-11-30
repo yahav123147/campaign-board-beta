@@ -213,6 +213,37 @@ describe.skipIf(process.platform !== 'darwin')('Mac release update', () => {
     expect(read(saved)).toContain(`pending-sha: ${latest}\n`);
     expect(fs.existsSync(path.join(state, 'update.pending-pin'))).toBe(true);
   });
+  it.each([[1, false], [2, false], [1, true]] as const)('retries the S gate once after CLONE_FAILED (%s failures, timeout: %s)', (failures, timeout) => {
+    const trace = path.join(base, 's-gates');
+    write(path.join(state, 'install-state.json'), '{invalid');
+    if (timeout) env.CAMPAIGN_BOARD_VERIFY_SECONDS = '1';
+    fakeGit(`if [[ "$*" == *"hash-object --no-filters --stdin-paths"* ]] && [ "$(/usr/bin/git -C ${quote(root)} rev-parse HEAD)" = ${quote(initial)} ]; then
+  echo gate >> ${quote(trace)}
+  if [ "$(/usr/bin/wc -l < ${quote(trace)})" -le ${failures} ]; then ${timeout ? '/bin/sleep 3;' : ''} exit 2; fi
+fi
+exec /usr/bin/git "$@"`);
+    result(run(), failures === 1 ? 'UPDATE_CHECKOUT_FAILED' : 'UPDATE_ROLLBACK_INCOMPLETE', 20);
+    expect(read(trace).trim().split('\n')).toHaveLength(2);
+    expect(git('rev-parse', 'HEAD')).toBe(initial);
+    const saved = read(path.join(state, 'INSTALL-WITH-CLAUDE.md'));
+    expect(saved).toContain(`sha: ${initial}\n`);
+    expect(saved.includes(`pending-sha: ${latest}\n`)).toBe(failures === 2);
+    expect(fs.existsSync(path.join(state, 'update.pending-pin'))).toBe(failures === 2);
+  });
+  it('does not retry a non-retryable S gate answer', () => {
+    const trace = path.join(base, 's-gates');
+    write(path.join(state, 'install-state.json'), '{invalid');
+    fakeGit(`if [[ "$*" == *"hash-object --no-filters --stdin-paths"* ]] && [ "$(/usr/bin/git -C ${quote(root)} rev-parse HEAD)" = ${quote(initial)} ]; then
+  echo gate >> ${quote(trace)}
+  /usr/bin/sed 's/./0/g'
+  exit 0
+fi
+exec /usr/bin/git "$@"`);
+    result(run(), 'UPDATE_ROLLBACK_INCOMPLETE', 20);
+    expect(read(trace).trim().split('\n')).toHaveLength(1);
+    expect(read(path.join(state, 'INSTALL-WITH-CLAUDE.md'))).toContain(`pending-sha: ${latest}\n`);
+    expect(fs.existsSync(path.join(state, 'update.pending-pin'))).toBe(true);
+  });
   it.each(['CLT_MISSING', 'CLONE_FAILED'])('keeps both pins when the real bootstrap returns %s', code => {
     if (code === 'CLT_MISSING') fs.rmSync(path.join(base, 'clt'), { recursive: true });
     else {

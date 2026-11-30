@@ -519,13 +519,33 @@ cb_linux_run node`;
     expect(shell(code.replace("cb_line node ok NODE_OK", "cb_line node ok NODE_OK; echo late")).stdout).toBe("@@board step=node status=fail code=STEP_RESULT_MISMATCH\n");
     expect(shell(code.replace("cb_line node ok NODE_OK", "cb_line node ok NODE_OK; echo")).status).toBe(0);
   });
+  it("reads the root refusal through isolated Python when plutil is absent", () => {
+    const source = fs.readFileSync(path.join(root, "board.sh"), "utf8");
+    expect(source).toContain('[ -x /usr/bin/plutil ]');
+    const fallback = source.match(/else\n(\s+\/usr\/bin\/python3 -I -c[\s\S]*?)\n    fi/);
+    expect(fallback).not.toBeNull();
+    const runFallback = () => shell(fallback![1]);
+    const message = JSON.parse(fs.readFileSync(path.join(root, "install/messages-he.json"), "utf8"))["install.mac.RUN_AS_ROOT"];
+    expect(runFallback().stdout).toBe(message + "\n");
+    fs.writeFileSync(path.join(root, "install/messages-he.json"), "invalid");
+    expect(runFallback().stdout + runFallback().stderr).toBe("");
+  });
+  it.each(["protocol.sh", "install-state.sh", "tools.sh"])("reports early load failure for %s", file => {
+    fs.writeFileSync(path.join(root, "install/lib", file), "return 2\n");
+    for (const [args, step] of [[["run", "node"], "node"], [["status", "python"], "python"], [["stop"], "stop"], [["run", "BAD"], "board"]] as const) {
+      const r = spawnSync("/bin/bash", ["--norc", "-uc", 'function /usr/bin/id() { echo 501; }; source "$1/board.sh" "${@:2}"', "test", root, ...args], { env, encoding: "utf8" });
+      expect(r.status).toBe(20);
+      expect(r.stdout).toBe(`@@board step=${step} status=fail code=PROTOCOL_ERROR\n`);
+    }
+  });
   it("refuses Linux run as root before loading any library and names the step", () => {
     fs.rmSync(path.join(root, "install/lib"), { recursive: true });
     const r = spawnSync("/bin/bash", ["--norc", "-uc", `function /usr/bin/id() { echo 0; }
 function /usr/bin/plutil() { return 1; }
 source "$1/board.sh" run node`, "test", root], { env, encoding: "utf8" });
     expect(r.status).toBe(20);
-    expect(r.stdout).toBe("@@board step=node status=fail code=RUN_AS_ROOT\n");
+    const message = fs.existsSync("/usr/bin/plutil") ? "" : JSON.parse(fs.readFileSync(path.join(root, "install/messages-he.json"), "utf8"))["install.mac.RUN_AS_ROOT"] + "\n";
+    expect(r.stdout).toBe(message + "@@board step=node status=fail code=RUN_AS_ROOT\n");
     expect(r.stderr).toBe("");
   });
   it("preserves the Mac root guard before grammar and ignores inherited note context", () => {
