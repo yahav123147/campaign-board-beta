@@ -4,6 +4,8 @@ import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { spawnSync } from 'node:child_process';
 import { afterEach, expect, it, vi } from 'vitest';
+import { evidenceLines, stageEvidenceSnapshot } from '../../scripts/ci-windows-a2-evidence.mjs';
+import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { runInstallation, selectMode, productCommand, WSL_CONF, BOARD_MARKER } from '../../scripts/ci-windows-install.mjs';
 import { a2Scripts, createController, createA2Actions, createA2Runner, closeA2, requestLine, runA2, A2_STEPS } from '../../scripts/ci-windows-install-a2.mjs';
@@ -394,4 +396,176 @@ it('guards each Stop-A2Worker file operation so cleanup IO failures cannot escap
   expect(common).toContain("try { [IO.File]::WriteAllText($PidFile + '.stop', $result) } catch {}");
   expect(common).toContain('try { Remove-Item -LiteralPath $PidFile -Force -ErrorAction Stop } catch {}');
   expect(common).toContain("} catch { $result = 'skipped' }");
+});
+
+const evidenceLine = /^@@ci a2-evidence (?:step=[a-z-]+ fn=[A-Za-z]+ ok=[01] type=[A-Za-z0-9_.]{1,120} hresult=-?\d+ line=\d+ file=(?:native|entry|phases|network|board|evidence|other)(?: fqid=[A-Za-z0-9_.,]{1,120})?|admin=[01] elevated=[01] default-owner=(?:user|admins|other))(?: runner=1)?$/;
+it.each(['network', 'bootstrap', 'source', 'node', 'doctor'])('collects unexpected %s failure evidence once, before cleanup, and stays red', async phase => {
+  const h = harness({ [phase]: ['fail/ENTRY_STATE'] });
+  const base = h.options.actions;
+  const observed: string[] = [];
+  const actions = async (action: string, context: { failedPhase?: string }) => {
+    if (action === 'a2-evidence') observed.push(context.failedPhase!);
+    return base(action);
+  };
+  expect(await runInstallation({ ...h.options, actions })).toBe(1);
+  expect(observed).toEqual([phase]);
+  expect(h.events.slice(-3)).toEqual([phase, 'a2-evidence', 'cleanup']);
+  expect(h.output).toContain(`@@ci step=${phase} result=unexpected/fail/ENTRY_STATE seconds=0`);
+});
+it.each(['ok/NET_INSPECTED', 'need-user/NET_BLOCKED'])('does not collect failure evidence for unexpected %s', async pair => {
+  const h = harness({ network: [pair] });
+  expect(await runInstallation(h.options)).toBe(1);
+  expect(h.events).not.toContain('a2-evidence');
+});
+it('does not collect evidence for expected doctor failure, successful phases, or action failure', async () => {
+  const h = harness();
+  expect(await runInstallation(h.options)).toBe(0);
+  expect(h.events).not.toContain('a2-evidence');
+  const failed = harness();
+  expect(await runInstallation({ ...failed.options, actions: async (step: string) => {
+    failed.events.push(step); if (step === 'preflight') throw Error('private');
+  } })).toBe(1);
+  expect(failed.events).toEqual(['preflight', 'cleanup']);
+});
+it('keeps the original result and cleanup when the evidence action throws', async () => {
+  const h = harness({ network: ['fail/NET_UNTRUSTED'] });
+  const actions = async (action: string) => {
+    if (action === 'a2-evidence') { h.events.push(action); throw Error('C:\\Users\\private דנה'); }
+    return h.options.actions(action);
+  };
+  expect(await runInstallation({ ...h.options, actions })).toBe(1);
+  expect(h.events.slice(-3)).toEqual(['network', 'a2-evidence', 'cleanup']);
+  expect(h.output).toContain('@@ci step=network result=unexpected/fail/NET_UNTRUSTED seconds=0');
+  expect(h.output.join('\n')).not.toMatch(/private|Users|ד/);
+});
+it.each(['ok', 'timeout', 'exception', 'truncated'])('runs each evidence identity once with two-minute bounds when user evidence is %s', async failure => {
+  const h = actionHarness();
+  h.bridge.request.mockImplementation(async step => {
+    if (step === 'evidence-network' && failure === 'exception') throw Error('private');
+    const runner = step === 'runner-evidence-network';
+    return { stdout: `@@ci a2-evidence step=network fn=GetEntryRoot ok=1 type=none hresult=0 line=0 file=other${runner ? ' runner=1' : ''}\n`,
+      exitCode: !runner && failure === 'timeout' ? 124 : 0, timedOut: !runner && failure === 'timeout', truncated: !runner && failure === 'truncated' };
+  });
+  await h.actions('a2-evidence', { failedPhase: 'network' });
+  await h.actions('a2-evidence', { failedPhase: 'network' });
+  await h.actions('a2-evidence', { failedPhase: 'node' });
+  expect(h.bridge.request.mock.calls).toEqual([['evidence-network', 120000], ['runner-evidence-network', 120000]]);
+  expect(h.output).toContain(`@@ci a2-evidence step=network fn=EvidenceProcess ok=${failure === 'ok' ? 1 : 0} type=none hresult=0 line=0 file=other`);
+  expect(h.output).toContain('@@ci a2-evidence step=network fn=EvidenceProcess ok=1 type=none hresult=0 line=0 file=other runner=1');
+  for (const line of h.output) expect(line).toMatch(evidenceLine);
+});
+it('drops hostile captures, types, fqids, extra fields, phase names and identity markers', async () => {
+  const h = actionHarness();
+  const safe = '@@ci a2-evidence step=network fn=SetNetworkPrivateFile ok=0 type=System.UnauthorizedAccessException hresult=-2147024891 line=299 file=network fqid=System.UnauthorizedAccessException,Microsoft.PowerShell.Commands.SetAclCommand';
+  const token = '@@ci a2-evidence admin=0 elevated=0 default-owner=user';
+  const unsafe = [
+    'C:\\Users\\דנה secret',
+    safe.replace('System.UnauthorizedAccessException hresult', 'C:\\Users\\דנה hresult'),
+    safe.replace('System.UnauthorizedAccessException hresult', 'Unsafe+Nested hresult'),
+    safe.replace('System.UnauthorizedAccessException hresult', `${'X'.repeat(121)} hresult`),
+    safe.replace('line=299', 'line=-1'), safe.replace('-2147024891', '2147483648'),
+    safe.replace('network', 'C:/private'), safe.replace('SetNetworkPrivateFile', 'LeakedUsername'),
+    safe.replace('file=network', 'file=C:/private'), safe.replace('file=network', 'file=secret'),
+    safe.replace('fqid=System.', 'fqid=bad/path.'), safe + ' message=C:\\Users\\private',
+    token.replace('user', 'דנה'), token.replace('admin=0', 'admin=2'),
+    safe + ' runner=1', token + ' runner=1',
+    safe + '\rprivate', '\x1b[31m' + safe,
+  ];
+  h.bridge.request.mockImplementation(async step => ({ stdout: step === 'evidence-network' ? [...unsafe, safe, token].join('\n') : '', exitCode: 0, timedOut: false, truncated: false }));
+  await h.actions('a2-evidence', { failedPhase: 'network' });
+  expect(h.output).toEqual([safe, token,
+    '@@ci a2-evidence step=network fn=EvidenceProcess ok=1 type=none hresult=0 line=0 file=other',
+    '@@ci a2-evidence step=network fn=EvidenceProcess ok=1 type=none hresult=0 line=0 file=other runner=1']);
+  for (const line of h.output) expect(line).toMatch(evidenceLine);
+});
+it('generates fixed ASCII evidence scripts with current-release libraries, safe writes and credential routing', () => {
+  const scripts = a2Scripts({ repository: env.GITHUB_REPOSITORY, commit: env.GITHUB_SHA, node: 'C:/node/node.exe' });
+  const evidence = scripts['evidence.ps1'];
+  expect(evidence).not.toMatch(/[^\x00-\x7f]|[\u2013\u2014]|-Command/);
+  const worker = scripts['worker.ps1'];
+  const payloads = [...worker.matchAll(/\$command = '((?:[^']|'')*)'/g)];
+  expect(payloads.length).toBeGreaterThan(0);
+  for (const [, payload] of payloads) expect(payload).not.toContain('"');
+  expect(worker).toContain("'evidence-network' {\n        & (Join-Path $PSScriptRoot 'evidence.ps1') -Phase 'network'");
+  expect(worker.indexOf('$env:LOCALAPPDATA = $local')).toBeLessThan(worker.indexOf("'evidence-network' {"));
+  expect(evidence).toContain("'current.json'");
+  expect(evidence).toContain("'releases') $current.commit");
+  expect(evidence).toContain("@('LoadNative', 'native.ps1'), @('LoadEntry', 'entry.ps1'), @('LoadPhases', 'phases.ps1'), @('LoadNetwork', 'network.ps1')");
+  expect(evidence).toContain('. (Join-Path $library $item[1])');
+  expect(evidence).toContain("$candidate -cmatch '\\A[A-Za-z0-9_.]{1,120}\\z'");
+  expect(evidence).toContain("$Record.FullyQualifiedErrorId -cmatch '\\A[A-Za-z0-9_.,]{1,120}\\z'");
+  expect(evidence).not.toMatch(/\.Message|\.ScriptStackTrace|\.PositionMessage|Write-Host/);
+  expect(evidence).toContain('$Record.Exception.GetBaseException()');
+  expect(evidence).toContain('catch { Write-Evidence $Name $false $_; return $false }');
+  expect(evidence).toContain("'a2-evidence-test-' + [Guid]::NewGuid()");
+  expect(evidence).toContain('function Get-EntryRoot { return $recordScratch }');
+  expect(evidence).not.toContain('CAMPAIGN_BOARD_LOCALAPPDATA');
+  expect(evidence).toContain('[Security.Claims.ClaimTypes]::DenyOnlySid');
+  expect(evidence).toContain('$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)');
+  expect(evidence).not.toContain('$identity.Groups');
+  expect(evidence).not.toContain('Open-EntryLock');
+  expect(evidence).not.toContain("Join-Path $stateRoot 'phases'");
+  expect(evidence.indexOf("Test-Evidence 'TokenFacts'")).toBeLessThan(evidence.indexOf("Test-Evidence 'AddTypeNetworkProbe'"));
+  expect(evidence).not.toContain('GetTokenInformation');
+  expect(evidence).toContain('[IO.Path]::GetFileName($Record.InvocationInfo.ScriptName)');
+  expect(evidence).toContain("Write-Evidence 'SkippedMutating' $true");
+  const runnerEnvironment = evidence.slice(evidence.indexOf('if ($Runner)'), evidence.indexOf('foreach ($entry'));
+  expect(runnerEnvironment).toContain("$env:LOCALAPPDATA = Join-Path $PSScriptRoot 'runner-evidence'");
+  expect(runnerEnvironment).not.toMatch(/account.json|USERPROFILE|TEMP =|Get-Content/);
+  expect(evidence).toContain(`if ($Runner) { $current = [pscustomobject]@{ commit = '${env.GITHUB_SHA}' } }`);
+  for (const fn of ['GetNetworkHosts', 'AddTypeNetworkProbe', 'GetEntryOptionalField', 'GetBoardMessage', 'GetBoardErrorMessage', 'WriteNetworkPrivateBytesStateRoot', 'GetNetworkObservation', 'GetNetworkDecision', 'SetNetworkPrivateFile', 'WriteAllBytes', 'Replace', 'Move', 'WriteNetworkPrivateBytesFirst', 'WriteNetworkPrivateBytesSecond', 'SaveNetworkRecord']) {
+    expect(evidence).toContain(`Test-Evidence '${fn}'`);
+  }
+  const controller = scripts['controller.ps1'];
+  expect(controller).toContain('-Credential $credential -LoadUserProfile');
+  expect(controller).toContain('$code = Run-User $step $id $milliseconds');
+  expect(controller).toContain("'evidence.ps1'), '-Phase', $failedPhase, '-Runner'");
+  expect(controller).toContain('[Math]::Min($milliseconds, 120000)');
+  expect(controller).toContain('($isRunner -and $evidenceRunnerDone)');
+  expect(controller).toContain('(!$isRunner -and $evidenceUserDone)');
+  expect(controller).toContain('$failedPhase -cne $evidencePhase');
+});
+
+it.each([false, true])('caps each evidence capture at 60 accepted lines with one truncation marker (runner=%s)', runner => {
+  const suffix = runner ? ' runner=1' : '';
+  const line = '@@ci a2-evidence step=network fn=GetEntryRoot ok=1 type=none hresult=0 line=0 file=other' + suffix;
+  const facts = '@@ci a2-evidence admin=0 elevated=0 default-owner=user' + suffix;
+  expect(evidenceLines(Array(60).fill(line).join('\n'), 'network', runner)).toHaveLength(60);
+  expect(evidenceLines([facts, ...Array(10000).fill(line)].join('\n'), 'network', runner))
+    .toEqual([facts, ...Array(59).fill(line), '@@ci a2-evidence truncated=1']);
+  expect(evidenceLines([...Array(100).fill('private'), line].join('\n'), 'network', runner)).toEqual([line]);
+});
+
+it('stages only pinned committed code and state, ignoring modified checkout files and rejecting a mismatched HEAD', async () => {
+  const workspace = await temp(), directory = await temp();
+  const runGit = (...args: string[]) => {
+    const result = spawnSync('git', ['-C', workspace, ...args], { encoding: 'utf8' });
+    expect(result.status, result.stderr).toBe(0);
+    return result.stdout.trim();
+  };
+  runGit('init');
+  const files = ['native', 'entry', 'phases', 'network'].map(name => `install/windows/lib/${name}.ps1`)
+    .concat(['install/messages-he.json', 'install/endpoints.txt', 'install/mozilla-roots.txt']);
+  for (const file of files) {
+    await fs.mkdir(path.dirname(path.join(workspace, file)), { recursive: true });
+    await fs.writeFile(path.join(workspace, file), `committed ${file}\n`);
+  }
+  runGit('add', 'install');
+  runGit('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-m', 'fixture');
+  const commit = runGit('rev-parse', 'HEAD');
+  for (const file of files) await fs.writeFile(path.join(workspace, file), 'untrusted replacement');
+  await stageEvidenceSnapshot(directory, workspace, commit);
+  const state = path.join(directory, 'runner-evidence', 'CampaignBoard');
+  const release = path.join(state, 'releases', commit);
+  const pointer = JSON.parse(await fs.readFile(path.join(state, 'current.json'), 'utf8'));
+  expect(pointer.commit).toBe(commit);
+  const manifest = await fs.readFile(path.join(release, 'MANIFEST.sha256'));
+  expect(pointer.manifestSha256).toBe(createHash('sha256').update(manifest).digest('hex'));
+  for (const file of files) {
+    const bytes = await fs.readFile(path.join(release, file));
+    expect(bytes.toString()).toBe(`committed ${file}\n`);
+    expect(manifest.toString()).toContain(`${createHash('sha256').update(bytes).digest('hex')}  ${file}\n`);
+  }
+  await expect(stageEvidenceSnapshot(await temp(), workspace, '0'.repeat(40))).rejects.toThrow('CI_A2_EVIDENCE_PIN');
+  await expect(stageEvidenceSnapshot(await temp(), '', commit)).rejects.toThrow('CI_A2_EVIDENCE_PIN');
 });

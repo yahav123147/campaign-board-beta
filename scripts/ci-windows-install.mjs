@@ -495,6 +495,10 @@ export async function runInstallation({ platform, env, runner, actions, clock, e
     // A2 exposes strictly parsed pairs, never arbitrary protocol extras.
     if (a2) {
       await report(accepted.includes(parsed.pair) ? parsed.pair : `unexpected/${parsed.pair}`);
+      if (parsed.status === 'fail' && !accepted.includes(parsed.pair)) {
+        // Evidence is diagnostic only and must finish before credential cleanup.
+        try { await actions('a2-evidence', { ...context, failedPhase: step }); } catch {}
+      }
       ensure(accepted.includes(parsed.pair), 'CI_UNEXPECTED_RESULT');
       return parsed;
     }

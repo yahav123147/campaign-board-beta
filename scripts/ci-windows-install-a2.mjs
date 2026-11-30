@@ -9,6 +9,7 @@ import {
   doctorAllPass, standInLoginCommand, SHORTCUT_CHECK, ANSWERS, BOARD_MARKER, probeBoard,
 } from './ci-windows-install.mjs';
 import { scripts as probeScripts } from './ci-windows-a2-probe.mjs';
+import { evidenceScript, evidenceLines, stageEvidenceSnapshot } from './ci-windows-a2-evidence.mjs';
 
 const MINUTE = 60000;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -19,7 +20,8 @@ const PRODUCTS = Object.freeze({ bootstrap: 'bootstrap', network: 'board', 'enab
   'linux-name': 'phase', provision: 'phase', ca: 'phase', 'net-probe': 'phase', clone: 'phase', node: 'phase', python: 'phase',
   'claude-install': 'phase', 'claude-status': 'phase', deps: 'phase', browser: 'phase', configure: 'phase', doctor: 'phase', shortcut: 'board' });
 const NAMED = new Set(['provision', 'net-probe', 'clone', 'node', 'python', 'claude-install', 'claude-status', 'deps', 'browser', 'configure', 'doctor', 'shortcut']);
-export const A2_STEPS = Object.freeze([...Object.keys(PRODUCTS), 'identity', 'stage-bootstrap', 'runner-install', 'runner-export', 'import', 'record-distro',
+export const A2_STEPS = Object.freeze([...Object.keys(PRODUCTS),
+  ...Object.keys(PRODUCTS).flatMap(step => [`evidence-${step}`, `runner-evidence-${step}`]), 'identity', 'stage-bootstrap', 'runner-install', 'runner-export', 'import', 'record-distro',
   'seed-original', 'seed-wslconf', 'linux-user', 'check-wslconf', 'answers', 'doctor-log', 'native-desktop', 'check-shortcut',
   'launch-gate', 'stand-in-login', 'launch-start', 'launch-status', 'launch-evidence', 'fetch-board', 'stop-board', 'cleanup']);
 export function requestLine(id, step, timeoutMs) {
@@ -75,6 +77,10 @@ function Stop-A2Worker([string]$PidFile, [string]$OwnerSid, [datetime]$Started) 
         exit $LASTEXITCODE
     }`;
   }).join('\n');
+  const evidenceCases = Object.keys(PRODUCTS).map(step => `    ${ps('evidence-' + step)} {
+        & (Join-Path $PSScriptRoot 'evidence.ps1') -Phase ${ps(step)}
+        exit $LASTEXITCODE
+    }`).join('\n');
   const worker = String.raw`
 param([string]$Step, [string]$Id)
 . (Join-Path $PSScriptRoot 'common.ps1')
@@ -151,6 +157,7 @@ function Fetch([int]$Port) {
 }
 switch -CaseSensitive ($Step) {
 __PRODUCTS__
+__EVIDENCE__
     'identity' { if (Registered) { throw 'DISTRO_PREEXISTING' }; [Console]::Write('1') }
     'stage-bootstrap' {
         [void][IO.Directory]::CreateDirectory($state)
@@ -267,7 +274,7 @@ exit 0
     exit 125
 }
 finally { Remove-Item -LiteralPath ($log + '.pid') -Force -ErrorAction SilentlyContinue }
-`.replace('__PRODUCTS__', productCases).replace('__SHORTCUT__', SHORTCUT_CHECK)
+`.replace('__PRODUCTS__', productCases).replace('__EVIDENCE__', evidenceCases).replace('__SHORTCUT__', SHORTCUT_CHECK)
     .replace('__BOARD_MARKER__', BOARD_MARKER.replaceAll("'", "''"))
     .replace('__ANSWERS__', JSON.stringify(ANSWERS).replaceAll("'", "''"))
     .replace('__STAND_IN__', standInLoginCommand('board').at(-1).replaceAll("'", "''"));
@@ -358,6 +365,7 @@ try {
         if ($member.Count -and $group.SID.Value -ne 'S-1-5-32-545') { throw 'GROUP' }
     }
     $sequence = 0; $exported = $false
+    $evidencePhase = ''; $evidenceUserDone = $false; $evidenceRunnerDone = $false
     while ($watch.Elapsed.TotalMinutes -lt 52) {
         if ([IO.File]::Exists((Join-Path $PSScriptRoot 'stop'))) { break }
         $request = Join-Path $PSScriptRoot 'request.txt'
@@ -370,7 +378,21 @@ try {
         $sequence++
         $milliseconds = [int][Math]::Min($milliseconds, [Math]::Max(1, 52 * 60000 - $watch.ElapsedMilliseconds))
         $code = 125
-        if ($step -eq 'runner-install') {
+        if ($step.StartsWith('evidence-') -or $step.StartsWith('runner-evidence-')) {
+            $isRunner = $step.StartsWith('runner-evidence-')
+            $failedPhase = if ($isRunner) { $step.Substring(16) } else { $step.Substring(9) }
+            if (!$evidencePhase) { $evidencePhase = $failedPhase }
+            if ($failedPhase -cne $evidencePhase -or ($isRunner -and $evidenceRunnerDone) -or (!$isRunner -and $evidenceUserDone)) { throw 'REQUEST' }
+            $milliseconds = [int][Math]::Min($milliseconds, 120000)
+            if ($isRunner) {
+                if (!$evidenceUserDone) { throw 'REQUEST' }
+                $evidenceRunnerDone = $true
+                $code = Invoke-NativeProbe $powershell @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'evidence.ps1'), '-Phase', $failedPhase, '-Runner') (Join-Path $shared $id) ([int][Math]::Max(1, [Math]::Floor($milliseconds / 1000))) $null
+            } else {
+                $evidenceUserDone = $true
+                $code = Run-User $step $id $milliseconds
+            }
+        } elseif ($step -eq 'runner-install') {
             if (Runner-Registered) { throw 'DISTRO_PREEXISTING' }
             $runnerOwned = $true
             [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'runner-owned'), '1')
@@ -400,7 +422,7 @@ finally {
     [Environment]::Exit(0)
 }
 `.replace('__STEPS__', A2_STEPS.map(ps).join(', '));
-  return { 'common.ps1': common, 'worker.ps1': worker, 'controller.ps1': controller };
+  return { 'common.ps1': common, 'worker.ps1': worker, 'controller.ps1': controller, 'evidence.ps1': evidenceScript(PRODUCTS, config.node, config.commit) };
 }
 
 async function boundedRead(file) {
@@ -524,6 +546,7 @@ export async function createController({ directory, env, spawnProcess = spawn, c
 /** @param {any} options */
 export function createA2Actions({ bridge, directory, root, env, capture, emit, request = fetch, clock = { now: Date.now, sleep } }) {
   let original, baseline, selectedName, boardPort;
+  let evidenceDone = false;
   const checked = async (step, ms = 2 * MINUTE) => {
     const result = await bridge.request(step, ms);
     if (Number.isInteger(result.exitCode) && result.exitCode !== 0) emit(`@@ci a2-worker-exit=${result.exitCode}`);
@@ -536,6 +559,24 @@ export function createA2Actions({ bridge, directory, root, env, capture, emit, r
   };
   return async (action, context) => {
     switch (action) {
+      case 'a2-evidence': {
+        ensure(Object.hasOwn(PRODUCTS, context.failedPhase), 'CI_A2_ACTION');
+        if (evidenceDone) return;
+        evidenceDone = true;
+        for (const runner of [false, true]) {
+          const phase = context.failedPhase;
+          const suffix = runner ? ' runner=1' : '';
+          try {
+            const result = await bridge.request(`${runner ? 'runner-' : ''}evidence-${phase}`, 2 * MINUTE);
+            for (const line of evidenceLines(result.stdout, phase, runner)) emit(line);
+            const ok = !result.timedOut && !result.truncated && result.exitCode === 0;
+            emit(`@@ci a2-evidence step=${phase} fn=EvidenceProcess ok=${Number(ok)} type=none hresult=0 line=0 file=other${suffix}`);
+          } catch {
+            emit(`@@ci a2-evidence step=${phase} fn=EvidenceProcess ok=0 type=none hresult=0 line=0 file=other${suffix}`);
+          }
+        }
+        return;
+      }
       case 'preflight':
         ensure((await checked('identity', 3 * MINUTE)).trim() === '1');
         emit('@@ci a2-identity=ok'); return;
@@ -664,6 +705,7 @@ export async function runA2({ platform = process.platform, env = process.env, em
     // A stale directory is refused rather than replaying requests or evidence.
     await fs.mkdir(directory);
     for (const [name, source] of Object.entries(a2Scripts(config))) await fs.writeFile(path.join(directory, name), source, { flag: 'wx' });
+    await stageEvidenceSnapshot(directory, env.GITHUB_WORKSPACE, config.commit);
     bridge = await createController({ directory, env, spawnProcess });
     const { capture } = createCapture(directory, productEnvironment(env, 'board'));
     const actions = createA2Actions({ bridge, directory, root, env, capture, emit });

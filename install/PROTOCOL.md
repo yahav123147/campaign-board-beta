@@ -2459,9 +2459,102 @@ fixed Linux-name token `board`. Strictly parsed unexpected phase pairs are
 reported as `result=unexpected/<status>/<CODE>` before failure; worker failures
 use numeric exits (101-115 for fixed worker tokens, 124 for timeout/cancel,
 125 for an unclassified failure). Raw product `@@board` lines, host lists,
-usernames, paths and Hebrew text are never forwarded. A2 disables diagnostics
-instead of extending Job A's runner-home redactor to another home. No raw log,
+usernames, paths and Hebrew text are never forwarded. A2 disables raw-tail
+diagnostics instead of extending Job A's runner-home redactor to another home. No raw log,
 artifact or second-account summary is published. Test coverage exercises the
 injected orchestration/controller, generated PowerShell boundaries, workflow
 pins and archive privacy scanner; actual secondary logon, ACL inheritance,
 import and cross-session forwarding still require a real public Windows run.
+
+
+#### A2 unexpected-failure evidence
+
+Immediately after a parsed product `fail/<CODE>` that is not accepted for that
+call (including `fail/ENTRY_STATE`), A2 requests `a2-evidence` before cleanup.
+The expected first `fail/DOCTOR_FAIL` does not trigger it. Successful calls,
+need-user results, action failures and malformed protocol output do not trigger
+it. The original result remains red even if evidence succeeds, fails or times
+out. At most one pair of evidence runs is allowed per installation, guarded by
+both the driver and controller. Each process is capped at 120 seconds within
+the existing aggregate budget; cancellation and cleanup retain their existing
+bounds. A failed user probe still permits the runner comparison.
+
+The fixed ASCII `evidence.ps1` is installed before the controller starts. Fixed
+`evidence-<phase>` requests launch the usual worker through the controller's
+`Start-Process -Credential -LoadUserProfile`, preserving profile resolution and
+product environment rules. `runner-evidence-<phase>` launches the same script
+under the runner token with `-Runner`. Before the controller starts, Node checks
+that GITHUB_WORKSPACE's HEAD equals GITHUB_SHA and stages committed library,
+message catalog, endpoint and root-certificate blobs from that commit into
+`runner-evidence/CampaignBoard` beneath the controller directory. The controller's
+ACL grants only the runner, Administrators and SYSTEM write access before any
+worker request. A generated current.json and hashed manifest describe this
+minimal snapshot; zipSha256 is a syntax-only zero placeholder, since no archive
+is consumed. The runner pins library selection to GITHUB_SHA and uses this
+protected state, retaining its own profile, TEMP and certificate stores. It never
+loads the second account's code or state. This is an isolated administrator
+baseline, not a reproduction of the user's existing state or parent ACL.
+The user probe continues to load its own CURRENT release and installed state.
+
+Both probes dot-source native.ps1, entry.ps1, phases.ps1 and network.ps1 in
+board.ps1 order. Separate try/catch steps expose state-root resolution and pointer
+read/validation. No supplemental entry lock is opened: network completes before
+the lock preamble, and other phases must not mutate the real phases folder.
+Token facts use GroupSid and DenyOnlySid claims (WindowsIdentity.Groups omits
+deny-only groups on .NET Framework). `admin` includes filtered administrators;
+`elevated` is enabled Administrators membership via WindowsPrincipal.IsInRole.
+Together these distinguish standard users, filtered admins and elevated admins;
+`elevated` is not a general TokenElevation query for arbitrary non-admin tokens.
+The owner of a fresh temporary file directly in the state root is classified
+relative to the executing identity as user, admins or other. Facts require no
+Add-Type and print before compilation; `AddTypeNetworkProbe` separately reports
+the product Initialize-NetworkProbe compilation result, including failures.
+
+For network the probe checks Get-PhaseReleaseData, Get-NetworkHosts,
+Initialize-NetworkProbe, Get-NetworkObservation and Get-NetworkDecision. Separate
+`GetEntryOptionalField` and `GetBoardMessage` steps reproduce Complete-Board's
+Hosts extraction and message formatting for the resulting code; a separate
+`GetBoardErrorMessage` checks ENTRY_STATE formatting. Returned messages are
+suppressed. It then
+creates a unique `a2-evidence-test-<guid>` scratch directory under the state root
+and tests create, Set-NetworkPrivateFile, WriteAllBytes, Move, replacement-file
+creation/ACL/write, destination ACL and Replace individually. ACL failure does
+not hide later independent filesystem results. It also calls the actual
+Write-NetworkPrivateBytes twice to exercise its Move and Replace branches.
+One additional `WriteNetworkPrivateBytesStateRoot` probe writes a unique
+`.a2-evidence-TEST-<guid>.bin` directly in the state root and deletes it in finally.
+Save-NetworkRecord receives the observed data only after a successful decision;
+existing network.json/filter.pem are copied into scratch, and a child-scope
+Get-EntryRoot redirects that call exclusively to the scratch records directory.
+Missing observation or unsuccessful decision emits a fixed
+`SaveNetworkRecordSkippedObservation` or `SaveNetworkRecordSkippedDecision`
+step. Other failed phases receive the shared state/release/token checks and
+`SkippedMutating ok=1`, indicating an intentional omission of installation mutations.
+Scratch deletion is attempted in finally; timeouts may leave private scratch
+files on the disposable runner. Installed network.json/filter.pem are untouched.
+
+Only these public evidence forms are permitted (runner adds ` runner=1`):
+
+```text
+@@ci a2-evidence step=<phase> fn=<fixed-name> ok=<0|1> type=<type-or-none> hresult=<int> line=<int> file=<native|entry|phases|network|board|evidence|other>[ fqid=<id>][ runner=1]
+@@ci a2-evidence admin=<0|1> elevated=<0|1> default-owner=<user|admins|other>[ runner=1]
+@@ci a2-evidence truncated=1
+```
+
+Exception type is the innermost .NET full name, allowed only by
+`^[A-Za-z0-9_.]{1,120}$`, otherwise `none`. FullyQualifiedErrorId is included
+only if it matches `^[A-Za-z0-9_.,]{1,120}$`. HRESULT is a signed Int32; line is
+the ErrorRecord's nonnegative script line number. `file` maps InvocationInfo.ScriptName
+by fixed basename only (native.ps1, entry.ps1, phases.ps1, network.ps1, board.ps1,
+evidence.ps1), with `other` for unknown or absent names. For product
+`throw '<CODE>'`, fqid equals that thrown code; arbitrary exception messages
+are never copied. No message, stack trace,
+source text, path, host list or username is emitted. Missing prerequisites and
+failure-dependent skips use `ok=0 type=none hresult=0 line=0 file=other`; they are not successful
+probes. Token facts are omitted if unavailable and TokenFacts records the error.
+Node independently validates whole lines, fixed function names, phase and runner
+identity before reconstructing output. Each run accepts at most 60 capture lines
+(including token facts), discards additional accepted lines and emits exactly one
+`@@ci a2-evidence truncated=1` marker when that cap is exceeded. Invalid lines do
+not consume this budget. EvidenceProcess reports bounded process
+completion, not success of every probe. Raw captures remain private.
