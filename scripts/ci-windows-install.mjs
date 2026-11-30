@@ -130,25 +130,71 @@ export function doctorWithoutLogin(report) {
   return failed.length === 1 && failed[0].id === 'claude-oauth';
 }
 export function redactTail(text, runnerHome) {
-  // Hygiene only: mask the entire line for credential words, email/domain text,
-  // or Windows/macOS/Linux home paths, except the runner's exact home prefix.
-  // Any percent-encoded byte (also %uXXXX and %%) or a '..' path step hides the
-  // whole line: nothing is decoded or resolved, so no spelling of another home
-  // can pass as the runner's own home.
+  // Hygiene only. Every check runs on the whole physical line (split on LF or
+  // CRLF only), so a carriage return or Unicode line separator can never split
+  // a credential word from its value or a home folder from its owner's name.
+  // A line is hidden for credential words, email/domain text, any
+  // percent-encoded byte (also %uXXXX and %%), a backslash escape (\uXXXX,
+  // \u{...}, \xXX, octal), a '..' path step, /root, or any
+  // /users, /home or /documents and settings segment that is not followed by
+  // exactly the runner's home and then the end of the line or a separator;
+  // NULs are removed first.
+  // Nothing is decoded or resolved. Only then does a visible line keep just its
+  // last non-empty progress segment (what a console shows after CR overwrites).
   const separators = value => value.replace(/[\\/]+/g, '/').toLowerCase();
-  const runner = separators(runnerHome || '').replace(/\/$/, '');
-  return text.trimEnd().split(/\r?\n/).slice(-40).map(line => {
-    if (/token|Authorization|(?<!@)@[a-z0-9]|%(?:[0-9a-f]{2}|u[0-9a-f]{4}|%)|(?:^|[\\/])\.\.(?:[\\/]|$)/i.test(line)) return '[redacted]';
-    const homes = [separators(line)]
-      .flatMap(form => [...form.matchAll(/(?:[a-z]:)?\/(?:users|home)\/[^/\s"'<>]+|\/root(?![a-z0-9_.-])/g)]);
-    if (homes.some(match => match[0] !== runner)) return '[redacted]';
-    return line;
+  const runnerPath = separators(runnerHome || '').replace(/\/$/, '').replace(/^[a-z]:/, '');
+  return text.trimEnd().split(/\r?\n/).slice(-40).map(raw => {
+    const line = raw.replaceAll('\u0000', '');
+    if (/token|Authorization|(?<!@)@[a-z0-9]|%(?:[0-9a-f]{2}|u[0-9a-f]{4}|%)|\\(?:u\{?[0-9a-f]{2}|x[0-9a-f]{2}|[0-7]{3})|(?:^|[\\/])\.\.(?:[\\/]|$)/i.test(line)) return '[redacted]';
+    const form = separators(line);
+    if (/\/root(?![a-z0-9_.-])/.test(form)) return '[redacted]';
+    // After the runner's exact home only the end of the line or a separator may
+    // follow: a separator is the one character no folder name can contain.
+    for (const match of form.matchAll(/\/(?:users|home|documents and settings)/g)) {
+      const rest = form.slice(match.index);
+      if (!/^\/(?:users|home)\/[a-z0-9_.$-]/.test(runnerPath) || !rest.startsWith(runnerPath)
+        || !/^(?:$|\/)/.test(rest.slice(runnerPath.length))) return '[redacted]';
+    }
+    const segments = line.split(/[\r\u2028\u2029\u0085]/).filter(segment => segment.trim());
+    return segments.length ? segments[segments.length - 1] : '';
   }).join('\n');
 }
 export function diagnosticFiles(step, result, last) {
   if (step === 'launch-gate') return []; // Launcher stdout is always private.
   const captured = result ?? (last?.step === step ? last : undefined);
   return [captured?.stderrFile, captured?.stdoutFile].filter(Boolean);
+}
+function evidenceTail(text, prefix, limit, home, emit) {
+  const normalized = text.replaceAll('\u0000', '').trimEnd();
+  if (!normalized.replace(/[\s\u2028\u2029\u0085]/g, '')) { emit(prefix + '(empty)'); return; }
+  for (const line of redactTail(normalized, home).split('\n').slice(-limit)) {
+    emit(redactTail(prefix + line, home));
+  }
+}
+
+async function wslEvidenceProbes({ runner, env, clock, emit, record }) {
+  const probes = [
+    // Quick probes get 2 minutes so the --web-download experiment fits the job.
+    ['wsl-status', ['--status'], 2],
+    ['wsl-online', ['--list', '--online'], 2],
+    ['wsl-web-download', ['--install', '-d', 'Ubuntu-24.04', '--no-launch', '--web-download'], 15],
+    ['wsl-list', ['-l', '-v'], 2],
+  ];
+  for (const [name, args, minutes] of probes) {
+    const started = clock.now();
+    let result;
+    try {
+      result = await runner({ step: 'probe-' + name, executable: 'wsl.exe', args,
+        timeoutMs: minutes * MINUTE, env: { ...productEnvironment(env, 'board'), WSL_UTF8: '1', WSLENV: '' } });
+    } catch { result = { exitCode: -1, timedOut: false }; }
+    const exitCode = Number.isInteger(result.exitCode) ? result.exitCode : -1;
+    const got = `exit=${exitCode} timedOut=${result.timedOut === true}`;
+    emit(redactTail(`@@ci probe=${name} ${got}`, env.USERPROFILE));
+    const tails = [];
+    for (const file of [result.stdoutFile, result.stderrFile].filter(Boolean)) tails.push(await tailFile(file));
+    evidenceTail(tails.join('\n'), '@@ci probe-output: ', 20, env.USERPROFILE, emit);
+    await record({ step: 'probe-' + name, expected: 'diagnostic only', got, seconds: (clock.now() - started) / 1000 });
+  }
 }
 export function summaryRow({ step, expected, got, seconds }) {
   const cell = value => String(value).replace(/[|\r\n<>]/g, ' ');
@@ -209,6 +255,10 @@ export async function runInstallation({ platform, env, runner, actions, clock, e
     emit(parsed.line);
     await report(parsed.pair);
     if (parsed.code === 'RESTART_REQUIRED') emit('@@ci RESTART_REQUIRED: runner cannot restart; this is an installation finding.');
+    if (['enable-wsl', 'wait-enable-wsl'].includes(step) && ['fail', 'need-user'].includes(parsed.status)) {
+      await actions('wsl-install-evidence', context);
+      await wslEvidenceProbes({ runner, env, clock, emit, record });
+    }
     ensure(accepted.includes(parsed.pair), 'CI_UNEXPECTED_RESULT');
     return parsed;
   };
@@ -345,6 +395,21 @@ $link = [BoardInstallShellLinkV1]::Read($record.Path);
 if ($link.TargetPath -ine (Join-Path ([Environment]::SystemDirectory) 'wsl.exe') -or $link.TargetPath -cne $record.TargetPath -or $link.Arguments -cne $record.Arguments -or $link.WorkingDirectory -cne $record.WorkingDirectory) { throw 'CI_SHORTCUT_TARGET' };`;
   return async (action, context) => {
     switch (action) {
+      case 'wsl-install-evidence': {
+        let evidence;
+        try { evidence = JSON.parse((await fs.readFile(path.join(state, 'phases', 'enable-wsl.json'), 'utf8')).replace(/^\uFEFF/, '')); }
+        catch { /* Missing or malformed records are evidence too. */ }
+        const code = evidence?.exitCode;
+        const validCode = Number.isInteger(code) && code >= -2147483648 && code <= 4294967295;
+        const exitCode = code === null ? 'null' : validCode ? code : 'unknown';
+        const hex = validCode ? '0x' + (code >>> 0).toString(16).padStart(8, '0') : 'unknown';
+        const observedState = ['requested', 'ok', 'failed', 'cancelled'].includes(evidence?.state) ? evidence.state : 'unknown';
+        const features = Array.isArray(evidence?.features) && evidence.features.every(value => full(/^[A-Za-z][A-Za-z0-9]{0,63}$/, value))
+          ? evidence.features.join(',') : 'unknown';
+        emit(redactTail(`@@ci wsl-install exitCode=${exitCode} hex=${hex} state=${observedState} features=${features}`, env.USERPROFILE));
+        evidenceTail(typeof evidence?.output === 'string' ? evidence.output : 'unknown', '@@ci wsl-output: ', 40, env.USERPROFILE, emit);
+        return;
+      }
       case 'preflight': {
         distroAbsent = false;
         await fs.rm(distroMarker, { force: true });

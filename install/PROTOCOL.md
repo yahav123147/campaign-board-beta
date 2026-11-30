@@ -1884,7 +1884,8 @@ immediately. The remaining deadline bounds nested owner, home and status
 native calls as well as sleeps. Native timeout cleanup may take additional
 time. A successful result (ExitCode 0) is returned even when it arrives after
 the deadline. For every other late result, expiry returns
-`need-user/CLAUDE_LOGIN_TIMEOUT` (10).
+`need-user/CLAUDE_LOGIN_TIMEOUT` (10). At least one status probe always runs
+before a timeout is reported, even when a slow start used up the deadline.
 
 Only with `CAMPAIGN_BOARD_TEST=1`, strict positive decimal overrides
 `CAMPAIGN_BOARD_LOGIN_INTERVAL_MS` and `CAMPAIGN_BOARD_LOGIN_DEADLINE_MS`
@@ -2153,6 +2154,7 @@ against the protocol and recorded in the job summary. Raw logs stay on the
 disposable runner and are not uploaded. The first red step prints a filtered
 tail of up to 40 lines per captured file belonging to that step; a step with
 no process prints no previous step's files. Launcher output stays private.
+On a failed WSL install, Job A prints the recorded exit code, features and filtered output, and runs evidence probes including a `--web-download` attempt; the product's elevated command is unchanged.
 
 This does not prove the real release download (windows-release-check and beta
 testers cover that), a buyer's UAC prompt, Windows 11 compatibility, Claude

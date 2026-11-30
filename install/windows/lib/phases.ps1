@@ -346,7 +346,9 @@ function Invoke-PhaseLoginWait {
     }
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $phaseLoginBudget = @{ Clock = $clock; Deadline = $deadline }
-    while ($clock.ElapsedMilliseconds -lt $deadline) {
+    # At least one probe always runs, so a slow start can never report a
+    # timeout without asking whether the login already completed.
+    do {
         $result = Invoke-PhaseLinuxStep 'claude-status' $Name
         if ($result.ExitCode -eq 0) { return $result }
         if ($clock.ElapsedMilliseconds -ge $deadline) { break }
@@ -354,7 +356,7 @@ function Invoke-PhaseLoginWait {
         $remaining = $deadline - $clock.ElapsedMilliseconds
         if ($remaining -le 0) { break }
         Start-Sleep -Milliseconds ([int][Math]::Min($interval, $remaining))
-    }
+    } while ($clock.ElapsedMilliseconds -lt $deadline)
     return (New-PhaseResult 'need-user' 'CLAUDE_LOGIN_TIMEOUT')
 }
 

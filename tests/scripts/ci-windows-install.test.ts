@@ -38,6 +38,7 @@ function harness(overrides: Record<string, string[] | undefined> = {}) {
   const options = { platform: 'win32', env, clock: { now: () => time, sleep: async (ms: number) => { time += ms; } },
     runner: async (spec: any) => {
       calls.push(spec); events.push(spec.step); time += 1000;
+      if (spec.step.startsWith('probe-')) return { stdout: '', stderr: '', exitCode: 0 };
       return native(spec.step, overrides[spec.step]?.shift() ?? successful[spec.step]);
     },
     actions: async (name: string) => {
@@ -159,7 +160,7 @@ describe('Job A core, with no network or Windows processes', () => {
     const h = harness({ 'wait-enable-wsl': ['need-user/RESTART_REQUIRED'] });
     expect(await runInstallation(h.options)).toBe(1);
     expect(h.output.join('\n')).toContain('runner cannot restart');
-    expect(h.rows.at(-1).got).toBe('need-user/RESTART_REQUIRED');
+    expect(h.rows.find(row => row.step === 'wait-enable-wsl').got).toBe('need-user/RESTART_REQUIRED');
     expect(h.calls.some(c => c.step === 'distro')).toBe(false);
   });
   it('does not accept a logged-in Claude or a different doctor outcome', async () => {
@@ -503,3 +504,103 @@ it.each(['first-report', 'one-new', 'stale', 'two-new', 'replaced', 'no-baseline
     else await expect(actions('doctor-report', context)).rejects.toThrow('CI_DOCTOR_REPORT_STALE');
   },
 );
+
+
+it.each(['enable-wsl', 'wait-enable-wsl'])('prints evidence and probes after %s fail or need-user only', async step => {
+  for (const pair of ['fail/WSL_INSTALL_FAILED', 'need-user/RESTART_REQUIRED']) {
+    const h = harness({ [step]: [pair] });
+    const runner = h.options.runner;
+    h.options.runner = async spec => {
+      if (!spec.step.startsWith('probe-')) return runner(spec);
+      h.calls.push(spec); h.events.push(spec.step);
+      return { stdout: '', stderr: '', exitCode: 0, timedOut: false };
+    };
+    expect(await runInstallation(h.options)).toBe(1);
+    expect(h.events.indexOf('wsl-install-evidence')).toBeGreaterThan(h.events.indexOf(step));
+    const probes = h.calls.filter(call => call.step.startsWith('probe-'));
+    expect(probes.map(call => call.args)).toEqual([
+      ['--status'], ['--list', '--online'], ['--install', '-d', 'Ubuntu-24.04', '--no-launch', '--web-download'], ['-l', '-v'],
+    ]);
+    expect(probes.map(call => call.timeoutMs)).toEqual([120000, 120000, 900000, 120000]);
+    for (const probe of probes) {
+      expect(probe.executable).toBe('wsl.exe');
+      expect(probe.env.WSL_UTF8).toBe('1'); expect(probe.env.WSLENV).toBe('');
+      expect(probe.env.CAMPAIGN_BOARD_TEST).toBeUndefined();
+      expect(h.rows.find(row => row.step === probe.step)).toMatchObject({ got: 'exit=0 timedOut=false' });
+      expect(h.output).toContain(`@@ci probe=${probe.step.slice(6)} exit=0 timedOut=false`);
+    }
+    expect(h.events.indexOf('wsl-install-evidence')).toBeLessThan(h.events.indexOf(probes[0].step));
+    expect(h.rows.find(row => row.step === step).got).toBe(pair);
+    expect(h.events.at(-1)).toBe('cleanup');
+  }
+});
+
+it.each([{}, { network: ['fail/NET_FAILED'] }])('does not collect WSL install evidence on success or unrelated failure: %j', async overrides => {
+  const h = harness(overrides); await runInstallation(h.options);
+  expect(h.events).not.toContain('wsl-install-evidence');
+  expect(h.calls.some(call => call.step.startsWith('probe-'))).toBe(false);
+});
+
+it.each([-1, 0, 2147942405, null, 'malformed', 'missing', 'invalid-json'])('filters recorded WSL evidence: %s', async exitCode => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'job-a-evidence-')); temporaryRoots.push(root);
+  const phases = path.join(root, 'CampaignBoard', 'phases'); await fs.mkdir(phases, { recursive: true });
+  const output = [...Array.from({ length: 45 }, (_, i) => `line ${i}`), 'C:\\Users\\someone\\private', env.USERPROFILE + '\\fixture'].join('\r\n').split('').join('\u0000');
+  const record = exitCode === 'malformed' ? { exitCode: '20', state: {}, features: [5], output: {} }
+    : { exitCode, state: 'failed', features: ['Enabled', 'EnablePending'], output };
+  if (exitCode !== 'missing') await fs.writeFile(path.join(phases, 'enable-wsl.json'), exitCode === 'invalid-json' ? '{' : JSON.stringify(record));
+  const lines: string[] = [];
+  const actions = createActions({ root: process.cwd(), directory: root, env: { ...env, LOCALAPPDATA: root },
+    capture: async () => { throw new Error('no process needed'); }, emit: (line: string) => { lines.push(line); } });
+  await actions('wsl-install-evidence', {});
+  if (typeof exitCode === 'string') {
+    expect(lines).toEqual(['@@ci wsl-install exitCode=unknown hex=unknown state=unknown features=unknown', '@@ci wsl-output: unknown']);
+  } else {
+    const hex = exitCode === null ? 'unknown' : '0x' + (exitCode >>> 0).toString(16).padStart(8, '0');
+    expect(lines[0]).toBe(`@@ci wsl-install exitCode=${exitCode} hex=${hex} state=failed features=Enabled,EnablePending`);
+    expect(lines.slice(1)).toHaveLength(40);
+    expect(lines).toContain('@@ci wsl-output: [redacted]');
+    expect(lines).toContain('@@ci wsl-output: ' + env.USERPROFILE + '\\fixture');
+    expect(lines.join('\n')).not.toMatch(/\u0000|\r|someone|line 0\n/);
+  }
+});
+
+it('prints only filtered probe file tails and continues after probe failures and timeouts', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'job-a-probes-')); temporaryRoots.push(root);
+  const file = path.join(root, 'probe.log');
+  await fs.writeFile(file, [...Array.from({ length: 30 }, (_, i) => `probe line ${i}`), 'C:\\Users\\someone\\private'].join('\r\n').split('').join('\u0000'));
+  const h = harness({ 'wait-enable-wsl': ['fail/WSL_INSTALL_FAILED'] });
+  const runner = h.options.runner; let count = 0;
+  h.options.runner = async spec => {
+    if (!spec.step.startsWith('probe-')) return runner(spec);
+    h.calls.push(spec); count++;
+    if (count === 2) throw new Error('private capture exception');
+    return { stdout: 'raw must not print', stderr: '', stdoutFile: file, stderrFile: file, exitCode: -1, timedOut: count === 3 };
+  };
+  expect(await runInstallation(h.options)).toBe(1);
+  expect(count).toBe(4);
+  expect(h.rows.filter(row => row.step.startsWith('probe-'))).toHaveLength(4);
+  expect(h.output.join('\n')).not.toMatch(/someone|private|raw must not print|probe line 0\n/);
+  expect(h.output.join('\n')).toContain('timedOut=true');
+  // Three probes print their 20-line tails; the probe whose capture threw prints '(empty)'.
+  expect(h.output.filter(line => line.startsWith('@@ci probe-output: '))).toHaveLength(61);
+  expect(h.output).toContain('@@ci probe-output: (empty)');
+});
+it('checks the whole physical line before showing only the last progress segment', () => {
+  const home = 'C:\\Users\\runner';
+  for (const separator of ['\r', '\u2028', '\u2029', '\u0085']) {
+    expect(redactTail(`Authorization:${separator}Bearer synthetic-private-value`, home)).toBe('[redacted]');
+    expect(redactTail(`C:\\Users\\${separator}bob\\secret`, home)).toBe('[redacted]');
+    expect(redactTail(`ok${separator}C:\\Users\\bob\\secret`, home)).toBe('[redacted]');
+    expect(redactTail(`progress 10%${separator}progress 100%`, home)).toBe('progress 100%');
+  }
+  for (const line of ['C:\\Users\\\tbob\\secret', 'C:\\Users\\ bob', 'C:\\Users\\"bob"', 'C:\\Users\\', 'C:\\Users\\runner2\\x', '/home/bob',
+    'C:\\Users\\runner\u00e9\\secret', 'C:\\Users\\runner smith\\secret', 'C:\\Users\\runner+private', 'C:\\Users\\runner(2)\\x',
+    'C:\\Users.\\bob\\x', 'C:\\Documents and Settings\\bob', 'C:\\U\u0000sers\\bob', 't\u0000oken=abc', 'C:\\Users\\runner is here',
+    "C:\\Users\\runner'private/secret", String.raw`{"path":"C:\\Users\\runner\u0027private\\secret"}`, String.raw`C:\\Users\\runner\x27private`, String.raw`C:\\Users\\runner\047private`, String.raw`C:\\Users\\runner\u{27}private`, 'C:\\Users\\runner,private', 'C:\\Users\\runner;private', '"C:\\Users\\runner": ok']) {
+    expect(redactTail(line, home)).toBe('[redacted]');
+  }
+  for (const line of ['C:\\Users\\runner', 'C:\\Users\\runner\\x', 'C:/' + 'Users' + '/runner/AppData', 'progress 50% done']) {
+    expect(redactTail(line, home)).toBe(line);
+  }
+  expect(redactTail('step\r\r', home)).toBe('step');
+});

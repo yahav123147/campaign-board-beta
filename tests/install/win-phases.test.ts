@@ -652,6 +652,13 @@ it.skipIf(!bash || !python || process.getuid?.() !== 0)("refuses the actual root
     { ...process.env, CAMPAIGN_BOARD_TEST: "1", CAMPAIGN_BOARD_PYTHON: python }), "RUN_AS_ROOT", 20);
 });
 describe("phase static contracts", () => {
+  it("login-wait probes at least once before it can report a timeout", async () => {
+    const source = await fs.readFile("install/windows/lib/phases.ps1", "utf8");
+    const body = source.slice(source.indexOf("function Invoke-PhaseLoginWait"), source.indexOf("function Get-PhaseShortcutProfile"));
+    expect(body).toMatch(/\bdo \{\s*(?:#.*\s*)*\$result = Invoke-PhaseLinuxStep 'claude-status' \$Name/);
+    expect(body).toMatch(/\} while \(\$clock\.ElapsedMilliseconds -lt \$deadline\)\s*return \(New-PhaseResult 'need-user' 'CLAUDE_LOGIN_TIMEOUT'\)/);
+    expect(body).not.toMatch(/\n\s*while \(/);
+  });
   it("keeps owner waits separate from ordinary timeout guidance", async () => {
     const messages = JSON.parse(await fs.readFile("install/messages-he.json", "utf8"));
     expect(messages.ROOT_WAIT).toBe("המחשב עסוק בשלב הקודם. צריך להמתין ואז להדביק שוב את המשפט.");
