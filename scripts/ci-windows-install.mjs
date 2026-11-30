@@ -513,7 +513,7 @@ Initialize-PhaseShellLink;
 $record = Get-Content -LiteralPath (Join-Path $env:LOCALAPPDATA 'CampaignBoard/shortcut.json') -Raw -Encoding UTF8 | ConvertFrom-Json;
 if (!(Test-Path -LiteralPath $record.Path -PathType Leaf) -or [IO.Path]::GetDirectoryName($record.Path) -ine [Environment]::GetFolderPath('Desktop') -or [IO.Path]::GetExtension($record.Path) -ine '.lnk') { throw 'CI_SHORTCUT_PATH' };
 $link = [BoardInstallShellLinkV1]::Read($record.Path);
-if ($link.TargetPath -ine (Join-Path ([Environment]::SystemDirectory) 'wsl.exe') -or $link.TargetPath -cne $record.TargetPath -or $link.Arguments -cne $record.Arguments -or $link.WorkingDirectory -cne $record.WorkingDirectory) { throw 'CI_SHORTCUT_TARGET' };`;
+if ($link.TargetPath -ine (Join-Path ([Environment]::SystemDirectory) 'wsl.exe') -or $link.TargetPath -ine $record.TargetPath -or $link.Arguments -cne $record.Arguments -or $link.WorkingDirectory -ine $record.WorkingDirectory) { throw 'CI_SHORTCUT_TARGET' };`;
   return async (action, context) => {
     switch (action) {
       case 'wsl-install-evidence': {
