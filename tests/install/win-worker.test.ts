@@ -603,6 +603,26 @@ Test-WorkerIdentity @{ pid = 123; created = 1000 } | ConvertTo-Json -Compress
     expect(value).toMatchObject({ code: 0, stderr: "" });
     expect(JSON.parse(value.stdout)).toBe(true);
   });
+  it("gives distinct exact owner keys and compares attempts ordinally", async () => {
+    const f = await fixture();
+    const value = await command(shell, f, `${libraries(f)}
+$values = @($null, '', 'null', '1', [int]1, [long]1, [decimal]::Parse('1.0', [Globalization.CultureInfo]::InvariantCulture), [decimal]::Parse('1.00', [Globalization.CultureInfo]::InvariantCulture), $true, [double]1.0, [double]1.0000000000000002, [float]1.0, [float]1.0000001)
+$keys = @($values | ForEach-Object { Get-WorkerValueKey $_ })
+$token = 'a' * 32
+$nul = $token + [char]0
+$owner = '{"attempt":[1,2]}' | ConvertFrom-Json
+@{
+  distinct = @($keys | Sort-Object -Unique -CaseSensitive).Count
+  total = $keys.Count
+  nulEqual = [string]::Equals((Get-WorkerValueKey $nul), (Get-WorkerValueKey $token), [StringComparison]::Ordinal)
+  date = $null -eq (Get-WorkerValueKey ([DateTime]::UtcNow))
+  raw = (Get-WorkerOwnerFieldJson $owner 'attempt' 'RAW')
+} | ConvertTo-Json -Compress
+exit 0
+`);
+    expect(value).toMatchObject({ code: 0, stderr: "" });
+    expect(JSON.parse(value.stdout)).toEqual({ distinct: 13, total: 13, nulEqual: false, date: true, raw: "raw:RAW" });
+  });
   it("returns stuck after three complete unknown waits and resets for a new attempt or known identity", async () => {
     const f = await fixture(), attempt = await seed(f);
     const value = await command(shell, f, `${libraries(f)}

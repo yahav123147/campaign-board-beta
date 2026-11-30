@@ -177,6 +177,22 @@ function Read-WorkerOwner {
     return $record
 }
 
+function Get-WorkerValueKey {
+    param($Value)
+    # Cheap exact keys: owner checks run inside the 200 ms counter commit window,
+    # where JSON serialization is too slow on Windows PowerShell 5.1. Non-scalars give $null.
+    if ($null -eq $Value) { return 'null' }
+    if ($Value -is [string]) { return ('s:' + $Value) }
+    # Floating point by exact bits; dates and other value types use the raw text.
+    if ($Value -is [double]) { return ('v:System.Double:' + [BitConverter]::DoubleToInt64Bits($Value).ToString([Globalization.CultureInfo]::InvariantCulture)) }
+    if ($Value -is [float]) { return ('v:System.Single:' + [BitConverter]::ToString([BitConverter]::GetBytes([float]$Value))) }
+    if ($Value -is [bool] -or $Value -is [decimal] -or $Value -is [byte] -or $Value -is [sbyte] -or $Value -is [int16] -or
+        $Value -is [uint16] -or $Value -is [int] -or $Value -is [uint32] -or $Value -is [long] -or $Value -is [uint64] -or $Value -is [Numerics.BigInteger]) {
+        return ('v:' + $Value.GetType().FullName + ':' + [Convert]::ToString($Value, [Globalization.CultureInfo]::InvariantCulture))
+    }
+    return $null
+}
+
 function Get-WorkerOwnerFieldJson {
     param($Owner, [string]$Field, [string]$RawText)
     # Structured identity fields are malformed. Compare their exact file
@@ -184,8 +200,9 @@ function Get-WorkerOwnerFieldJson {
     $value = $null
     if ($Owner -is [Collections.IDictionary]) { $value = $Owner[$Field] }
     elseif ($null -ne $Owner -and $Owner.PSObject.Properties[$Field]) { $value = $Owner.PSObject.Properties[$Field].Value }
-    if ($null -ne $value -and $value -isnot [string] -and $value -isnot [ValueType]) { return ('raw:' + $RawText) }
-    return (ConvertTo-Json -InputObject $value -Compress -Depth 20 -WarningAction SilentlyContinue)
+    $key = Get-WorkerValueKey $value
+    if ($null -eq $key) { return ('raw:' + $RawText) }
+    return $key
 }
 
 function Write-WorkerOwner {
@@ -464,7 +481,7 @@ function Wait-WorkerMarker {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     do {
         $marker = Read-EntryJson "$Base.started.json"
-        if ($marker -and (Get-WorkerOwnerFieldJson $marker 'attempt') -ceq (ConvertTo-Json -InputObject $Attempt -Compress -Depth 20)) { return $true }
+        if ($marker -and [string]::Equals((Get-WorkerOwnerFieldJson $marker 'attempt'), (Get-WorkerValueKey $Attempt), [StringComparison]::Ordinal)) { return $true }
         Start-Sleep -Milliseconds ([Math]::Min(50, [Math]::Max(1, $budget - $clock.ElapsedMilliseconds)))
     } while ($clock.ElapsedMilliseconds -lt $budget)
     return $false
