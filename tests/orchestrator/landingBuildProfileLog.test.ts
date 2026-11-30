@@ -3,7 +3,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 
 // The acceptance checklist reads "network: none" from the run's own build
-// log. The build runs inside a private, non-exported function, so this test
+// log. The build runs inside the shared landingBuild module, so this test
 // holds the source to the contract the same way imageMapScenario.test.ts
 // does: every build call hands the stage log to the function, and the
 // function writes the launch profile in the block the preview server already
@@ -19,7 +19,8 @@ describe("landing build sandbox profile logging", () => {
   });
 
   it("writes the profile in the shared '# sandbox profile' block before the build starts", () => {
-    const body = source.slice(source.indexOf("async function runLandingBuild("));
+    const build = fs.readFileSync(path.join(process.cwd(), "orchestrator", "landingBuild.ts"), "utf8");
+    const body = build.slice(build.indexOf("async function runLandingBuild("));
     // The write itself, not the doc comment that names the block.
     const profileWrite = body.indexOf("# sandbox profile\\n${launch.profile}\\n# end profile");
     const spawnCall = body.indexOf("supervisedProcessTreeLaunch(launch.command, launch.args)");

@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -11,6 +11,7 @@ import {
   verifyWslConf, doctorWithoutLogin, doctorAllPass, STAND_IN_CREDENTIALS, standInLoginCommand, PHASE_MINUTES, BOARD_MARKER,
   createActions, createCapture, probeBoard, diagnosticFiles,
   PRODUCT_STATUS_SCRIPT, stageProbeScript,
+  PREVIEW_FIXTURE_SCRIPT, PREVIEW_MARKER, previewFixtureCommand,
 } from '../../scripts/ci-windows-install.mjs';
 import { validateClientArchiveContents } from '../../scripts/package-client.mjs';
 import { cleanup, snapshot, temporaryRoots } from './release-fixture';
@@ -71,7 +72,7 @@ describe('Job A core, with no network or Windows processes', () => {
       'seed-wslconf', 'linux-name', 'linux-user', 'provision', 'linux-user', 'check-wslconf', 'net-probe',
       'clone', 'node', 'python', 'claude-install', 'claude-status', 'deps', 'browser', 'answers', 'configure',
       'doctor-baseline', 'doctor', 'doctor-report', 'onedrive-desktop', 'shortcut', 'check-shortcut', 'launch-gate',
-      'stand-in-login', 'doctor-baseline', 'doctor', 'doctor-report', 'launch-board', 'stop-board', 'cleanup']);
+      'stand-in-login', 'doctor-baseline', 'doctor', 'doctor-report', 'launch-board', 'stop-board', 'preview-fixture', 'cleanup']);
     for (const call of h.calls) {
       expect(call.timeoutMs).toBeGreaterThan(0);
       if (['network', 'shortcut'].includes(call.step)) expect(call.kind).toBe('board');
@@ -769,7 +770,7 @@ it.each(['invalid-line', 'late-throw', 'null-without-timeout'])('preserves valid
   for (const fragment of ['getent passwd', 'umask 077', 'set -C', 'CLAUDE_CONFIG_DIR', 'auth status --json', 'chmod 600']) expect(script).toContain(fragment);
   for (const name of ['bad\n', '../bad', 'Upper', "a';bad"]) expect(() => standInLoginCommand(name)).toThrow('CI_LINUX_NAME_INVALID');
  });
- it.each(['launch-board', 'stand-in-login', 'stop-board'])('keeps %s diagnostics private', step => {
+ it.each(['launch-board', 'stand-in-login', 'stop-board', 'preview-fixture'])('keeps %s diagnostics private', step => {
   expect(diagnosticFiles(step, { stdoutFile: 'private', stderrFile: 'private' })).toEqual([]);
  });
 
@@ -917,3 +918,245 @@ it('keeps a second DOCTOR_FAIL red and never launches the board', async () => {
   expect(h.events).not.toContain('launch-board');
   expect(h.events.at(-1)).toBe('cleanup');
 });
+
+it('uses a fixed ASCII preview module and the installed account, Node and environment', async () => {
+  expect(PREVIEW_FIXTURE_SCRIPT).not.toContain("'");
+  expect(PREVIEW_FIXTURE_SCRIPT).toMatch(/^[\x00-\x7f]*$/);
+  expect(PREVIEW_FIXTURE_SCRIPT).not.toMatch(/[A-Za-z]:\\|\/mnt\/|CAMPAIGN_BOARD_|platform-acceptance/);
+  for (const text of ['importTypeScriptModule', 'loadRelevantEnvironment', 'loadClientProfile',
+    'profile.landing?.workspacePath', 'orchestrator/landingBuild', 'runLandingBuild', 'startPreviewServer', 'stopPreview',
+    'SIGTERM', '10 * 60_000', '@@fixture ready']) expect(PREVIEW_FIXTURE_SCRIPT).toContain(text);
+  const args = previewFixtureCommand('runner');
+  expect(args.slice(0, -1)).toEqual(standInLoginCommand('runner').slice(0, -1));
+  const script = args.at(-1)!;
+  expect(script).toMatch(/^[\x00-\x7f]*$/);
+  for (const text of ['getent passwd', 'source "$home/.campaign-board/env"', 'install-state.json', 'boardRoot',
+    'cb_tools_node_path', 'NODE_OPTIONS=', 'NODE_PATH=', 'preview "$cb_board_root/.env.local"',
+    'cd -- "$cb_board_root"', '--input-type=module -e']) expect(script).toContain(text);
+  expect(script).toContain(PREVIEW_FIXTURE_SCRIPT);
+  expect(script).not.toContain('CAMPAIGN_BOARD_TEST');
+  for (const name of ['bad\n', '../bad', 'Upper', "a';bad"]) expect(() => previewFixtureCommand(name)).toThrow('CI_LINUX_NAME_INVALID');
+  await exec('bash', ['-n', '-c', script]);
+  const page = await fs.readFile('templates/landing/src/app/page.tsx', 'utf8');
+  expect(page).toContain(PREVIEW_MARKER);
+});
+
+it('passes the module byte for byte through the bash prelude and uses finish preview port', async context => {
+  try { await exec('bash', ['--version']); } catch { context.skip(); return; }
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'job-a-prelude-')); temporaryRoots.push(root);
+  const home = path.join(root, 'fake home');
+  const board = path.join(root, 'board root');
+  const nodeDir = path.join(home, '.campaign-board/tools/node');
+  await fs.mkdir(path.join(nodeDir, 'bin'), { recursive: true });
+  await fs.mkdir(path.join(board, 'install/lib'), { recursive: true });
+  await fs.writeFile(path.join(home, '.campaign-board/env'), 'export PREVIEW_PORT=1111\n');
+  await fs.writeFile(path.join(home, '.campaign-board/install-state.json'), JSON.stringify({ boardRoot: board }));
+  await fs.writeFile(path.join(board, 'install/lib/tools.sh'), 'cb_tools_node_path() { cb_node_dir="$cb_tools/node"; }\n');
+  const record = path.join(root, 'argv.json');
+  await fs.writeFile(path.join(nodeDir, 'bin/node'), `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] === ${JSON.stringify(path.join(board, 'install/lib/finish.mjs'))}) {
+  if (args[1] !== 'preview' || args[2] !== ${JSON.stringify(path.join(board, '.env.local'))}) process.exit(2);
+  process.stdout.write('5432\\n');
+} else {
+  fs.writeFileSync(${JSON.stringify(record)}, JSON.stringify({ args, port: process.env.PREVIEW_PORT }));
+}
+`, { mode: 0o700 });
+  // Replace only OS account lookup boundaries; execute the generated prelude,
+  // including real env/state/tools sourcing, finish call and shell quoting.
+  const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+  const script = previewFixtureCommand('runner').at(-1)!
+    .replace('/usr/bin/id -un', 'printf runner')
+    .replace('/usr/bin/id -u', 'printf 1000')
+    .replace('/usr/bin/getent passwd "$account" | /usr/bin/cut -d: -f6', `printf '%s' ${quote(home)}`);
+  await exec('bash', ['--norc', '-c', script]);
+  const result = JSON.parse(await fs.readFile(record, 'utf8'));
+  expect(result.args).toEqual(['--input-type=module', '-e', PREVIEW_FIXTURE_SCRIPT]);
+  expect(result.port).toBe('5432');
+});
+
+it.each(['refused-once', 'never-ok', 'poll-exit', 'deadline-ready', 'invalid-pid', 'ok', 'delayed', 'build-exit', 'server-exit', 'early-exit', 'timeout', 'partial-line', 'invalid-port',
+  'wrong-marker', 'missing-html', 'missing-next', 'status', 'second-status', 'second-throws', 'body-exit',
+  'spawn-failed', 'kill-failed', 'kill-nonzero', 'missing-pid', 'stop-answered', 'cancel-failed', 'fractional-status'])(
+  'runs the preview fixture privately with bounded readiness, two Windows fetches and stop evidence: %s', async outcome => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'job-a-preview-')); temporaryRoots.push(directory);
+    const lines: string[] = [], specs: any[] = [], urls: string[] = [];
+    const processState = { exitCode: null as number | null, pid: outcome === 'missing-pid' ? undefined : 1234 };
+    let time = 0, stopping = false, probes = 0;
+    const privateLog = 'private token /home/buyer C:\\Users\\buyer\n';
+    const progress = '@@fixture pid=9876\n@@fixture port=5432\n@@fixture built\n@@fixture started\n@@fixture ready\n';
+    const stdout = path.join(directory, 'preview-fixture.stdout.log');
+    const actions = createActions({ root: process.cwd(), directory, env: { ...env, LOCALAPPDATA: directory },
+      emit: (line: string) => lines.push(line),
+      clock: { now: () => time, sleep: async (ms: number) => {
+        // The runner's clock is performance.now(): fractional milliseconds.
+        time += ms + (outcome === 'fractional-status' ? 0.25 : 0);
+        if (outcome === 'delayed' || (outcome === 'deadline-ready' && time >= 300000)) await fs.writeFile(stdout, privateLog + progress);
+      } },
+      background: async (spec: any) => {
+        specs.push(spec);
+        if (outcome === 'spawn-failed') throw new Error(privateLog);
+        const text = outcome === 'build-exit' ? '@@fixture port=5432\n'
+          : outcome === 'server-exit' ? '@@fixture port=5432\n@@fixture built\n'
+          : ['timeout', 'delayed', 'deadline-ready'].includes(outcome) ? ''
+          : outcome === 'partial-line' ? progress.trimEnd()
+          : outcome === 'invalid-pid' ? progress.replace('9876', '12;bad')
+          : outcome === 'invalid-port' ? progress.replace('5432', '99999') : progress;
+        await fs.writeFile(stdout, privateLog + text);
+        if (['build-exit', 'server-exit', 'early-exit'].includes(outcome)) processState.exitCode = 1;
+        return processState;
+      },
+      capture: async (spec: any) => {
+        specs.push(spec); stopping = true;
+        if (outcome === 'kill-failed') throw new Error(privateLog);
+        return { exitCode: outcome === 'kill-nonzero' ? 5 : 0 };
+      },
+      request: async (url: string) => {
+        urls.push(url);
+        if (stopping || (outcome === 'missing-pid' && probes === 2)) {
+          if (['stop-answered', 'cancel-failed'].includes(outcome)) return { status: 503, body: { cancel: async () => {
+            if (outcome === 'cancel-failed') throw new Error(privateLog);
+          } } };
+          throw new Error(privateLog);
+        }
+        probes++;
+        if (outcome === 'poll-exit') { processState.exitCode = 1; throw new Error(privateLog); }
+        if (outcome === 'never-ok' || (outcome === 'refused-once' && probes === 1)) throw new Error(privateLog);
+        if (outcome === 'second-throws' && probes === 2) throw new Error(privateLog);
+        return { status: ['status', 'fractional-status'].includes(outcome) || (outcome === 'second-status' && probes === 2) ? 503 : 200,
+          text: async () => {
+            if (outcome === 'body-exit' && probes === 2) processState.exitCode = 1;
+            return (outcome === 'missing-html' ? '' : '<html>') +
+              (outcome === 'wrong-marker' && probes === 2 ? 'wrong' : PREVIEW_MARKER) +
+              (outcome === 'missing-next' ? '' : '/_next/') + privateLog;
+          } };
+      },
+    });
+    const success = ['refused-once', 'deadline-ready', 'ok', 'delayed', 'kill-failed', 'kill-nonzero', 'missing-pid', 'stop-answered', 'cancel-failed'].includes(outcome);
+    if (success) {
+      await actions('preview-fixture', { name: 'runner' });
+      expect(probes).toBe(outcome === 'refused-once' ? 3 : 2);
+      expect(lines).toContain('@@ci preview-port=5432');
+      expect(lines).toContain('@@ci preview-fixture=ok');
+      expect(lines.some(line => line.startsWith('@@ci preview-flags '))).toBe(false);
+    } else {
+      await expect(actions('preview-fixture', { name: 'runner' })).rejects.toThrow(['never-ok', 'status', 'fractional-status'].includes(outcome) ? 'CI_PREVIEW_HTTP_TIMEOUT' : /^CI_PREVIEW_/);
+      const flags = lines.filter(line => line.startsWith('@@ci preview-flags '));
+      expect(flags).toHaveLength(1);
+      expect(flags[0]).toMatch(/^@@ci preview-flags setup=[01] built=[01] started=[01] ready-line=[01] answered=[01] status=\d+$/);
+      if (outcome === 'spawn-failed' || outcome === 'timeout') expect(flags[0]).toBe('@@ci preview-flags setup=0 built=0 started=0 ready-line=0 answered=0 status=0');
+      if (outcome === 'build-exit') expect(flags[0]).toBe('@@ci preview-flags setup=1 built=0 started=0 ready-line=0 answered=0 status=0');
+      if (outcome === 'server-exit') expect(flags[0]).toBe('@@ci preview-flags setup=1 built=1 started=0 ready-line=0 answered=0 status=0');
+      if (['status', 'second-status', 'fractional-status'].includes(outcome)) expect(flags[0]).toBe('@@ci preview-flags setup=1 built=1 started=1 ready-line=1 answered=1 status=503');
+      expect(lines).not.toContain('@@ci preview-fixture=ok');
+    }
+    if (outcome === 'never-ok') {
+      expect(time).toBe(60000);
+      expect(lines).toContain('@@ci preview-flags setup=1 built=1 started=1 ready-line=1 answered=0 status=0');
+    }
+    if (outcome === 'poll-exit') expect(probes).toBe(1);
+    const linuxStop = specs.find(spec => spec.args.includes('/usr/bin/kill'));
+    if (['ok', 'refused-once', 'never-ok', 'poll-exit', 'missing-pid'].includes(outcome)) {
+      expect(linuxStop.args).toEqual(['-d', 'Ubuntu-24.04', '-u', 'runner', '--exec', '/usr/bin/kill', '-TERM', '9876']);
+    }
+    if (outcome === 'invalid-pid') expect(linuxStop).toBeUndefined();
+    if (['timeout', 'partial-line'].includes(outcome)) expect(time).toBe(5 * 60000);
+    if (['build-exit', 'server-exit', 'early-exit'].includes(outcome)) expect(time).toBe(0);
+    expect(lines).toContain(`@@ci preview-stop port-answered=${Number(['stop-answered', 'cancel-failed'].includes(outcome))}`);
+    expect(urls.every(url => url === 'http://127.0.0.1:5432/')).toBe(true);
+    expect(specs[0]).toMatchObject({ executable: 'wsl.exe', args: previewFixtureCommand('runner'), stem: 'preview-fixture' });
+    expect(specs[0].env).toEqual({ ...productEnvironment({ ...env, LOCALAPPDATA: directory }, 'board'), WSL_UTF8: '1', WSLENV: '' });
+    if (!['spawn-failed', 'missing-pid'].includes(outcome)) expect(specs.at(-1).args).toEqual(['/PID', '1234', '/T', '/F']);
+    expect(lines.join('\n')).not.toMatch(/private|token|buyer|Users|home/);
+    expect(lines.every(line => /^[\x20-\x7e]+$/.test(line))).toBe(true);
+  });
+
+it('fails and cleans up when the preview fixture fails after stop-board', async () => {
+  const h = harness(); const actions = h.options.actions;
+  h.options.actions = async name => { if (name === 'preview-fixture') throw new Error('CI_PREVIEW_FAILED'); return actions(name); };
+  expect(await runInstallation(h.options)).toBe(1);
+  expect(h.events).toContain('stop-board');
+  expect(h.rows.at(-1)).toMatchObject({ step: 'preview-fixture', got: 'CI_PREVIEW_FAILED' });
+  expect(h.events.slice(-2)).toEqual(['diagnose', 'cleanup']);
+});
+
+it.each(['ready', 'linux-http-fails', 'build-fails', 'server-fails'])('executes the exact preview module with product doubles: %s', async outcome => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'job-a-module-')); temporaryRoots.push(root);
+  await fs.mkdir(path.join(root, 'scripts'));
+  // The only replaced boundary is the installed doctor's loader. The fixed
+  // module itself executes unchanged, including signal and lifetime handling.
+  await fs.writeFile(path.join(root, 'scripts/doctor.mjs'), `
+import fs from 'node:fs/promises';
+import path from 'node:path';
+const workspace = path.join(process.cwd(), 'profile-selected-landing');
+globalThis.fetch = async (url) => {
+  if (url !== 'http://127.0.0.1:5432/') throw new Error('url');
+  return { status: ${JSON.stringify(outcome)} === 'linux-http-fails' ? 503 : 200 };
+};
+export async function loadRelevantEnvironment(root) {
+  if (root !== process.cwd()) throw new Error('root');
+  return { profileSelected: true };
+}
+export async function importTypeScriptModule(root, specifier) {
+  if (root !== process.cwd()) throw new Error('root');
+  if (specifier === 'config/clientProfile') return { loadClientProfile: async ({env, cwd}) => {
+    if (!env.profileSelected || cwd !== root) throw new Error('profile');
+    return { landing: { workspacePath: workspace } };
+  } };
+  if (specifier === 'orchestrator/childProcessRegistry') {
+    let pending;
+    const shutdownTrackedChildren = () => pending ??= fs.writeFile('shutdown', '1');
+    process.once('SIGTERM', () => { void shutdownTrackedChildren().finally(() => process.exit(143)); });
+    return { shutdownTrackedChildren };
+  }
+  if (specifier === 'orchestrator/previewServer') return {
+    PREVIEW_PORT: 5432,
+    startPreviewServer: async (log, working, dependencies) => {
+      if (working !== workspace || dependencies !== workspace || !(await fs.readFile(log, 'utf8')).includes('build output')) throw new Error('server args');
+      if (${JSON.stringify(outcome)} === 'server-fails') throw new Error('private server failure');
+    },
+    stopPreview: () => { process.stdout.write('stopped\\n'); }
+  };
+  if (specifier === 'orchestrator/landingBuild') return { runLandingBuild: async (working, dependencies, signal, log) => {
+    if (working !== workspace || dependencies !== workspace || !(signal instanceof AbortSignal) || !path.isAbsolute(log)) throw new Error('build args');
+    if (${JSON.stringify(outcome)} === 'build-fails') throw new Error('private build failure');
+    return 'build output';
+  } };
+  throw new Error('unexpected module');
+}
+`);
+  const child = spawn(process.execPath, ['--input-type=module', '-e', PREVIEW_FIXTURE_SCRIPT], {
+    cwd: root, env: { ...process.env, HOME: root, NODE_OPTIONS: '', NODE_PATH: '' }, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stdout = '', stderr = '', terminated = false;
+  const timer = setTimeout(() => child.kill('SIGKILL'), 5000);
+  try {
+    child.stdout.on('data', chunk => {
+      stdout += chunk;
+      if (!terminated && stdout.includes('@@fixture ready\n')) { terminated = true; child.kill('SIGTERM'); }
+    });
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    const code = await new Promise((resolve, reject) => { child.once('error', reject); child.once('close', resolve); });
+    expect(code).toBe(outcome === 'ready' ? 143 : 1);
+    expect(stderr).toBe('');
+    expect(stdout).toBe(`@@fixture pid=${child.pid}\n@@fixture port=5432\n` + (outcome === 'build-fails' ? '' : '@@fixture built\n') +
+      (outcome === 'ready' ? '@@fixture started\n@@fixture ready\n' : outcome === 'linux-http-fails' ? '@@fixture started\n' : '') + 'stopped\n');
+    expect(await fs.readFile(path.join(root, 'shutdown'), 'utf8')).toBe('1');
+  } finally { clearTimeout(timer); child.kill('SIGKILL'); }
+});
+
+it('loads the real fixture product modules through the plain Node product loader', async () => {
+  const result = await exec(process.execPath, ['--input-type=module', '-e', `
+    import { importTypeScriptModule } from './scripts/doctor.mjs';
+    const root = process.cwd();
+    const timer = setTimeout(() => { process.stderr.write('loader timeout'); process.exit(1); }, 5000);
+    try {
+      const { loadClientProfile } = await importTypeScriptModule(root, 'config/clientProfile');
+      const { runLandingBuild, resolveNextCli } = await importTypeScriptModule(root, 'orchestrator/landingBuild');
+      const { startPreviewServer, stopPreview } = await importTypeScriptModule(root, 'orchestrator/previewServer');
+      if (![loadClientProfile, runLandingBuild, resolveNextCli, startPreviewServer, stopPreview].every(fn => typeof fn === 'function')) process.exitCode = 1;
+    } finally { clearTimeout(timer); }
+  `], { cwd: process.cwd(), timeout: 10000, env: { ...process.env, NODE_OPTIONS: '', NODE_PATH: '' } });
+  expect(result.stderr).toBe('');
+}, 12000);

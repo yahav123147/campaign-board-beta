@@ -704,7 +704,7 @@ it.each([
   ['<div>' + 'large page '.repeat(150_000) + '</div><img src="/page-r/photo.webp">', true],
   ['<img src="/page-r/aaa-raw.webp"><img src="/page-r/photo.webp">', true],
   ['<img src="/other/photo.webp"><img src="/page-r/photo.webp.extra">', false],
-])("probes Windows HTML without logging or returning the body (case %#)", async (body, expected) => {
+] as Array<[string, boolean]>)("probes Windows HTML without logging or returning the body (case %#)", async (body: string, expected: boolean) => {
   const exec = vi.spyOn(childProcess, "execFile").mockImplementation(((file: string, args: string[], options: unknown, callback: Function) => {
     expect(file).toBe("powershell.exe");
     expect(options).toMatchObject({ maxBuffer: 16 * 1024 * 1024 });
@@ -717,7 +717,7 @@ it.each([
   try {
     const result = await windowsPreview("http://127.0.0.1:4322/page-r", { pageSlug: "page-r", preparedAssetHashes: { "aaa-raw.webp": "sealed", "photo.webp": "sealed" } }, ["photo.webp"]);
     expect(result.markerFound).toBe(expected);
-    if (expected) expect(result.pageMarker).toBe("/page-r/photo.webp");
+    if (expected) expect((result as { pageMarker?: string }).pageMarker).toBe("/page-r/photo.webp");
     expect(result).not.toHaveProperty("body");
   } finally { exec.mockRestore(); }
 });
