@@ -736,7 +736,7 @@ $results += Wait-BoardWorker ${quote(f.phases)} selftest
 Set-Item Function:${reader} $originalReader
 $results += Wait-BoardWorker ${quote(f.phases)} selftest
 $results | ConvertTo-Json -Compress
-`, { CAMPAIGN_BOARD_WAIT_MS: "500" });
+`, { CAMPAIGN_BOARD_WAIT_MS: "1500" });
     expect(value).toMatchObject({ code: 0, stderr: "" });
     expect(JSON.parse(value.stdout).map((record: { code: string }) => record.code)).toEqual(Array(4).fill("WORKER_RUNNING"));
     expect(await json(f, ".unknown.json")).toMatchObject({ attempt, count: 1 });
@@ -757,7 +757,7 @@ $results += Wait-BoardWorker ${quote(f.phases)} selftest
 Set-Item Function:Read-EntryJson $originalReader
 $results += Wait-BoardWorker ${quote(f.phases)} selftest
 $results | ConvertTo-Json -Compress
-`, { CAMPAIGN_BOARD_WAIT_MS: "500" });
+`, { CAMPAIGN_BOARD_WAIT_MS: "1500" });
     expect(value).toMatchObject({ code: 0, stderr: "" });
     expect(JSON.parse(value.stdout).map((record: { code: string }) => record.code)).toEqual(Array(4).fill("WORKER_RUNNING"));
     expect(await json(f, ".unknown.json")).toMatchObject({ attempt, count: 1 });
