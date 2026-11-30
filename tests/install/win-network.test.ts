@@ -180,7 +180,7 @@ if (!$acl.AreAccessRulesProtected -or @($acl.Access | Where-Object IsInherited).
 `;
     const r = await run(shell, ["-NoProfile", "-NonInteractive", "-Command", script], dir,
       { ...process.env, OS: "Unix", TARGET: target, NETWORK_LIBRARY: path.join(root, "install/windows/lib/network.ps1") });
-    expect(r.stderr).toBe(""); expect(r.code).toBe(0);
+    expect(r.stderr).toBe(""); expect(r.code, r.stdout).toBe(0);
     expect(await fs.readFile(target, "utf8")).toBe("unchanged");
   });
   it.each([true, false])("exports only a trusted filter CA when no Mozilla identifier matches (trusted: %s)", async trusted => {
@@ -341,10 +341,12 @@ $ErrorActionPreference = 'Stop'
 . $env:NETWORK_LIBRARY
 try { Set-NetworkPrivateFile $env:TARGET; exit 1 }
 catch { if ($_.Exception.Message -cne 'ENTRY_STATE') { throw } }
+# A caught error leaves $? false, and -Command exits 1 unless the script exits explicitly.
+exit 0
 `;
     const r = await run(shell, ["-NoProfile", "-NonInteractive", "-Command", script], dir,
       { ...process.env, OS: "Windows_NT", TARGET: target, NETWORK_LIBRARY: path.join(root, "install/windows/lib/network.ps1") });
-    expect(r.stderr).toBe(""); expect(r.code).toBe(0);
+    expect(r.stderr).toBe(""); expect(r.code, r.stdout).toBe(0);
     expect(await fs.readFile(target, "utf8")).toBe("unchanged");
   });
 
