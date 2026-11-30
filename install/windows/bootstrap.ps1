@@ -16,8 +16,9 @@ function Complete-Bootstrap {
             if ($catalog.PSObject.Properties[$Code]) { $message = [string]$catalog.$Code }
         } catch {}
     }
+    if ($Code -ceq 'BOOT_BUSY') { $message = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('15fXm9eUINeT16fXlCDXldeU15PXkdenINep15XXkSDXkNeqINee16nXpNeYINeU15TXqten16DXlC4=')) }
     Write-Output $message
-    $status = if ($ExitCode -eq 0) { 'ok' } else { 'fail' }
+    $status = if ($ExitCode -eq 0) { 'ok' } elseif ($ExitCode -eq 10) { 'need-user' } else { 'fail' }
     Write-Output "@@board step=bootstrap status=$status code=$Code"
     exit $ExitCode
 }
@@ -84,8 +85,8 @@ function Invoke-BootDownload {
         if ($env:CAMPAIGN_BOARD_TEST -eq '1' -and $env:CAMPAIGN_BOARD_CURL_EXE) {
             $info.FileName = $env:CAMPAIGN_BOARD_CURL_EXE
             if ($env:CAMPAIGN_BOARD_CURL_PREFIX) { $prefix = @($env:CAMPAIGN_BOARD_CURL_PREFIX) }
-        } else { $info.FileName = Join-Path $env:SystemRoot 'System32\curl.exe' }
-        $tokens = @($prefix) + @('-q', '-fsSL', '--proto', '=https', '--proto-redir', '=https', '--max-filesize', '268435456', '--ssl-revoke-best-effort', '--retry', '3', '-o', $PartName, $BoardZipUrl)
+        } else { $info.FileName = Join-Path ([Environment]::SystemDirectory) 'curl.exe' }
+        $tokens = @($prefix) + @('-q', '-fsSL', '--proto', '=https', '--proto-redir', '=https', '--max-filesize', '268435456', '--ssl-revoke-best-effort', '--retry', '3', '--speed-limit', '1024', '--speed-time', '60', '-o', $PartName, $BoardZipUrl)
         foreach ($token in $tokens) { if ($token -cnotmatch '\A[A-Za-z0-9._:/=@+,-]+\z') { throw 'BOOT_DOWNLOAD' } }
         $info.Arguments = $tokens -join ' '
         $info.WorkingDirectory = $Directory
@@ -96,7 +97,7 @@ function Invoke-BootDownload {
         [void]$process.Start()
         $stderr = $process.StandardError.ReadToEndAsync()
         $stdout = $process.StandardOutput.ReadToEndAsync()
-        if (!$process.WaitForExit(900000)) {
+        if (!$process.WaitForExit(480000)) {
             $process.Kill(); [void]$process.WaitForExit(5000)
             return -1
         }
@@ -113,12 +114,12 @@ function Move-BootDirectory {
     }
 }
 
-$partial = $null; $temp = $null; $failure = 'BOOT_UNCONFIGURED'
+$partial = $null; $temp = $null; $download = $null; $runLock = $null; $failure = 'BOOT_UNCONFIGURED'
 try {
     foreach ($value in @($BoardZipUrl, $BoardZipSha256, $BoardCommit)) {
-        if ($value.StartsWith('__')) { Complete-Bootstrap 'BOOT_UNCONFIGURED' 20 }
+        if ($value.StartsWith('__') -or $value.StartsWith('RELEASE_')) { Complete-Bootstrap 'BOOT_UNCONFIGURED' 20 }
     }
-    if ($BoardZipSha256 -cnotmatch '\A[0-9a-f]{64}\z' -or $BoardCommit -cnotmatch '\A[0-9a-fA-F]{40}\z') { Complete-Bootstrap 'BOOT_UNCONFIGURED' 20 }
+    if ($BoardZipSha256 -cnotmatch '\A[0-9a-f]{64}\z' -or $BoardCommit -cnotmatch '\A[0-9a-f]{40}\z') { Complete-Bootstrap 'BOOT_UNCONFIGURED' 20 }
     $failure = 'BOOT_URL'
     if ($BoardZipUrl -cnotmatch '\Ahttps://github\.com/[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+/releases/download/[A-Za-z0-9_+.-]+/[A-Za-z0-9_+.-]+\.zip\z') { Complete-Bootstrap 'BOOT_URL' 20 }
     if ($BoardZipUrl -match '/\.\.?(/|$)') { Complete-Bootstrap 'BOOT_URL' 20 }
@@ -130,21 +131,30 @@ try {
     $state = Join-Path $local 'CampaignBoard'
     $dl = Join-Path $state 'dl'; $releases = Join-Path $state 'releases'
     [void][IO.Directory]::CreateDirectory($dl); [void][IO.Directory]::CreateDirectory($releases)
-    $failure = 'BOOT_DOWNLOAD'
-    $partName = 'board-' + [Guid]::NewGuid().ToString('N') + '.zip.part'
-    $download = Join-Path $dl $partName
-    $exitCode = Invoke-BootDownload $dl $partName
-    if ($exitCode -in @(35, 51, 53, 54, 58, 59, 60, 64, 66, 77, 80, 82, 83, 90, 91)) { Complete-Bootstrap 'BOOT_TLS' 20 }
-    if ($exitCode -in @(2, 4)) { Complete-Bootstrap 'BOOT_CURL_OLD' 20 }
-    if ($exitCode -eq 63) { Complete-Bootstrap 'BOOT_HASH' 20 }
-    if ($exitCode -ne 0) { Complete-Bootstrap 'BOOT_DOWNLOAD' 20 }
-    $failure = 'BOOT_HASH'
-    if ((Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash.ToLowerInvariant() -cne $BoardZipSha256) {
-        [IO.File]::Delete($download); Complete-Bootstrap 'BOOT_HASH' 20
+    $failure = 'BOOT_STATE'
+    try { $runLock = [IO.File]::Open((Join-Path $dl 'bootstrap.lock'), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) }
+    catch [IO.IOException] { Complete-Bootstrap 'BOOT_BUSY' 10 }
+    # Only installer-named leftovers older than one hour, under the run lock.
+    foreach ($item in @(Get-ChildItem -LiteralPath $dl, $releases -Force)) {
+        if ($item.Name -cmatch '\A(?:board-[0-9a-f]{32}\.zip\.part|[0-9a-f]{40}\.partial-[0-9a-f]{32})\z' -and $item.LastWriteTimeUtc -lt [DateTime]::UtcNow.AddHours(-1) -and !($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            try { if ($item.PSIsContainer) { [IO.Directory]::Delete($item.FullName, $true) } else { [IO.File]::Delete($item.FullName) } } catch { }
+        }
     }
     $archive = Join-Path $dl ("board-$BoardZipSha256.zip")
-    if ([IO.File]::Exists($archive)) { [IO.File]::Delete($archive) }
-    [IO.File]::Move($download, $archive)
+    if (![IO.File]::Exists($archive) -or (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() -cne $BoardZipSha256) {
+        $failure = 'BOOT_DOWNLOAD'
+        $partName = 'board-' + [Guid]::NewGuid().ToString('N') + '.zip.part'
+        $download = Join-Path $dl $partName
+        $exitCode = Invoke-BootDownload $dl $partName
+        if ($exitCode -in @(35, 51, 53, 54, 58, 59, 60, 64, 66, 77, 80, 82, 83, 90, 91)) { Complete-Bootstrap 'BOOT_TLS' 20 }
+        if ($exitCode -in @(2, 4)) { Complete-Bootstrap 'BOOT_CURL_OLD' 20 }
+        if ($exitCode -eq 63) { Complete-Bootstrap 'BOOT_HASH' 20 }
+        if ($exitCode -ne 0) { Complete-Bootstrap 'BOOT_DOWNLOAD' 20 }
+        $failure = 'BOOT_HASH'
+        if ((Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash.ToLowerInvariant() -cne $BoardZipSha256) { Complete-Bootstrap 'BOOT_HASH' 20 }
+        if ([IO.File]::Exists($archive)) { [IO.File]::Delete($archive) }
+        [IO.File]::Move($download, $archive)
+    }
     $failure = 'BOOT_ZIP'
     $partial = Join-Path $releases ($BoardCommit + '.partial-' + [Guid]::NewGuid().ToString('N'))
     [void][IO.Directory]::CreateDirectory($partial)
@@ -210,8 +220,10 @@ try {
     if ([IO.File]::Exists($current)) { [IO.File]::Replace($temp, $current, [NullString]::Value) }
     else { [IO.File]::Move($temp, $current) }
     Complete-Bootstrap 'BOOT_OK' 0
-} catch {
+} catch { Complete-Bootstrap $failure 20 }
+finally {
+    if ($download -and [IO.File]::Exists($download)) { Remove-Item -LiteralPath $download -Force -ErrorAction SilentlyContinue }
     if ($partial -and [IO.Directory]::Exists($partial)) { Remove-Item -LiteralPath $partial -Recurse -Force -ErrorAction SilentlyContinue }
     if ($temp -and [IO.File]::Exists($temp)) { Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue }
-    Complete-Bootstrap $failure 20
+    if ($runLock) { $runLock.Dispose() }
 }

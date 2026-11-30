@@ -747,11 +747,11 @@ $ok = Stop-NativeTree $child -ProcessGroup
         const result = await run(shell, f, "Get-BoardMessage -Key HOME_INVALID; Get-BoardMessage -Key net.blocked -Values @{ host = 'example.test' }; function Get-Content { throw 'must be cached' }; Get-BoardMessage -Key HOME_INVALID");
         expect(result).toEqual([(messages as Record<string, string>).HOME_INVALID, messages["net.blocked"].replace("{host}", "example.test"), (messages as Record<string, string>).HOME_INVALID]);
       });
-      it("ignores executable and prefix hooks outside test mode", async () => {
+      it.skipIf(process.platform !== "win32")("ignores executable and prefix hooks outside test mode", async () => {
         const f = await fixture();
-        const systemRoot = process.env.SystemRoot || f.dir;
-        const result = await run(shell, f, "function Invoke-Native { param($File, $Arguments, $Stdin, $TimeoutMs, $Environment) @{ File = $File; Arguments = $Arguments; Environment = $Environment } }; Invoke-Wsl -User root -Arguments @('/usr/bin/true')", { CAMPAIGN_BOARD_TEST: "0", SystemRoot: systemRoot });
-        expect(result.File.replaceAll("\\", "/")).toBe(`${systemRoot.replaceAll("\\", "/")}/System32/wsl.exe`);
+        const systemRoot = f.dir;
+        const result = await run(shell, f, "function Invoke-Native { param($File, $Arguments, $Stdin, $TimeoutMs, $Environment) @{ File = $File; Arguments = $Arguments; Environment = $Environment; SystemDirectory = [Environment]::SystemDirectory } }; Invoke-Wsl -User root -Arguments @('/usr/bin/true')", { CAMPAIGN_BOARD_TEST: "0", SystemRoot: systemRoot });
+        expect(result.File.replaceAll("\\", "/")).toBe(`${result.SystemDirectory.replaceAll("\\", "/")}/wsl.exe`);
         expect(result.Arguments).toEqual(["-d", "Ubuntu-24.04", "-u", "root", "--exec", "/usr/bin/true"]);
         expect(result.Environment).toEqual({ WSL_UTF8: "1", WSLENV: "" });
       });

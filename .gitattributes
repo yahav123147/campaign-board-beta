@@ -19,3 +19,6 @@
 *.jpeg binary
 *.webp binary
 *.gif binary
+
+# Buyer instructions ship in client archives and the public beta export.
+/INSTALL-WITH-CLAUDE-WINDOWS.md -export-ignore

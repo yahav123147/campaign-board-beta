@@ -21,6 +21,12 @@ function Get-PhaseTimeout {
         if ($remaining -le 0) { throw 'CLAUDE_LOGIN_TIMEOUT' }
         $Milliseconds = [int][Math]::Min($Milliseconds, $remaining)
     }
+    $workerBudget = Get-Variable -Name phaseWorkerBudget -ValueOnly -ErrorAction SilentlyContinue
+    if ($null -ne $workerBudget) {
+        $remaining = $workerBudget.Deadline - $workerBudget.Clock.ElapsedMilliseconds
+        if ($remaining -le 0) { throw 'STEP_TIMEOUT' }
+        $Milliseconds = [int][Math]::Min($Milliseconds, $remaining)
+    }
     return $Milliseconds
 }
 
@@ -120,7 +126,7 @@ function Get-PhaseReleaseData {
     try { $pointer = Read-EntryJson (Join-Path $state 'current.json') } catch { throw 'ENTRY_STATE' }
     $commit = Get-EntryOptionalField $pointer 'commit'
     $zipHash = Get-EntryOptionalField $pointer 'zipSha256'
-    if ($commit -isnot [string] -or $zipHash -isnot [string] -or $commit -cnotmatch '\A[0-9a-fA-F]{40}\z' -or $zipHash -cnotmatch '\A[0-9a-f]{64}\z') { throw 'ENTRY_STATE' }
+    if ($commit -isnot [string] -or $zipHash -isnot [string] -or $commit -cnotmatch '\A[0-9a-f]{40}\z' -or $zipHash -cnotmatch '\A[0-9a-f]{64}\z') { throw 'ENTRY_STATE' }
     if ($null -eq $pointer.PSObject.Properties['manifestSha256']) { throw 'BOOT_RERUN' }
     $manifestHash = Get-EntryOptionalField $pointer 'manifestSha256'
     if ($manifestHash -isnot [string] -or $manifestHash -cnotmatch '\A[0-9a-f]{64}\z') { throw 'ENTRY_STATE' }
@@ -291,6 +297,97 @@ function Invoke-PhaseClone {
     } catch { return (New-PhaseResult 'fail' 'ENTRY_STATE') }
 }
 
+function Get-PhaseAnswersFile {
+    $path = Join-Path (Get-EntryRoot) 'answers.json'
+    # GetAttributes also sees dangling links. Only a missing path means no answers.
+    try { $attributes = [IO.File]::GetAttributes($path) }
+    catch [IO.FileNotFoundException] { return $null }
+    catch [IO.DirectoryNotFoundException] { return $null }
+    if ($attributes -band ([IO.FileAttributes]::Directory -bor [IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Device)) { throw 'ENTRY_STATE' }
+    return $path
+}
+
+function Open-PhaseAnswersLock {
+    $state = Get-EntryRoot
+    [void][IO.Directory]::CreateDirectory($state)
+    $path = Join-Path $state 'answers.lock'
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        try {
+            try { $attributes = [IO.File]::GetAttributes($path) }
+            catch [IO.FileNotFoundException] { $attributes = 0 }
+            if ($attributes -band ([IO.FileAttributes]::Directory -bor [IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Device)) { throw 'ENTRY_STATE' }
+            return [IO.File]::Open($path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        } catch [IO.IOException] {
+            if ($clock.ElapsedMilliseconds -ge 1000) { return $null }
+            Start-Sleep -Milliseconds 50
+        }
+    } while ($true)
+}
+
+function Get-PhaseRetainedAnswers {
+    # Read saved ownership only; readiness must never provision or choose a user.
+    $saved = Read-EntryJson (Join-Path (Get-EntryRoot) 'linux-user.json')
+    $name = Get-EntryOptionalField $saved 'name'
+    if (!(Test-PhaseLinuxName $name)) { return (New-PhaseResult 'need-user' 'ANSWERS_NONE') }
+    $ownership = Confirm-PhaseOwner $name -RootReady
+    if ($ownership.Code -ceq 'ROOT_WAIT') { return (New-PhaseResult 'need-user' 'ROOT_WAIT') }
+    if ($ownership.ExitCode -ne 0) { return $ownership }
+    $resolved = Resolve-WslHome -User $name -TimeoutMs (Get-PhaseTimeout 120000)
+    if (!$resolved.Success) { return (New-PhaseResult 'fail' 'HOME_INVALID') }
+    # One bounded user probe. Do not run setup or source a saved environment.
+    $probe = @'
+unset CAMPAIGN_BOARD_STATE_DIR CAMPAIGN_BOARD_TEST BASH_ENV ENV NODE_OPTIONS NODE_PATH
+cb_answers="$PWD/.campaign-board/inbox/answers.json"
+if [ -f "$cb_answers" ] && [ ! -L "$cb_answers" ]; then
+    printf '%s\n' '@@board step=answers-ready status=ok code=ANSWERS_RETAINED'; exit 0
+fi
+if [ -e "$cb_answers" ] || [ -L "$cb_answers" ]; then
+    printf '%s\n' '@@board step=answers-ready status=fail code=ENTRY_STATE'; exit 20
+fi
+cb_board_root="$PWD/campaign-board"
+if [ -f "$cb_board_root/.env.local" ]; then
+    cb_tools="$PWD/.campaign-board/tools"
+    if source "$cb_board_root/install/lib/tools.sh" 2>/dev/null && cb_tools_node_path >/dev/null 2>/dev/null; then
+        /usr/bin/env -i "HOME=$PWD" "PATH=$cb_node_dir/bin:/usr/bin:/bin:/usr/sbin:/sbin" "$cb_node_dir/bin/node" "$cb_board_root/install/lib/finish.mjs" configure-present "$cb_board_root" --read-only >/dev/null 2>/dev/null
+        cb_rc=$?
+        if [ "$cb_rc" -eq 0 ]; then
+            printf '%s\n' '@@board step=answers-ready status=ok code=CONFIGURE_READY'; exit 0
+        elif [ "$cb_rc" -eq 10 ]; then
+            printf '%s\n' '@@board step=answers-ready status=need-user code=CONFIGURE_BUSY'; exit 10
+        fi
+    fi
+fi
+printf '%s\n' '@@board step=answers-ready status=need-user code=ANSWERS_NONE'; exit 10
+'@
+    $native = Invoke-Wsl -User $name -Home $resolved.Home -Arguments @('/usr/bin/bash', '--norc', '-p', '-s') -Stdin ([Text.Encoding]::UTF8.GetBytes($probe.Replace("`r`n", "`n") + "`n")) -TimeoutMs (Get-PhaseTimeout 90000)
+    $result = Convert-PhaseResult $native 'answers-ready'
+    if (($result.Status -ceq 'ok' -and $result.Code -cnotin @('ANSWERS_RETAINED', 'CONFIGURE_READY')) -or
+        ($result.Status -ceq 'need-user' -and $result.Code -cnotin @('ANSWERS_NONE', 'CONFIGURE_BUSY')) -or $result.Status -ceq 'skip') {
+        return (New-PhaseResult 'fail' 'PROTOCOL_ERROR')
+    }
+    return $result
+}
+
+function Invoke-PhaseAnswersReady {
+    param([switch]$Replace)
+    $lock = $null
+    try {
+        $lock = Open-PhaseAnswersLock
+        if (!$lock) { return (New-PhaseResult 'need-user' 'ANSWERS_BUSY') }
+        $path = Get-PhaseAnswersFile
+        if ($path) {
+            if (!$Replace) { return (New-PhaseResult 'ok' 'ANSWERS_PRESENT') }
+            Initialize-NativeAnswers
+            if (![BoardInstallAnswersV1]::DeleteIfMatches($path, [NullString]::Value, $null)) { throw 'ENTRY_STATE' }
+        }
+        if ($Replace) { return (New-PhaseResult 'need-user' 'ANSWERS_NONE') }
+        $lock.Dispose(); $lock = $null
+        return (Get-PhaseRetainedAnswers)
+    } catch { return (New-PhaseResult 'fail' 'ENTRY_STATE') }
+    finally { if ($lock) { $lock.Dispose() } }
+}
+
 function Invoke-PhaseLinuxStep {
     param([string]$Step, [string]$Name = '')
     $timeouts = @{ node = 900000; python = 900000; 'claude-install' = 1200000; deps = 1800000; browser = 1800000; configure = 1800000; doctor = 300000; 'claude-status' = 120000 }
@@ -303,12 +400,26 @@ function Invoke-PhaseLinuxStep {
         $resolved = Resolve-WslHome -User $account.Name -TimeoutMs (Get-PhaseTimeout 120000)
         if (!$resolved.Success) { return (New-PhaseResult 'fail' 'HOME_INVALID') }
         if ($Step -ceq 'configure') {
-            $answers = Join-Path (Get-EntryRoot) 'answers.json'
-            if ([IO.File]::Exists($answers)) {
-                $sent = Send-WslInput -User $account.Name -Home $resolved.Home -Kind answers -Bytes ([IO.File]::ReadAllBytes($answers)) -TimeoutMs (Get-PhaseTimeout 120000)
-                $result = Convert-PhaseResult $sent 'receive'
-                if ($result.ExitCode -ne 0) { return $result }
-            }
+            $lock = Open-PhaseAnswersLock
+            if (!$lock) { return (New-PhaseResult 'need-user' 'ANSWERS_BUSY') }
+            try {
+                $answers = Get-PhaseAnswersFile
+                if ($answers) {
+                    $bytes = [IO.File]::ReadAllBytes($answers)
+                    $sha = [Security.Cryptography.SHA256]::Create()
+                    try { $sentHash = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '') }
+                    finally { $sha.Dispose() }
+                    $sent = Send-WslInput -User $account.Name -Home $resolved.Home -Kind answers -Bytes $bytes -TimeoutMs (Get-PhaseTimeout 120000)
+                    $result = Convert-PhaseResult $sent 'receive'
+                    if ($result.ExitCode -ne 0) { return $result }
+                    if ($result.Code -cne 'RECEIVE_OK') { return (New-PhaseResult 'fail' 'PROTOCOL_ERROR') }
+                    # Hash and mark the same open handle; keep replacements or busy files.
+                    try {
+                        Initialize-NativeAnswers
+                        [void][BoardInstallAnswersV1]::DeleteIfMatches($answers, $sentHash, $null)
+                    } catch { }
+                }
+            } finally { $lock.Dispose() }
         }
         $native = Invoke-Wsl -User $account.Name -Home $resolved.Home -Arguments @('/usr/bin/bash', '--norc', ($resolved.Home.TrimEnd('/') + '/campaign-board/board.sh'), 'run', $Step) -TimeoutMs (Get-PhaseTimeout $timeouts[$Step])
         return (Convert-PhaseResult $native $Step)

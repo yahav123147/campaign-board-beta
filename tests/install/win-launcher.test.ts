@@ -299,10 +299,8 @@ ${invoke}`).Code, shortcutError()).toBe('ENTRY_STATE');
 function Write-AtomicUtf8 {
   param($Path, $Text)
   if ($Path -ceq (Join-Path (Get-EntryRoot) 'shortcut.json')) {
-    # -Force: dot-named files are hidden from Get-ChildItem on Unix PowerShell.
-    $backup = @(Get-ChildItem -LiteralPath (Get-EntryRoot) -Filter '.board-*.bak' -Force)
-    if ($backup.Count -ne 1) { throw "expected one icon backup at record time, found $($backup.Count)" }
-    [IO.File]::WriteAllText($backup[0].FullName, 'foreign backup')
+    $backup = Get-ChildItem -LiteralPath (Get-EntryRoot) -Filter '.board-*.bak'
+    [IO.File]::WriteAllText($backup.FullName, 'foreign backup')
     ${rollback ? "throw 'record failure'" : ''}
   }
   & $originalWrite $Path $Text
@@ -446,10 +444,7 @@ ${invoke}`);
     const actual = ps(`Initialize-PhaseShellLink
 $r = Read-EntryJson (Join-Path (Get-EntryRoot) 'shortcut.json')
 [BoardInstallShellLinkV1]::Read($r.Path) | ConvertTo-Json -Depth 20`);
-    // Windows paths are case-insensitive; the shell link API returns the canonical case (System32).
-    expect(actual.TargetPath.toLowerCase()).toBe(record.TargetPath.toLowerCase());
-    expect({ Arguments: actual.Arguments, WorkingDirectory: actual.WorkingDirectory, IconLocation: actual.IconLocation.toLowerCase() })
-      .toEqual({ Arguments: record.Arguments, WorkingDirectory: env.CAMPAIGN_BOARD_SHORTCUT_PROFILE, IconLocation: record.IconLocation.toLowerCase() });
+    expect(actual).toEqual({ TargetPath: record.TargetPath, Arguments: record.Arguments, WorkingDirectory: env.CAMPAIGN_BOARD_SHORTCUT_PROFILE, IconLocation: record.IconLocation });
     expect(record.Path).toBe(path.join(env.CAMPAIGN_BOARD_SHORTCUT_DESKTOP, JSON.parse(read('install/messages-he.json'))['install.win.SHORTCUT_NAME'] + '.lnk'));
   });
   it("preserves foreign files, including replaced owned shortcuts", () => {

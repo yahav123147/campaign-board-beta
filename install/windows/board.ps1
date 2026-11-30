@@ -3,18 +3,27 @@ $OutputEncoding = New-Object Text.UTF8Encoding $false
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib/native.ps1')
 . (Join-Path $PSScriptRoot 'lib/entry.ps1')
+. (Join-Path $PSScriptRoot 'lib/worker.ps1')
 . (Join-Path $PSScriptRoot 'lib/phases.ps1')
 . (Join-Path $PSScriptRoot 'lib/network.ps1')
-$phase = if ($args.Count -eq 1 -and $args[0] -cin @('status', 'enable-wsl', 'wait-enable-wsl', 'distro', 'network')) { $args[0] } else { 'board' }
+$phase = if ($args.Count -eq 1 -and $args[0] -cin @('status', 'enable-wsl', 'wait-enable-wsl', 'distro', 'network', 'claude-status', 'claude-login', 'worker-clean')) { $args[0] } else { 'board' }
 
 function Complete-Board {
-    param([string]$Status, [string]$Code, [int]$ExitCode, [string]$Attempt = '', [string]$Hosts = '', [string]$Folder = '')
+    param([string]$Status, [string]$Code, [int]$ExitCode, [string]$Attempt = '', [string]$RepairPhase = '', [string]$Hosts = '', [string]$Folder = '')
     Write-Output (Get-BoardMessage $Code @{ hosts = $Hosts; folder = $Folder })
     $line = "@@board step=$phase status=$Status code=$Code"
     if ($Attempt -cmatch '\A[0-9a-f]{32}\z') { $line += " attempt=$Attempt" }
+    if ($RepairPhase) { $line += " phase=$RepairPhase" }
     if ($Hosts) { $line += " hosts=$Hosts" }
     Write-Output $line
     exit $ExitCode
+}
+
+if ($args.Count -gt 0 -and $args[0] -ceq 'answers-ready') {
+    $phase = 'answers-ready'
+    if ($args.Count -gt 2 -or ($args.Count -eq 2 -and $args[1] -cne '--replace')) { Complete-Board 'fail' 'USAGE' 2 }
+    $result = Invoke-PhaseAnswersReady -Replace:($args.Count -eq 2)
+    Complete-Board $result.Status $result.Code $result.ExitCode
 }
 
 if ($args.Count -gt 0 -and $args[0] -ceq 'source') {
@@ -31,8 +40,14 @@ if ($args.Count -in @(1, 2) -and $args[0] -cin @('shortcut', 'first-start')) {
     Complete-Board $result.Status $result.Code $result.ExitCode -Folder ([string](Get-EntryOptionalField $result 'Folder'))
 }
 
-if ($args.Count -ne 1 -or $args[0] -cnotin @('status', 'enable-wsl', 'wait-enable-wsl', 'distro', 'network')) { Complete-Board 'fail' 'USAGE' 2 }
+$workerCommand = $args.Count -eq 2 -and $args[0] -cin @('start', 'wait') -and (Test-WorkerPhase $args[1])
+if (!$workerCommand -and ($args.Count -ne 1 -or $args[0] -cnotin @('status', 'enable-wsl', 'wait-enable-wsl', 'distro', 'network', 'claude-status', 'claude-login', 'worker-clean'))) { Complete-Board 'fail' 'USAGE' 2 }
+
 try {
+    if ($phase -cin @('claude-status', 'claude-login')) {
+        $result = if ($phase -ceq 'claude-status') { Invoke-PhaseLinuxStep 'claude-status' } else { Invoke-PhaseClaudeLogin }
+        Complete-Board $result.Status $result.Code $result.ExitCode
+    }
     if ($phase -ceq 'network') {
         $result = Invoke-PhaseNetwork
         Complete-Board $result.Status $result.Code $result.ExitCode -Hosts ([string](Get-EntryOptionalField $result 'Hosts'))
@@ -40,11 +55,20 @@ try {
     $state = Get-EntryRoot
     $phases = Join-Path $state 'phases'
     [void][IO.Directory]::CreateDirectory($phases)
+    if ($workerCommand -or $phase -eq 'worker-clean') {
+        if ($workerCommand) {
+            $phase = [string]$args[1]
+            $outcome = if ($args[0] -ceq 'start') { Start-BoardWorker $phases $phase } else { Wait-BoardWorker $phases $phase }
+        } else { $outcome = Clear-BoardWorkers $phases }
+        Write-Output (Get-BoardMessage $outcome.code @{ hosts = [string](Get-EntryOptionalField $outcome 'hosts') })
+        Write-Output $outcome.lastLine
+        exit $outcome.exitCode
+    }
     $recordPath = Join-Path $phases 'enable-wsl.json'
     $requestPath = Join-Path $phases 'enable-wsl.request.json'
     $currentPath = Join-Path $phases 'enable-wsl.current'
     $pointer = Read-EntryJson (Join-Path $state 'current.json')
-    if ($pointer -and ($pointer.commit -cnotmatch '\A[0-9a-fA-F]{40}\z' -or $pointer.zipSha256 -cnotmatch '\A[0-9a-f]{64}\z')) { throw 'ENTRY_STATE' }
+    if ($pointer -and ($pointer.commit -cnotmatch '\A[0-9a-f]{40}\z' -or $pointer.zipSha256 -cnotmatch '\A[0-9a-f]{64}\z')) { throw 'ENTRY_STATE' }
 
     if ($pointer) {
         if ($null -eq $pointer.PSObject.Properties['manifestSha256']) { Complete-Board 'need-user' 'BOOT_RERUN' 10 }
@@ -57,7 +81,7 @@ try {
         try {
             $record = Read-EntryJson $recordPath
             if ($record) {
-                if (![IO.File]::Exists($currentPath) -or $record.attempt -cne [IO.File]::ReadAllText($currentPath).Trim()) { Complete-Board 'fail' 'ATTEMPT_MISMATCH' 20 }
+                if (![IO.File]::Exists($currentPath) -or $record.attempt -cne ([string](Read-EntryText $currentPath)).Trim()) { Complete-Board 'fail' 'ATTEMPT_MISMATCH' 20 }
                 switch ($record.state) {
                     'requested' { Complete-Board 'ok' 'STATUS_RUNNING' 0 }
                     'cancelled' { Complete-Board 'ok' 'STATUS_CANCELLED' 0 }
@@ -76,11 +100,13 @@ try {
         $wsl = Invoke-NativeWslCommand -Arguments @('--status')
         $usable = !$wsl.TimedOut -and $wsl.ExitCode -eq 0
         $distributions = @()
-        if ($usable) { $distributions = @(Get-EntryDistributions | Where-Object { $_.DistributionName -ceq 'Ubuntu-24.04' -and $_.State -eq 1 }) }
+        if ($usable) { $distributions = @(Get-EntryDistributions | Where-Object { $_.DistributionName -ceq 'Ubuntu-24.04' }) }
         if ($phase -eq 'distro') {
             if (!$usable) { Complete-Board 'need-user' 'WSL_MISSING' 10 }
-            # TODO plan v6 4.1: re-install and set-version require the pending worker.
-            if ($distributions.Count -eq 0 -or $distributions[0].Version -ne 2) { Complete-Board 'need-user' 'WORKER_PENDING' 10 }
+            # The caller starts the named repair, waits, then reruns distro.
+            if ($distributions.Count -eq 0) { Complete-Board 'need-user' 'DISTRO_REPAIR' 10 '' 'distro-install' }
+            if ($distributions[0].State -ne 1) { Complete-Board 'need-user' 'DISTRO_NOT_READY' 10 }
+            if ($distributions[0].Version -ne 2) { Complete-Board 'need-user' 'DISTRO_REPAIR' 10 '' 'distro-version' }
             $version = Invoke-Wsl -User root -Arguments @('/usr/bin/cat', '/etc/os-release') -TimeoutMs 120000
             if ($version.TimedOut) { Complete-Board 'need-user' 'DISTRO_FIRST_RUN' 10 }
             if ($version.ExitCode -ne 0 -or $version.Stdout -cnotmatch '(?m)^VERSION_ID=(?:"24\.04"|24\.04)\r?$') { Complete-Board 'fail' 'DISTRO_VERSION' 20 }
@@ -91,7 +117,7 @@ try {
             if ($probe.ExitCode -ne 0) { Complete-Board 'fail' 'DISTRO_FAILED' 20 }
             Complete-Board 'ok' 'DISTRO_OK' 0
         }
-        if ($usable -and $distributions.Count -gt 0) { Complete-Board 'skip' 'WSL_PRESENT' 0 }
+        if ($usable -and @($distributions | Where-Object { $_.State -eq 1 }).Count -gt 0) { Complete-Board 'skip' 'WSL_PRESENT' 0 }
         if (!(Test-EntryAdministrator)) { Complete-Board 'need-user' 'ADMIN_REQUIRED' 10 }
         if (!$pointer) { throw 'ENTRY_STATE' }
         $release = Join-Path (Join-Path $state 'releases') $pointer.commit
@@ -119,12 +145,14 @@ $ErrorActionPreference = 'Stop'
 $local = $env:LOCALAPPDATA
 if ($env:CAMPAIGN_BOARD_TEST -eq '1' -and (Test-Path Env:CAMPAIGN_BOARD_LOCALAPPDATA)) { $local = $env:CAMPAIGN_BOARD_LOCALAPPDATA }
 $state = Join-Path $local 'CampaignBoard'
-$current = Get-Content -LiteralPath (Join-Path $state 'current.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-if ($current.commit -cnotmatch '\A[0-9a-fA-F]{40}\z') { exit 20 }
+RECORD_READERS_TOKEN
+$current = Read-EntryJson (Join-Path $state 'current.json')
+if ($current.commit -cnotmatch '\A[0-9a-f]{40}\z') { exit 20 }
 $release = Join-Path (Join-Path $state 'releases') $current.commit
 & (Join-Path $release 'install/windows/elevated-wsl-install.ps1') -Attempt 'ATTEMPT_TOKEN'
 '@
-            $command = $command.Replace('ATTEMPT_TOKEN', $attempt)
+            $readers = "function Read-EntryText { ${function:Read-EntryText} }`nfunction Read-EntryJson { ${function:Read-EntryJson} }"
+            $command = $command.Replace('RECORD_READERS_TOKEN', $readers).Replace('ATTEMPT_TOKEN', $attempt)
             $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
             $request = @{ attempt = $attempt; startedAtUnix = (Get-EntryNowUnix); encodedCommand = $encoded; elevatedPid = $null; elevatedCreatedUnix = $null }
             Write-AtomicUtf8 -Path $currentPath -Text $attempt
@@ -135,7 +163,7 @@ $release = Join-Path (Join-Path $state 'releases') $current.commit
             if ($env:CAMPAIGN_BOARD_TEST -eq '1' -and $env:CAMPAIGN_BOARD_ELEVATE) {
                 $process = & $env:CAMPAIGN_BOARD_ELEVATE -EncodedCommand $encoded
             } else {
-                $powerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+                $powerShell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
                 $psi = New-Object Diagnostics.ProcessStartInfo $powerShell
                 $psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -EncodedCommand ' + $encoded
                 $psi.Verb = 'runas'
@@ -165,7 +193,7 @@ $release = Join-Path (Join-Path $state 'releases') $current.commit
                 $request.elevatedCreatedUnix = Get-EntryElevatedCreatedUnix $request.elevatedPid
                 $lock = Open-EntryLock $phases
                 try {
-                    if ([IO.File]::ReadAllText($currentPath).Trim() -cne $attempt) { throw 'ATTEMPT_MISMATCH' }
+                    if (([string](Read-EntryText $currentPath)).Trim() -cne $attempt) { throw 'ATTEMPT_MISMATCH' }
                     Write-AtomicUtf8 -Path $requestPath -Text ($request | ConvertTo-Json -Depth 20)
                 } finally { $lock.Dispose() }
             } finally { if ($process -is [Diagnostics.Process]) { $process.Dispose() } }
@@ -183,9 +211,9 @@ $release = Join-Path (Join-Path $state 'releases') $current.commit
     do {
         $lock = Open-EntryLock $phases
         try {
-            if ([IO.File]::ReadAllText($currentPath).Trim() -cne $attempt) { Complete-Board 'fail' 'ATTEMPT_MISMATCH' 20 $attempt }
+            if (([string](Read-EntryText $currentPath)).Trim() -cne $attempt) { Complete-Board 'fail' 'ATTEMPT_MISMATCH' 20 $attempt }
             $record = Read-EntryJson $recordPath
-            if ([IO.File]::ReadAllText($currentPath).Trim() -cne $attempt) { Complete-Board 'fail' 'ATTEMPT_MISMATCH' 20 $attempt }
+            if (([string](Read-EntryText $currentPath)).Trim() -cne $attempt) { Complete-Board 'fail' 'ATTEMPT_MISMATCH' 20 $attempt }
             if ($record -and $record.attempt -cne $attempt) { Complete-Board 'fail' 'ATTEMPT_MISMATCH' 20 $attempt }
             $request = Read-EntryJson $requestPath
             if (!$request -or $request.attempt -cne $attempt) { Complete-Board 'fail' 'ATTEMPT_MISMATCH' 20 $attempt }

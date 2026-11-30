@@ -20,13 +20,15 @@ const temporaryRoots: string[] = [];
 const installerFiles = [
   "install/windows/bootstrap.ps1",
   "install/windows/board.ps1",
+  "install/windows/worker.ps1",
+  "install/windows/lib/worker.ps1",
   "install/windows/elevated-wsl-install.ps1",
   "install/windows/lib/native.ps1",
   "install/windows/lib/entry.ps1",
   "install/windows/lib/network.ps1", "install/wsl/net-probe.sh",
   "install/windows/lib/phases.ps1", "install/windows/phase-test.ps1", "install/wsl/clone.sh",
   "install/linux-apt-packages.txt", "install/wsl/root-provision.sh",
-  "INSTALL-WITH-CLAUDE.md", "install/mac/bootstrap.sh",
+  "INSTALL-WITH-CLAUDE.md", "INSTALL-WITH-CLAUDE-WINDOWS.md", "install/mac/bootstrap.sh",
   "board.sh", "orchestrator/claudeBin.mjs", "requirements-image-core.lock.txt",
   "install/mac/launch.sh", "install/mac/worker.sh", "install/mac/claude.sh",
   "install/mac/ops.sh", "install/lib/ops.pl", "install/lib/server.sh", "install/lib/support.mjs",
@@ -164,7 +166,8 @@ async function createRepository() {
     await write(root, 'client/claude-skill/campaign-board/' + file, 'skill fixture ' + file + '\n');
   await write(root, 'client/gitignore.install.txt', '# Installer-only source comment\n/AGENTS.md\n/CLAUDE.md\n/.claude/settings.local.json\n');
   await fs.cp(path.resolve("install"), path.join(root, "install"), { recursive: true });
-  await fs.copyFile(path.resolve("INSTALL-WITH-CLAUDE.md"), path.join(root, "INSTALL-WITH-CLAUDE.md"));
+  for (const guide of ["INSTALL-WITH-CLAUDE.md", "INSTALL-WITH-CLAUDE-WINDOWS.md"])
+    await fs.copyFile(path.resolve(guide), path.join(root, guide));
   await execFileAsync("git", ["init", "-q", "--object-format=sha1"], { cwd: root });
   await execFileAsync("git", ["config", "core.autocrlf", "false"], { cwd: root });
   await execFileAsync("git", ["config", "commit.gpgsign", "false"], { cwd: root });
@@ -390,7 +393,7 @@ it("produces canonical gzip and ZIP bytes across process settings and commits", 
   const tar = await fs.readFile(first.archive);
   expect(tar.subarray(0, 10).toString("hex")).toBe("1f8b08000000000002ff");
   const { gunzipSync } = await import("node:zlib");
-  const archived = await execFileAsync("git", ["-c", "tar.umask=0022", "archive", "--format=tar", "--prefix=campaign-council/", "HEAD"], { cwd: root, encoding: "buffer" });
+  const archived = await execFileAsync("git", ["-c", "tar.umask=0022", "archive", "--format=tar", "--prefix=campaign-council/", "HEAD"], { cwd: root, encoding: "buffer", maxBuffer: 16 * 1024 * 1024 });
   const { readClientTarGz } = await import('@/scripts/package-client.mjs');
   const { gzipSync } = await import('node:zlib');
   const original = gzipSync(archived.stdout, { level: 9 });
@@ -531,8 +534,8 @@ it("golden-hash fixture is portable across native platforms", async () => {
   const tarHash = digest(gunzipSync(await fs.readFile(result.archive)));
   // Archive cleanup removes the installer ignore source and strips its comments.
   expect({ zipHash, tarHash }).toEqual({
-    zipHash: "6da89fd806a24cc5ad0fdfdbdf0844ff493bfd10e0ca5f54e85abe8bf59269f1",
-    tarHash: "47f1bc3b163654194f300ec3db1aca2ea00e8bb287e2672abb18674e11a0f117",
+    zipHash: "a6f9579aced6e6da77448bd00f0fee37dc74fb392d6c6d9d4da1f83468fdc6ea",
+    tarHash: "1b27642885d780b1f306c0e63101d58722fe5f80322aa0933b7e7a347b5d25bd",
   });
   expect(await fs.readFile(result.checksum.replace(/\.sha256$/, '.info'), 'utf8'))
     .toBe(`# tar ${tarHash}\n# zlib ${process.versions.zlib}\n`);

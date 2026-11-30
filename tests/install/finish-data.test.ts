@@ -14,6 +14,27 @@ beforeEach(() => { base = fs.mkdtempSync(path.join(os.tmpdir(), 'finish-data-'))
 afterEach(() => fs.rmSync(base, {recursive:true,force:true}));
 const run = (...args: string[]) => spawnSync(process.execPath, [helper, ...args], {encoding:'utf8',timeout:10000});
 
+it.skipIf(process.platform === 'win32')('checks existing configuration read-only without creating locks or recovering files', () => {
+  fs.mkdirSync(path.join(base, 'config'));
+  fs.writeFileSync(path.join(base, 'config/clientProfile.ts'), 'export async function loadClientProfile() { return { tenant: { displayName: "saved" }, brand: { publicName: "saved", facts: ["fact"] } }; }');
+  const env = path.join(base, '.env.local'), lock = path.join(base, '.campaign-board-configure.lock');
+  fs.writeFileSync(env, 'CAMPAIGN_COUNCIL_CLIENT_PROFILE=profile.json\n');
+  expect(run('configure-present', base, '--read-only').status).toBe(20);
+  expect(fs.existsSync(lock)).toBe(false);
+  fs.writeFileSync(lock, 'keep', {mode: 0o644});
+  const stage = path.join(base, '.env.local.' + 'a'.repeat(32) + '.tmp');
+  fs.linkSync(env, stage);
+  const before = [env, stage, lock].map(file => fs.statSync(file));
+  const r = run('configure-present', base, '--read-only');
+  expect(r.status, r.stderr).toBe(0); expect(r.stdout + r.stderr).toBe('');
+  for (const [i, file] of [env, stage, lock].entries()) {
+    const after = fs.statSync(file);
+    expect([after.ino, after.nlink, after.mode, after.mtimeMs, after.ctimeMs]).toEqual([before[i].ino, before[i].nlink, before[i].mode, before[i].mtimeMs, before[i].ctimeMs]);
+  }
+  fs.linkSync(env, path.join(base, 'unrelated'));
+  expect(run('configure-present', base, '--read-only').status).toBe(20);
+});
+
 it.skipIf(process.platform === 'win32')('keeps executable sources free of user prose and prohibited installer commands', () => {
   for (const file of ['board.sh', 'install/mac/finish.sh', 'install/mac/launcher.template.sh', 'install/steps/configure.sh', 'install/lib/finish.mjs', 'install/lib/install-state.sh']) {
     const source = fs.readFileSync(file,'utf8');

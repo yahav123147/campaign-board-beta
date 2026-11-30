@@ -13,7 +13,7 @@ try {
     $lock = Open-EntryLock $phases
     try {
         $request = Read-EntryJson (Join-Path $phases 'enable-wsl.request.json')
-        if (!$request -or $request.attempt -cne $Attempt -or [IO.File]::ReadAllText((Join-Path $phases 'enable-wsl.current')).Trim() -cne $Attempt) { exit 20 }
+        if (!$request -or $request.attempt -cne $Attempt -or ([string](Read-EntryText (Join-Path $phases 'enable-wsl.current'))).Trim() -cne $Attempt) { exit 20 }
     } finally { $lock.Dispose() }
     try { $result = Invoke-NativeWslCommand -Arguments @('--install', '-d', 'Ubuntu-24.04', '--no-launch') -TimeoutMs 3600000 }
     catch { $result = [pscustomobject]@{ ExitCode = -1; TimedOut = $false; Stdout = ''; Stderr = '' } }
