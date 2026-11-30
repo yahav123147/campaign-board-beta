@@ -1077,10 +1077,18 @@ phase and clone.sh strip one trailing slash before building the stage prefix
 and refuse `/` itself as `HOME_INVALID`. As the user it
 creates a fresh private stage with `/usr/bin/mktemp -d
 <home>/.campaign-board-stage-XXXXXXXX`. The returned single line must be exactly
-that home prefix followed by eight ASCII alphanumeric characters. It streams
-clone.sh and MANIFEST.sha256 through `/usr/bin/install -m 0600 /dev/stdin
-<stage>/<file>`. Staging failures return `CLONE_STAGE_FAILED`; staging and
-home lookup have two-minute bounds. User calls have `--cd <home>`. Launch is
+that home prefix followed by eight ASCII alphanumeric characters. For each of
+clone.sh and MANIFEST.sha256, the shared `Copy-WslUserBytes` helper creates an
+empty target with `/usr/bin/install -m 0600 /dev/null <stage>/<file>`, fills it
+from inherited fd 0 with `/usr/bin/dd of=<stage>/<file> conv=notrunc,nocreat
+status=none` and the verified bytes on stdin, then checks
+`/usr/bin/sha256sum <stage>/<file>`. The output must equal the lowercase SHA-256
+of those bytes, two spaces and the target path, with only an optional trailing
+LF or CRLF. Run 46452916800 showed that WSL's stdin relay pipe is root-owned mode
+0600, so an ordinary user cannot reopen /dev/stdin but can read fd 0.
+Any native Code, nonzero exit, timeout, truncated read-back, hash mismatch or
+error thrown inside the helper returns `CLONE_STAGE_FAILED`; each staging call
+and home lookup retains its two-minute bound through `Get-PhaseTimeout`. User calls have `--cd <home>`. Launch is
 `/usr/bin/bash --norc <stage>/clone.sh <owner/repo> <Y-sha> <X-sha>`.
 X comes from the authenticated manifest header. The outer call is bounded to
 15 minutes, allowing a combined 540-second network budget plus checkout and
@@ -1796,9 +1804,18 @@ the worker merge. They are not public foreground board commands.
 The probe verifies the release's `install/wsl/net-probe.sh` and endpoints,
 checks ownership of the saved Linux account and resolves its home via getent.
 As that user, it makes a private mktemp directory under the resolved home,
-stages the two files with `/usr/bin/install -m 0600 /dev/stdin <stage>/<file>`,
-then runs `/usr/bin/bash --norc <stage>/net-probe.sh`. The directory is removed
-after completion or failure. The script refuses root, independently resolves
+stages each file through the shared `Copy-WslUserBytes` helper: create the
+empty target with `/usr/bin/install -m 0600 /dev/null <stage>/<file>`, fill it
+from inherited fd 0 with `/usr/bin/dd of=<stage>/<file> conv=notrunc,nocreat
+status=none` and the verified bytes on stdin, then verify
+`/usr/bin/sha256sum <stage>/<file>`. The output must equal the lowercase SHA-256
+of those bytes, two spaces and the target path, with only an optional trailing
+LF or CRLF. Run 46452916800 showed that WSL's stdin relay pipe is root-owned mode
+0600, so an ordinary user cannot reopen /dev/stdin but can read fd 0.
+Any native Code, nonzero exit, timeout, truncated read-back, hash mismatch or
+error thrown inside the helper returns `CLONE_STAGE_FAILED`; each call retains its two-minute bound through
+`Get-PhaseTimeout`. It then runs `/usr/bin/bash --norc <stage>/net-probe.sh`.
+The directory is removed after completion or failure. The script refuses root, independently resolves
 home using getent and never reads the inherited HOME. It exports SSL_CERT_FILE,
 CURL_CA_BUNDLE, REQUESTS_CA_BUNDLE and NODE_EXTRA_CA_CERTS, all pointing to
 `/etc/ssl/certs/ca-certificates.crt`. Each Windows/both host is tested with:

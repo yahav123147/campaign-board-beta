@@ -813,6 +813,35 @@ async function psFiles(dir: string): Promise<string[]> {
   return (await Promise.all(entries.map(entry => entry.isDirectory() ? psFiles(path.join(dir, entry.name)) : entry.name.endsWith(".ps1") ? [path.join(dir, entry.name)] : []))).flat();
 }
 describe("Windows installer static contracts", () => {
+  // The only allowed stdin reopen is the exact root provisioner install: WSL's
+  // stdin relay pipe is root-owned 0600, so ordinary users must read fd 0.
+  const ROOT_STDIN_INSTALL = "$installed = Invoke-Wsl -User root -Arguments @('/usr/bin/install', '-m', '0700', '-o', 'root', '-g', 'root', '/dev/stdin', '/root/campaign-board-provision.sh') -Stdin $payload.Bytes -TimeoutMs (Get-PhaseTimeout 300000)";
+  const STDIN_REOPEN = /\/dev\/stdin|\/dev\/fd\/0|\/proc\/self\/fd\/0|\/dev\/['"]\s*\+/;
+  function stdinReopenViolations(source: string): string[] {
+    const lines = source.split(/\r?\n/);
+    return lines.filter(line => STDIN_REOPEN.test(line) && line.trim() !== ROOT_STDIN_INSTALL);
+  }
+  it("reopens stdin only in the exact root provisioner install", async () => {
+    let rootFound = 0;
+    for (const file of await psFiles("install/windows")) {
+      const source = await fs.readFile(file, "utf8");
+      expect(stdinReopenViolations(source), file).toEqual([]);
+      rootFound += source.split(/\r?\n/).filter(line => line.trim() === ROOT_STDIN_INSTALL).length;
+    }
+    expect(rootFound).toBe(1);
+  });
+  it("flags every other form of reopening stdin", () => {
+    for (const bad of [
+      "$copy = Invoke-Wsl -User $name -Arguments @('/usr/bin/install', '-m', '0600', '/dev/stdin', $t)",
+      "Invoke-Wsl -User root -Arguments @('/usr/bin/true'); Invoke-Wsl -User $name -Arguments @('/usr/bin/install', '/dev/stdin', $t)",
+      "Invoke-Wsl -User $name -Arguments /usr/bin/install,-m,0600,/dev/stdin,$t",
+      'Invoke-Wsl -User $name -Arguments @("/usr/bin/cp", "/dev/fd/0", $t)',
+      "Invoke-Wsl -User $name -Arguments @('/usr/bin/cp', '/proc/self/fd/0', $t)",
+      "$path = '/dev/' + 'stdin'",
+      ROOT_STDIN_INSTALL + "; Invoke-Wsl -User $name -Arguments @('/usr/bin/install', '/dev/stdin', $t)",
+    ]) expect(stdinReopenViolations(bad), bad).toEqual([bad]);
+    expect(stdinReopenViolations("    " + ROOT_STDIN_INSTALL)).toEqual([]);
+  });
   it("keeps every PowerShell file ASCII and free of shell evaluation and native redirection", async () => {
     const files = await psFiles("install/windows");
     expect(files.map(file => file.replaceAll("\\", "/"))).toContain("install/windows/lib/native.ps1");

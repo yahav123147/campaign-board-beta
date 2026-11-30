@@ -170,6 +170,7 @@ function Install-PhaseRootScript {
     catch { return (Get-PhaseReleaseFailure $_ 'ROOT_SCRIPT_MISMATCH') }
     try {
         $payload = $release.Files['install/wsl/root-provision.sh']
+        # Root can reopen WSL's root-owned 0600 stdin relay pipe; ordinary users must read fd 0 directly.
         $installed = Invoke-Wsl -User root -Arguments @('/usr/bin/install', '-m', '0700', '-o', 'root', '-g', 'root', '/dev/stdin', '/root/campaign-board-provision.sh') -Stdin $payload.Bytes -TimeoutMs (Get-PhaseTimeout 300000)
         if ($installed.TimedOut) { return (New-PhaseResult 'fail' 'PROVISION_TIMEOUT') }
         if ($installed.Code -or $installed.ExitCode -ne 0) { return (New-PhaseResult 'fail' 'ROOT_SCRIPT_MISMATCH') }
@@ -259,6 +260,23 @@ function Save-PhaseSource {
     } catch { return (New-PhaseResult 'fail' 'ENTRY_STATE') }
 }
 
+function Copy-WslUserBytes {
+    param([string]$User, [string]$LinuxHome, [string]$Target, [byte[]]$Bytes, [int]$TimeoutMs = 120000)
+    try {
+        $created = Invoke-Wsl -User $User -Home $LinuxHome -Arguments @('/usr/bin/install', '-m', '0600', '/dev/null', $Target) -TimeoutMs (Get-PhaseTimeout $TimeoutMs)
+        if ($created.TimedOut -or $created.Code -or $created.ExitCode -ne 0) { return $false }
+        # dd reads inherited fd 0 without reopening the root-owned WSL relay pipe.
+        $filled = Invoke-Wsl -User $User -Home $LinuxHome -Arguments @('/usr/bin/dd', "of=$Target", 'conv=notrunc,nocreat', 'status=none') -Stdin $Bytes -TimeoutMs (Get-PhaseTimeout $TimeoutMs)
+        if ($filled.TimedOut -or $filled.Code -or $filled.ExitCode -ne 0) { return $false }
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { $hash = [BitConverter]::ToString($sha.ComputeHash($Bytes)).Replace('-', '').ToLowerInvariant() }
+        finally { $sha.Dispose() }
+        $readback = Invoke-Wsl -User $User -Home $LinuxHome -Arguments @('/usr/bin/sha256sum', $Target) -TimeoutMs (Get-PhaseTimeout $TimeoutMs)
+        if ($readback.TimedOut -or $readback.Code -or $readback.StdoutTruncated -or $readback.ExitCode -ne 0) { return $false }
+        return ($readback.Stdout -cmatch ('\A' + [regex]::Escape("$hash  $Target") + '(?:\r?\n)?\z'))
+    } catch { return $false }
+}
+
 function Invoke-PhaseClone {
     param([string]$Name = '')
     try { $source = Read-EntryJson (Join-Path (Get-EntryRoot) 'source.json') }
@@ -283,8 +301,7 @@ function Invoke-PhaseClone {
         $stage = $mkdir.Stdout.TrimEnd([char[]]"`r`n")
         foreach ($file in @('clone.sh', 'MANIFEST.sha256')) {
             $bytes = if ($file -ceq 'clone.sh') { $release.Files['install/wsl/clone.sh'].Bytes } else { $release.Manifest }
-            $copy = Invoke-Wsl -User $account.Name -Home $resolved.Home -Arguments @('/usr/bin/install', '-m', '0600', '/dev/stdin', "$stage/$file") -Stdin $bytes -TimeoutMs (Get-PhaseTimeout 120000)
-            if ($copy.TimedOut -or $copy.Code -or $copy.ExitCode -ne 0) { return (New-PhaseResult 'fail' 'CLONE_STAGE_FAILED') }
+            if (!(Copy-WslUserBytes -User $account.Name -LinuxHome $resolved.Home -Target "$stage/$file" -Bytes $bytes -TimeoutMs 120000)) { return (New-PhaseResult 'fail' 'CLONE_STAGE_FAILED') }
         }
         $native = Invoke-Wsl -User $account.Name -Home $resolved.Home -Arguments @('/usr/bin/bash', '--norc', "$stage/clone.sh", $source.repository, $source.commit, $release.Commit) -TimeoutMs (Get-PhaseTimeout 900000)
         return (Convert-PhaseResult $native 'clone')
