@@ -108,8 +108,15 @@ try { [CancelElevation]::Start() } catch {
 async function awaitCompletion(f: Fixture) {
   const deadline = Date.now() + 20000;
   do {
-    const record = JSON.parse(await fs.readFile(path.join(f.state, "phases/enable-wsl.json"), "utf8"));
-    if (record.state !== "requested") return record;
+    let record: any;
+    try { record = JSON.parse(await fs.readFile(path.join(f.state, "phases/enable-wsl.json"), "utf8")); }
+    catch (error) {
+      // The elevated fixture replaces the record atomically; on Windows the name can
+      // be briefly absent, locked or empty mid-replace (seen on the beta 5.1 runner).
+      const code = (error as NodeJS.ErrnoException).code;
+      if (!(error instanceof SyntaxError) && !["ENOENT", "EBUSY", "EPERM", "EACCES"].includes(code ?? "")) throw error;
+    }
+    if (record && record.state !== "requested") return record;
     await new Promise(resolve => setTimeout(resolve, 50));
   } while (Date.now() < deadline);
   throw new Error("Elevated fixture did not publish completion");
