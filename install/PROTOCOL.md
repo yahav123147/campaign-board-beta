@@ -2188,19 +2188,24 @@ On a failed WSL install, Job A prints the recorded exit code, features and filte
 On `fail/CLONE_STAGE_FAILED` from net-probe or clone, Job A uses the product launcher with the saved Linux name and validated getent home to collect two mktemp runs, a stdin install and cleanup, prints bounded JSON-escaped output with Linux identity substitution and runner-home redaction, and records each probe as diagnostic only while keeping the job red.
 
 This does not prove the real release download (windows-release-check and beta
-testers cover that), a buyer's UAC prompt, Windows 11 compatibility, Claude
-login, or the background worker. Nothing in Job A reads
+testers cover that), a buyer's UAC prompt, Windows 11 compatibility, real Claude
+account authentication, or the background worker. Nothing in Job A reads
 `CAMPAIGN_BOARD_CI_RUNNER`: check-windows is not run, and doctor's resource
 checks run unsoftened inside WSL. Only bootstrap gets the fake-curl hooks;
 phase-test gets only the TEST gate, and every product call keeps CI_RUNNER.
 The driver sets WSL_UTF8 and WSLENV only on its own raw wsl.exe calls, never
-on product calls or the shortcut launch. No login credential is supplied:
+on product calls or the shortcut launch. Initially no login credential is supplied:
 claude-status must return `need-user/CLAUDE_LOGIN`. Doctor must append exactly
 one new doctor.log line after the run's baseline and report the existing
 `fail/DOCTOR_FAIL` result with only the missing OAuth check failing; stale,
 replaced or multiple new reports and other failures are red. Configure has
 a 34-minute outer bound, including the two-minute answers receive and the
 30-minute step plus margin.
+
+Before creating the shortcut, Job A redirects Desktop to a OneDrive folder
+with spaces and Hebrew names (`%USERPROFILE%\OneDrive - דוגמה\שולחן העבודה`). A fresh
+PowerShell process verifies the shell Desktop, and the shortcut must be there,
+with no duplicate in the original profile Desktop.
 
 The runner uses the exact shortcut command in a background process instead
 of first-start's visible independent console. Part 1 requires the launcher
@@ -2209,7 +2214,41 @@ capture bound, the exact release catalog message and no answer on ports
 4310..4319. Every launch-gate outcome emits the safe numeric evidence line
 `@@ci launch-gate exit=<int> doctor-text=<0|1> port-answered=<0|1>`; exit is -1
 when no integer exit code was captured, and flags record positive observations.
-Any other launch outcome is red; launcher stdout stays in a private file.
+Any other launch-gate outcome is red; launcher stdout stays in a private file.
+Only after proving that no-login gate, `stand-in-login` writes a fixed
+`.credentials.json` with `ci-stand-in-not-a-token` access and refresh tokens
+and Max subscription metadata. It contains no real secret and leaves the real
+CLI unchanged. The file is created privately in the board's Claude config
+directory, refusing an existing credentials file. `@@ci stand-in-login=ok`
+means the real CLI reported loggedIn and Max. The second doctor must return
+`ok/DOCTOR_OK` and append exactly one fresh report with no failed checks;
+OAuth and Max must both pass. `@@ci doctor-failures=` reports only check IDs.
+On 30.11.2026, live-network verification of `claude auth status --json` still
+reported loggedIn/max with exit 0. If a future CLI validates this stand-in
+online, authentication or doctor can fail and the run goes red.
+
+`launch-board` runs the same stored shortcut command. Windows probes ports
+4310..4319 concurrently with a five-minute deadline, then fetches the chosen
+board again; both responses must be HTTP 200 with the known board markers.
+An early launcher exit, including during the second fetch or browser wait,
+is red and emits `@@ci launch-board exit=<int>`. A launcher found exited when
+stop-board begins is also red (`CI_LAUNCH_EXITED`), never stop evidence.
+Success emits `@@ci board-port=<port>` and `@@ci browser=opened|url|none`.
+Browser evidence may take another 15 seconds and is not a pass condition.
+Once the launcher has been started, on completion or failure, `@@ci launch-board-text doctor=<0|1> timeout=<0|1>
+failed=<0|1> ports=<0|1> already_starting=<0|1> opened=<0|1> url=<0|1>
+keep_open=<0|1>` is one public line matching release catalog text privately.
+On `CI_HTTP_TIMEOUT`, one `@@ci board-probe 4310=<int> ... 4319=<int>` line
+records the last probe round's HTTP statuses (0 for no captured status).
+No launcher text, credentials, auth JSON or home paths are printed.
+
+`stop-board` records taskkill's exit code and polls the port for up to 30
+seconds even if killing fails. `@@ci stop-after-kill taskkill-exit=<int|-1>
+port-answered=<0|1>` is one line; -1 means no integer kill exit was captured.
+Any HTTP response counts as answered, even if discarding its body fails.
+A missing or invalid pid emits `@@ci stop-after-kill=skipped`; an unexpected
+stop action failure emits `@@ci stop-after-kill=failed` without a port claim.
+Stop evidence does not fail the job.
 `RESTART_REQUIRED` is also a red installation finding because this runner
 cannot restart. Cleanup terminates only Ubuntu registered by this job, as
 recorded in the job folder, and never unregisters it. The driver switches to
