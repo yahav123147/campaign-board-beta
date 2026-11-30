@@ -688,8 +688,10 @@ function Wait-BoardWorker {
     }
     if ($unknownOnly -and $unknownAttempt -and $counterStarted) {
         # Use the reserved tail only to commit the counter, never for another
-        # identity lookup. Small fixtures get a bounded 200 ms commit window.
-        $finish = @{ Clock = $clock; DeadlineMs = [Math]::Max($budget, $deadline + 200) }
+        # identity lookup. Production budgets keep their two-second reserve here;
+        # small fixtures get a bounded one-second window (Windows PowerShell 5.1
+        # on a loaded runner needed more than 200 ms).
+        $finish = @{ Clock = $clock; DeadlineMs = [Math]::Max($budget, $deadline + 1000) }
         $entry = $null; $lock = $null
         try {
             $entry = Open-EntryLock $Phases "$Phase.entry.lock" 100 @finish
