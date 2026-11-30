@@ -261,17 +261,22 @@ export async function hiddenTreeChange(root: string, revision: string, X: string
 export async function supportsConfigHooks() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'board-hook-probe-'));
   try {
-    await execFileAsync('/usr/bin/git', ['init', '-q'], { cwd: root });
+    const env = { ...process.env };
+    for (const key of Object.keys(env)) if (key.toUpperCase().startsWith('GIT_')) delete env[key];
+    Object.assign(env, { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', LC_ALL: 'C' });
+    const templates = path.join(root, 'empty-templates');
+    await fs.mkdir(templates);
+    await execFileAsync('/usr/bin/git', ['init', '-q', `--template=${templates}`], { cwd: root, env });
     try {
       const { stdout } = await execFileAsync('/usr/bin/git', [
         '-c', 'hook.probe.event=reference-transaction', '-c', 'hook.probe.command=true',
         'hook', 'list', 'reference-transaction',
-      ], { cwd: root, env: { ...process.env, LC_ALL: 'C' } });
+      ], { cwd: root, env });
       if (!stdout.split('\n').includes('probe')) throw new Error('Config hook discovery omitted probe.');
       return true;
     } catch (error) {
       const failure = error as { code?: number; stderr?: string };
-      if (failure.code === 129 && /(?:unknown subcommand|usage: git hook run)/.test(failure.stderr ?? '')) return false;
+      if (failure.code === 129 && !/git hook list/.test(failure.stderr ?? '')) return false;
       throw error;
     }
   } finally { await fs.rm(root, { recursive: true, force: true }); }

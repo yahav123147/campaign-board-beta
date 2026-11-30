@@ -275,6 +275,7 @@ function Write-AtomicUtf8 {
   & $originalWrite $Path $Text
 }
 ${invoke}`).Code, shortcutError()).toBe('ENTRY_STATE');
+    expect(shortcutError()).toContain('record failure');
     expect(read(path.join(state, 'board.ico'))).toBe('old icon');
     expect(read(path.join(state, 'shortcut.json'))).toBe(before);
     expect(fs.readdirSync(state).some(name => name.startsWith('.board-'))).toBe(false);
@@ -308,10 +309,20 @@ function Write-AtomicUtf8 {
   & $originalWrite $Path $Text
 }
 ${invoke}`).Code, shortcutError()).toBe(rollback ? 'ENTRY_STATE' : 'SHORTCUT_CREATED');
+    if (rollback) expect(shortcutError()).toContain('record failure');
     const backups = fs.readdirSync(state).filter(name => name.endsWith('.bak'));
     expect(backups).toHaveLength(1);
     expect(read(path.join(state, backups[0]))).toBe('foreign backup');
     expect(fs.existsSync(path.join(state, 'board.ico')) && read(path.join(state, 'board.ico'))).not.toBe('foreign backup');
+  });
+  it.each(['iconTemp', 'temp'])("keeps one successful result when %s cleanup throws", variable => {
+    write(path.join(root, 'app/favicon.ico'), 'icon');
+    const phases = path.join(root, 'install/windows/lib/phases.ps1');
+    const source = read(phases);
+    const cleanup = `if ([IO.File]::Exists($${variable})) { [IO.File]::Delete($${variable}) }`;
+    const injected = source.replace(cleanup, "throw 'temp cleanup failure'");
+    expect(injected).not.toBe(source); write(phases, injected);
+    expect(ps(invoke).Code, shortcutError()).toBe('SHORTCUT_CREATED');
   });
   it("keeps the successful result when backup deletion throws", () => {
     write(path.join(root, 'app/favicon.ico'), 'old icon'); ps(invoke);
@@ -448,8 +459,8 @@ $r = Read-EntryJson (Join-Path (Get-EntryRoot) 'shortcut.json')
 [BoardInstallShellLinkV1]::Read($r.Path) | ConvertTo-Json -Depth 20`);
     // Windows paths are case-insensitive; the shell link API returns the canonical case (System32).
     expect(actual.TargetPath.toLowerCase()).toBe(record.TargetPath.toLowerCase());
-    expect({ Arguments: actual.Arguments, WorkingDirectory: actual.WorkingDirectory, IconLocation: actual.IconLocation.toLowerCase() })
-      .toEqual({ Arguments: record.Arguments, WorkingDirectory: env.CAMPAIGN_BOARD_SHORTCUT_PROFILE, IconLocation: record.IconLocation.toLowerCase() });
+    expect({ Arguments: actual.Arguments, WorkingDirectory: actual.WorkingDirectory, IconLocation: actual.IconLocation })
+      .toEqual({ Arguments: record.Arguments, WorkingDirectory: env.CAMPAIGN_BOARD_SHORTCUT_PROFILE, IconLocation: record.IconLocation });
     expect(record.Path).toBe(path.join(env.CAMPAIGN_BOARD_SHORTCUT_DESKTOP, JSON.parse(read('install/messages-he.json'))['install.win.SHORTCUT_NAME'] + '.lnk'));
   });
   it("preserves foreign files, including replaced owned shortcuts", () => {
@@ -457,6 +468,13 @@ $r = Read-EntryJson (Join-Path (Get-EntryRoot) 'shortcut.json')
     write(saved.Path, 'buyer file'); expect(ps(invoke), shortcutError()).toMatchObject({ Status:'need-user', Code:'SHORTCUT_EXISTS', Folder: env.CAMPAIGN_BOARD_SHORTCUT_DESKTOP });
     expect(read(saved.Path)).toBe('buyer file');
     fs.rmSync(path.join(state, 'shortcut.json')); expect(ps(invoke).Code, shortcutError()).toBe('SHORTCUT_EXISTS');
+  });
+  it("keeps the Desktop diagnostic when no fallback folder remains", () => {
+    expect(ps(`function Get-PhaseShortcutProfile { return $null }
+function Start-WslWindow { return @{ File = 'wsl.exe'; CommandLine = 'launch' } }
+function Write-AtomicUtf8 { throw 'desktop failure' }
+${invoke}`).Code, shortcutError()).toBe('ENTRY_STATE');
+    expect(shortcutError()).toContain('desktop failure');
   });
   it("falls back to the profile when Desktop cannot be written", () => {
     fs.rmSync(env.CAMPAIGN_BOARD_SHORTCUT_DESKTOP!, { recursive:true }); write(env.CAMPAIGN_BOARD_SHORTCUT_DESKTOP!, 'blocked');

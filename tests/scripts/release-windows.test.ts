@@ -4,15 +4,28 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { prepare, check, parseReleaseGuide } from '../../scripts/release-windows.mjs';
 import { buildReleaseZip } from '../../scripts/package-client.mjs';
 import { cleanup, temporaryRoots, supportsConfigHooks, git, GUIDE, snapshot, write, promisorSentinel, signatureSentinel, misplacedParent, hiddenTreeChange } from './release-fixture';
 const exec = promisify(execFile);
 const options = { repo: 'example/client', tag: 'win-v1.2.3' };
 const sha = (data: Buffer) => createHash('sha256').update(data).digest('hex');
-afterEach(cleanup);
-const temporaryFolders = async () => (await fs.readdir(os.tmpdir())).filter(s => /^board-release-(check|zip)-/.test(s)).sort();
+let privateTmp: string;
+beforeEach(async () => {
+  privateTmp = await fs.mkdtemp(path.join(os.tmpdir(), 'board-release-private-'));
+  vi.stubEnv('TMPDIR', privateTmp);
+  vi.stubEnv('TMP', privateTmp);
+  vi.stubEnv('TEMP', privateTmp);
+});
+afterEach(async () => {
+  try { await cleanup(); }
+  finally {
+    try { await fs.rm(privateTmp, { recursive: true, force: true }); }
+    finally { vi.unstubAllEnvs(); }
+  }
+});
+const temporaryFolders = async () => (await fs.readdir(privateTmp)).filter(s => /^board-release-(check|zip)-/.test(s)).sort();
 const committedGuide = async (root: string, revision: string) => (await git(root, 'show', `${revision}:${GUIDE}`)) + '\n';
 
 function zipFiles(bytes: Buffer) {
@@ -38,12 +51,12 @@ describe('Windows release', () => {
   it.for(['prepare', 'buildReleaseZip'])('%s preserves a checkout name ending in a space', { timeout: 30000 }, async (operation, context) => {
     const { root: sibling, X } = await snapshot();
     const root = sibling + ' ';
-    temporaryRoots.push(root);
     try { await fs.mkdir(root); }
     catch (error) {
-      if (['EINVAL', 'ENOTSUP'].includes((error as NodeJS.ErrnoException).code ?? '')) context.skip();
+      if (['EINVAL', 'ENOTSUP', 'EEXIST'].includes((error as NodeJS.ErrnoException).code ?? '')) context.skip();
       throw error;
     }
+    temporaryRoots.push(root);
     if ((await fs.stat(root)).ino === (await fs.stat(sibling)).ino) context.skip();
     await fs.cp(sibling, root, { recursive: true });
     // The sibling has the same objects but must never supply attributes or outputs.
@@ -155,9 +168,9 @@ describe('Windows release', () => {
     const Y = await git(root, 'commit-tree', tree, ...parents, '-m', 'altered');
     if (scenario === 'two parents') reason = /parent/;
     if (scenario === 'zip mismatch') { await write(root, 'dist/wrong.zip', 'wrong'); reason = /Supplied ZIP/; }
-    const before = (await fs.readdir(os.tmpdir())).filter(s => /^board-release-(check|zip)-/.test(s)).sort();
+    const before = (await fs.readdir(privateTmp)).filter(s => /^board-release-(check|zip)-/.test(s)).sort();
     await expect(check({ root, revision: Y, ...(scenario === 'zip mismatch' ? { zip: path.join(root, 'dist/wrong.zip') } : {}) })).rejects.toThrow(reason);
-    expect((await fs.readdir(os.tmpdir())).filter(s => /^board-release-(check|zip)-/.test(s)).sort()).toEqual(before);
+    expect((await fs.readdir(privateTmp)).filter(s => /^board-release-(check|zip)-/.test(s)).sort()).toEqual(before);
   }, 30000);
 
   it('refuses symlink output directories and isolates caller Git configuration', async () => {
@@ -228,6 +241,8 @@ describe('Windows release', () => {
     if (await supportsConfigHooks()) {
       expect(await fs.readFile(marker, 'utf8')).toBe('');
       await fs.unlink(marker);
+    } else {
+      await expect(fs.access(marker)).rejects.toThrow();
     }
     const objects = await git(root, 'count-objects', '-v');
     await expect(prepare({ root, ...options, tag: 'win-v1.2.4' })).rejects.toThrow('Repository config defines Git hooks.');
@@ -422,7 +437,8 @@ it('documents public beta dispatch before MacBook verification', async () => {
     'GitHub offers manual dispatch only then',
     'Dispatch only on release/<tag>',
     'any failed or cancelled windows-release-check run on Y blocks the verifier',
-    'for that Y for good, so a new Y is needed',
+    'for that Y for good, so a new Y and a new win-vN.N.N tag are needed',
+    'lane tags are immutable',
     'direct HTTPS access to api.github.com',
     'it clears proxy variables',
   ]) expect(protocol.replace(/\s+/g, ' ')).toContain(text);

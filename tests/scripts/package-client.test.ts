@@ -1023,7 +1023,7 @@ describe.skipIf(process.platform === 'win32')('extracted skill with local depend
     for (const file of ['board.sh', 'guides/stuck.md', 'scripts/doctor.mjs', 'tests/install/mac-skill.test.ts',
       'tsconfig.json', 'vitest.config.mts',
       'scripts/package-client.mjs', 'scripts/client-zip.mjs', 'scripts/build-check-files.mjs',
-      'scripts/build-mac-entry.mjs']) await write(root, file, await fs.readFile(file));
+      'scripts/build-mac-entry.mjs', 'scripts/release-git.mjs']) await write(root, file, await fs.readFile(file));
     await execFileAsync('git', ['add', '.'], { cwd: root });
     await commitFixture(root);
     const result = await packageClient({ root });

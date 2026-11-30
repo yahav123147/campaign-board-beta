@@ -458,9 +458,9 @@ public static class BoardInstallShellLinkV1 {
             link.GetWorkingDirectory(directory, directory.Capacity);
             link.GetIconLocation(icon, icon.Capacity, out iconIndex);
             return new ShortcutData {
-                TargetPath = target.ToString(), Arguments = arguments.ToString(),
+                TargetPath = Environment.ExpandEnvironmentVariables(target.ToString()), Arguments = arguments.ToString(),
                 WorkingDirectory = directory.ToString(),
-                IconLocation = icon.ToString() + "," + iconIndex.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                IconLocation = Environment.ExpandEnvironmentVariables(icon.ToString()) + "," + iconIndex.ToString(System.Globalization.CultureInfo.InvariantCulture)
             };
         } finally {
             Marshal.FinalReleaseComObject(instance);
@@ -556,9 +556,10 @@ function Invoke-PhaseShortcut {
                         try { [IO.File]::Move($iconTemp, $iconPath); $newIconPath = $iconPath; $iconHash = $copiedHash }
                         catch { if (!(Test-Path -LiteralPath $iconPath)) { throw } }
                     }
-                } finally { if ([IO.File]::Exists($iconTemp)) { [IO.File]::Delete($iconTemp) } }
+                } finally { try { if ([IO.File]::Exists($iconTemp)) { [IO.File]::Delete($iconTemp) } } catch { } }
             }
         }
+        $destinationError = $null
         if ($iconHash) { $icon = $iconPath + ',0' }
         foreach ($folder in $folders) {
             if (!$folder) { continue }
@@ -604,8 +605,10 @@ function Invoke-PhaseShortcut {
                 }
                 if ((Test-Path -LiteralPath $path) -and !($record -and (Test-PhaseOwnedFile $path $record.Path $record.Sha256))) { return (New-PhaseShortcutResult 'need-user' 'SHORTCUT_EXISTS' $folder) }
                 if ($owned -or $folder -ceq $userProfile) { return (New-PhaseShortcutFailure $_) }
-            } finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
+                $destinationError = $_
+            } finally { try { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } } catch { } }
         }
+        if ($destinationError) { return (New-PhaseShortcutFailure $destinationError) }
         throw 'No shortcut destination is available.'
     } catch { return (New-PhaseShortcutFailure $_) }
     finally {

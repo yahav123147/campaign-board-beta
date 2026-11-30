@@ -7,7 +7,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { buildReleaseZip, packagerGitEnvironment } from './package-client.mjs';
-import { assertReleaseGitRepository, ReleaseGitError } from './release-git.mjs';
+import { assertReleaseGitRepository, ReleaseGitError, resolveGitExecutable } from './release-git.mjs';
 
 const execute = promisify(execFile);
 const GUIDE = 'INSTALL-WITH-CLAUDE-WINDOWS.md';
@@ -76,10 +76,11 @@ async function context(root, action) {
     const args = ['--no-replace-objects', '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false',
       '-c', `core.hooksPath=${temporary}`,
       '-c', 'commit.gpgsign=false', '-c', 'log.showSignature=false', '-c', 'core.quotePath=true', '-c', 'core.attributesFile=/dev/null'];
+    const gitExecutable = resolveGitExecutable({ root });
     const run = (command, input, extraEnv = {}) => {
       // Config inspection must not see our own hook override as a repository hook.
       const hookArgs = command[0] === 'config' ? [] : ['-c', 'hook.reference-transaction.enabled=false'];
-      const child = execute(process.platform === 'win32' ? 'git' : '/usr/bin/git', [...args, ...hookArgs, ...command], {
+      const child = execute(gitExecutable, [...args, ...hookArgs, ...command], {
         cwd: root, env: { ...env, ...extraEnv }, encoding: 'buffer', maxBuffer: 64 * 1024 * 1024,
       });
       child.child.stdin.end(input);
@@ -255,7 +256,7 @@ export async function main(argv = process.argv.slice(2)) {
     return 0;
   } catch (error) {
     // Never echo Git stderr, caller arguments, source bytes or arbitrary exception text.
-    process.stderr.write((error instanceof ReleaseError ? error.message : 'Release operation failed.') + '\n');
+    process.stderr.write((error instanceof ReleaseError || error instanceof ReleaseGitError ? error.message : 'Release operation failed.') + '\n');
     return 1;
   }
 }

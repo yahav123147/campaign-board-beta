@@ -24,7 +24,7 @@ function run(worker = false) {
   return spawnSync('/bin/bash', worker ? ['-c', 'source "$1/install/lib/protocol.sh"; source "$1/install/lib/install-state.sh"; cb_board_root=$1; cb_install_attempt_identity update "$2"; cb_run_attempt update "$2" -- /bin/bash "$1/install/steps/update.sh"', 'test', root, attempt] : [script], { env, encoding: 'utf8', timeout: 60000 });
 }
 async function assertNoGateSurvivor(started: string, marker: string) {
-  const remaining = fs.statSync(started).mtimeMs + 3500 - Date.now();
+  const remaining = fs.statSync(started).mtimeMs + 5000 - Date.now();
   if (remaining > 0) await new Promise(resolve => setTimeout(resolve, remaining));
   expect(fs.existsSync(marker)).toBe(false);
 }
@@ -241,6 +241,9 @@ exec /usr/bin/git "$@"`);
     write(started, '');
     const survivor = spawn('/bin/bash', ['-c', '/bin/sleep 3; /usr/bin/touch "$1"', 'test', marker], { stdio: 'ignore' });
     children.push(survivor);
+    const deadline = Date.now() + 10000;
+    while (!fs.existsSync(marker) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
+    expect(fs.existsSync(marker)).toBe(true);
     await expect(assertNoGateSurvivor(started, marker)).rejects.toThrow();
     expect(fs.existsSync(marker)).toBe(true);
   });
