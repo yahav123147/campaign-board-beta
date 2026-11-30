@@ -70,7 +70,9 @@ process.stdin.on('data', x=>chunks.push(x)); process.stdin.on('end',()=>{
   const calls = async (): Promise<{ args: string[]; bytes: string }[]> => (await fs.readFile(record, "utf8")).trim().split("\n").map(line => JSON.parse(line));
   return { dir, state, release, observation, record, env, invoke, observe, calls };
 }
-for (const shell of powershells.length ? powershells : ["unavailable"]) describe.skipIf(!powershells.length)(`Windows network (${shell})`, { timeout: 120000 }, () => {
+for (const shell of powershells.length ? powershells : ["unavailable"]) // Private-file protection uses Windows ACLs and the module only runs on Windows; pwsh on the macOS and
+// Ubuntu runners cannot exercise it, so these cases run on Windows only.
+  describe.skipIf(!powershells.length || process.platform !== "win32")(`Windows network (${shell})`, { timeout: 120000 }, () => {
   it("compiles the native TLS helper on the selected PowerShell", async () => {
     const dir = await directory();
     const r = await run(shell, ["-NoProfile", "-NonInteractive", "-Command", ". $env:NETWORK_LIBRARY; Initialize-NetworkProbe; [CampaignBoardNetworkProbe]::Fingerprint([byte[]](1,2,3))"], dir,
