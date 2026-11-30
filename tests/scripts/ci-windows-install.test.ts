@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   runInstallation, productCommand, parseProtocol, productEnvironment, assertProductEnvironment,
   stageBootstrap, fakeCurlSource, redactTail, summaryRow, WSL_CONF,
-  verifyWslConf, doctorWithoutLogin, PHASE_MINUTES, BOARD_MARKER,
+  verifyWslConf, doctorWithoutLogin, doctorAllPass, STAND_IN_CREDENTIALS, standInLoginCommand, PHASE_MINUTES, BOARD_MARKER,
   createActions, createCapture, probeBoard, diagnosticFiles,
   PRODUCT_STATUS_SCRIPT, stageProbeScript,
 } from '../../scripts/ci-windows-install.mjs';
@@ -34,13 +34,13 @@ const native = (step: string, pair: string) => {
     exitCode: ({ ok: 0, skip: 0, 'need-user': 10, fail: 20, running: 30 } as Record<string, number>)[status] };
 };
 function harness(overrides: Record<string, string[] | undefined> = {}) {
-  let time = 0;
+  let time = 0, doctorCalls = 0;
   const calls: any[] = [], events: string[] = [], rows: any[] = [], output: string[] = [];
   const options = { platform: 'win32', env, clock: { now: () => time, sleep: async (ms: number) => { time += ms; } },
     runner: async (spec: any) => {
       calls.push(spec); events.push(spec.step); time += 1000;
       if (spec.step.startsWith('probe-')) return { stdout: '', stderr: '', exitCode: 0 };
-      return native(spec.step, overrides[spec.step]?.shift() ?? successful[spec.step]);
+      return native(spec.step, overrides[spec.step]?.shift() ?? (spec.step === 'doctor' && doctorCalls++ > 0 ? 'ok/DOCTOR_OK' : successful[spec.step]));
     },
     actions: async (name: string) => {
       events.push(name);
@@ -70,7 +70,8 @@ describe('Job A core, with no network or Windows processes', () => {
     expect(h.events).toEqual(['preflight', 'release', 'bootstrap', 'network', 'enable-wsl', 'wait-enable-wsl', 'record-distro', 'distro', 'ca', 'source',
       'seed-wslconf', 'linux-name', 'linux-user', 'provision', 'linux-user', 'check-wslconf', 'net-probe',
       'clone', 'node', 'python', 'claude-install', 'claude-status', 'deps', 'browser', 'answers', 'configure',
-      'doctor-baseline', 'doctor', 'doctor-report', 'shortcut', 'check-shortcut', 'launch-gate', 'cleanup']);
+      'doctor-baseline', 'doctor', 'doctor-report', 'onedrive-desktop', 'shortcut', 'check-shortcut', 'launch-gate',
+      'stand-in-login', 'doctor-baseline', 'doctor', 'doctor-report', 'launch-board', 'stop-board', 'cleanup']);
     for (const call of h.calls) {
       expect(call.timeoutMs).toBeGreaterThan(0);
       if (['network', 'shortcut'].includes(call.step)) expect(call.kind).toBe('board');
@@ -332,7 +333,7 @@ it.each(['doctor-gate', 'server-started', 'early-exit', 'timeout', 'outer-timeou
       return fakeAction(name);
     };
     expect(await runInstallation(h.options)).toBe(outcome === 'doctor-gate' ? 0 : 1);
-    expect(h.rows.at(-1)).toMatchObject({ step: 'launch-gate', got: outcome === 'doctor-gate' ? 'ok'
+    expect(h.rows.find(row => row.step === 'launch-gate')).toMatchObject({ step: 'launch-gate', got: outcome === 'doctor-gate' ? 'ok'
       : ['timeout', 'outer-timeout'].includes(outcome) ? 'CI_LAUNCH_TIMEOUT' : 'CI_LAUNCH_UNEXPECTED' });
     if (['doctor-gate', 'server-started'].includes(outcome)) {
       expect(urls).toEqual(Array.from({ length: 10 }, (_, i) => `http://127.0.0.1:${4310 + i}`));
@@ -376,12 +377,12 @@ it('probes only the ten loopback ports, requires 200 and board HTML, and bounds 
     urls.push(url); expect(options.redirect).toBe('error'); expect(options.signal).toBeInstanceOf(AbortSignal);
     return { status: url.endsWith('4319') ? 200 : 503, text: async () => html };
   };
-  expect(await probeBoard({ request, clock, log: async () => {} })).toBe(4319);
+  expect(await probeBoard({ request, clock, deadlineMs: 240000, log: async () => {} })).toBe(4319);
   expect(urls).toEqual(Array.from({ length: 10 }, (_, i) => `http://127.0.0.1:${4310 + i}`));
   for (const response of [{ status: 200, text: async () => '<html>different app</html>' }, { status: 503, text: async () => html }]) {
     time = 0;
-    await expect(probeBoard({ request: async () => response, clock, log: async () => {} })).rejects.toThrow('CI_HTTP_TIMEOUT');
-    expect(time).toBe(180000);
+    await expect(probeBoard({ request: async () => response, clock, deadlineMs: 240000, log: async () => {} })).rejects.toThrow('CI_HTTP_TIMEOUT');
+    expect(time).toBe(240000);
   }
 });
 
@@ -746,4 +747,173 @@ it.each(['invalid-line', 'late-throw', 'null-without-timeout'])('preserves valid
   }
   expect(h.output).toContain(outcome === 'late-throw' ? '@@ci stage-probe script-exit=1' : '@@ci stage-probe parse=failed line=2');
   expect(h.output.join('\n')).not.toContain('private');
+});
+
+ it('requires both login checks to pass while allowing warnings', () => {
+  const checks = [{ id: 'claude-oauth', status: 'pass' }, { id: 'claude-max-subscription', status: 'pass' }];
+  expect(doctorAllPass({ checks })).toBe(true);
+  expect(doctorAllPass({ checks: [...checks, { id: 'optional', status: 'warn' }] })).toBe(true);
+  expect(doctorAllPass({ checks: [checks[0]] })).toBe(false);
+  expect(doctorAllPass({ checks: [{ ...checks[0], status: 'fail' }, checks[1]] })).toBe(false);
+  expect(doctorAllPass({ checks: [] })).toBe(false);
+ });
+ it('uses fixed fake credentials and a validated user with a clean WSL environment', () => {
+  expect(STAND_IN_CREDENTIALS).not.toContain("'");
+  const credentials = JSON.parse(STAND_IN_CREDENTIALS).claudeAiOauth;
+  expect(credentials).toEqual({ accessToken: 'ci-stand-in-not-a-token', refreshToken: 'ci-stand-in-not-a-token',
+    expiresAt: 4102444800000, scopes: ['user:inference', 'user:profile'], subscriptionType: 'max', rateLimitTier: 'default_claude_max_20x' });
+  const command = standInLoginCommand('runner');
+  expect(command.slice(0, -1)).toEqual(['-d', 'Ubuntu-24.04', '-u', 'runner', '--exec', '/usr/bin/env', '-i', '/usr/bin/bash', '--norc', '-c']);
+  const script = command.at(-1);
+  expect(script).toMatch(/^[\x00-\x7f]*$/);
+  for (const fragment of ['getent passwd', 'umask 077', 'set -C', 'CLAUDE_CONFIG_DIR', 'auth status --json', 'chmod 600']) expect(script).toContain(fragment);
+  for (const name of ['bad\n', '../bad', 'Upper', "a';bad"]) expect(() => standInLoginCommand(name)).toThrow('CI_LINUX_NAME_INVALID');
+ });
+ it.each(['launch-board', 'stand-in-login', 'stop-board'])('keeps %s diagnostics private', step => {
+  expect(diagnosticFiles(step, { stdoutFile: 'private', stderrFile: 'private' })).toEqual([]);
+ });
+
+it('builds ASCII PowerShell OneDrive scripts and verifies the Desktop in a fresh process', async () => {
+  const calls: any[] = [];
+  const actions = createActions({ root: process.cwd(), directory: '/tmp', env: { ...env, LOCALAPPDATA: '/tmp' },
+    emit: () => {}, capture: async (spec: any) => { calls.push(spec); return { exitCode: 0, stdout: '' }; } });
+  await actions('onedrive-desktop', {});
+  await actions('check-shortcut', {});
+  expect(calls).toHaveLength(3);
+  for (const call of calls) {
+    expect(call.args.at(-1)).not.toContain('"');
+    expect(call.args.at(-1)).toMatch(/^[\x00-\x7f]*$/);
+  }
+  expect(calls[0].args.at(-1)).toContain('-PropertyType ExpandString');
+  expect(calls[0].args.at(-1)).toContain('User Shell Folders');
+  expect(calls[0].args.at(-1)).toContain('Shell Folders');
+  expect(calls[0].args.at(-1)).toContain('%USERPROFILE%');
+  expect(calls[1].args.at(-1)).toContain("[Environment]::GetFolderPath('Desktop') -ine $desktop");
+  expect(calls[2].args.at(-1)).toContain("Get-BoardMessage 'SHORTCUT_NAME'");
+  expect(calls[2].args.at(-1)).toContain("Join-Path $env:USERPROFILE 'Desktop'");
+});
+it.each(['opened', 'url', 'none', 'early-exit', 'unstable', 'second-throws', 'second-exit', 'body-exit', 'browser-exit', 'timeout', 'kill-failed', 'kill-nonzero', 'cancel-failed', 'missing-pid', 'late-exit'])(
+  'launches privately, verifies twice and collects stop evidence: %s', async outcome => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'job-a-board-')); temporaryRoots.push(root);
+    const state = path.join(root, 'CampaignBoard');
+    const catalogDir = path.join(state, 'releases', commit, 'install');
+    await fs.mkdir(catalogDir, { recursive: true });
+    await fs.writeFile(path.join(state, 'current.json'), JSON.stringify({ commit }));
+    await fs.writeFile(path.join(catalogDir, 'messages-he.json'), JSON.stringify(Object.fromEntries(['doctor', 'timeout', 'failed', 'ports', 'already_starting', 'win.opened', 'win.url', 'win.keep_open'].map(key => ['launcher.' + key, key.replace('win.', '') + ' text {private}']))));
+    const lines: string[] = [], specs: any[] = [], urls: string[] = [];
+    let time = 0, stopping = false;
+    const observedText = outcome === 'early-exit' ? 'doctor' : outcome;
+    const launcher = { exitCode: outcome === 'early-exit' ? 20 : null as number | null };
+    const context = { name: 'runner' };
+    const actions = createActions({ root: process.cwd(), directory: root, env: { ...env, LOCALAPPDATA: root },
+      clock: { now: () => time, sleep: async (ms: number) => { time += ms; if (outcome === 'browser-exit') launcher.exitCode = 20; } },
+      emit: (line: string) => lines.push(line),
+      background: async (spec: any) => {
+        specs.push(spec);
+        if (outcome !== 'missing-pid') await fs.writeFile(path.join(root, 'launch-board.pid'), '1234');
+        await fs.writeFile(path.join(root, 'launch-board.stdout.log'), observedText + ' text private home');
+        return launcher;
+      },
+      capture: async (spec: any) => { specs.push(spec); stopping = true; if (outcome === 'kill-failed') throw new Error('private'); return { exitCode: outcome === 'kill-nonzero' ? 5 : 0 }; },
+      request: async (url: string) => {
+        urls.push(url);
+        if (stopping) {
+          if (outcome === 'cancel-failed') return { status: 503, body: { cancel: async () => { throw new Error('private'); } } };
+          throw new Error('closed');
+        }
+        if (outcome === 'second-exit' && urls.length > 10) launcher.exitCode = 20;
+        if (outcome === 'second-throws' && urls.length > 10) throw new Error('private');
+        if (outcome === 'timeout') return { status: 503, text: async () => 'private' };
+        return { status: 200, text: async () => {
+          if (outcome === 'body-exit' && urls.length > 10) launcher.exitCode = 20;
+          return outcome === 'unstable' && urls.length > 10 ? 'wrong' : BOARD_MARKER + '--font-heebo /_next/';
+        } };
+      },
+    });
+    if (['early-exit', 'unstable', 'second-throws', 'second-exit', 'body-exit', 'browser-exit', 'timeout'].includes(outcome)) {
+      await expect(actions('launch-board', context)).rejects.toThrow(outcome === 'timeout' ? 'CI_HTTP_TIMEOUT'
+        : outcome.endsWith('exit') ? 'CI_LAUNCH_UNEXPECTED' : 'CI_HTTP_UNSTABLE');
+      if (outcome.endsWith('exit')) expect(lines).toContain('@@ci launch-board exit=20');
+      if (outcome === 'early-exit') expect(urls).toEqual([]);
+      if (outcome === 'timeout') {
+        expect(time).toBe(5 * 60000);
+        expect(launcher.exitCode).toBeNull();
+        expect(lines.filter(line => line.startsWith('@@ci board-probe '))).toEqual([
+          '@@ci board-probe ' + Array.from({ length: 10 }, (_, i) => `${4310 + i}=503`).join(' '),
+        ]);
+      } else expect(lines.some(line => line.startsWith('@@ci board-probe '))).toBe(false);
+    } else {
+      await actions('launch-board', context);
+      expect(urls).toHaveLength(11);
+      expect(urls.at(-1)).toBe('http://127.0.0.1:4310');
+      expect(lines).toContain('@@ci board-port=4310');
+      expect(lines).toContain('@@ci browser=' + (['opened', 'url'].includes(outcome) ? outcome : 'none'));
+      if (outcome === 'late-exit') {
+        // The launcher dies after launch-board's last check (evidence read, summary write).
+        launcher.exitCode = 20;
+        await expect(actions('stop-board', context)).rejects.toThrow('CI_LAUNCH_EXITED');
+        expect(lines).toContain('@@ci launch-board exit=20');
+        expect(specs).toHaveLength(1);
+        expect(lines.some(line => line.startsWith('@@ci stop-after-kill'))).toBe(false);
+      } else {
+      await actions('stop-board', context);
+      if (outcome === 'missing-pid') {
+        expect(specs).toHaveLength(1);
+        expect(urls).toHaveLength(11);
+        expect(lines).toContain('@@ci stop-after-kill=skipped');
+      } else {
+        expect(specs.at(-1).args).toEqual(['/PID', '1234', '/T', '/F']);
+        expect(urls.length).toBeGreaterThan(11);
+        expect(lines).toContain(`@@ci stop-after-kill taskkill-exit=${outcome === 'kill-failed' ? -1 : outcome === 'kill-nonzero' ? 5 : 0} port-answered=${outcome === 'cancel-failed' ? 1 : 0}`);
+      }
+      }
+    }
+    expect(lines.filter(line => line.startsWith('@@ci launch-board-text '))).toEqual([
+      '@@ci launch-board-text ' + ['doctor', 'timeout', 'failed', 'ports', 'already_starting', 'opened', 'url', 'keep_open'].map(key => `${key}=${Number((observedText + ' text ').includes(key + ' text '))}`).join(' '),
+    ]);
+    const script = specs[0].args.at(-1);
+    expect(script).not.toContain('"'); expect(script).toMatch(/^[\x00-\x7f]*$/);
+    for (const fragment of ['shortcut.json', '$link.TargetPath', '$link.Arguments', '$link.WorkingDirectory', '-WindowStyle Hidden', '-RedirectStandardOutput', '$p.Id', 'exit $p.ExitCode']) expect(script).toContain(fragment);
+    expect(lines.join('\n')).not.toMatch(/private|home/);
+  });
+it('does not let stop evidence failure change a successful installation', async () => {
+  const h = harness(); const actions = h.options.actions;
+  h.options.actions = async name => { if (name === 'stop-board') throw new Error('private'); return actions(name); };
+  expect(await runInstallation(h.options)).toBe(0);
+  expect(h.events.at(-1)).toBe('cleanup');
+  expect(h.output).toContain('@@ci stop-after-kill=failed');
+  expect(h.output.join('\n')).not.toContain('port-answered=');
+});
+
+it('fails the installation when the launcher exited before stop-board', async () => {
+  const h = harness(); const actions = h.options.actions;
+  h.options.actions = async name => { if (name === 'stop-board') throw new Error('CI_LAUNCH_EXITED'); return actions(name); };
+  expect(await runInstallation(h.options)).toBe(1);
+  expect(h.events.at(-1)).toBe('cleanup');
+  expect(h.output.join('\n')).not.toContain('stop-after-kill=failed');
+});
+
+it('checks generated stand-in bash syntax when bash is installed', async ctx => {
+  try { await exec('bash', ['--version']); }
+  catch (error: any) { if (error.code === 'ENOENT') { ctx.skip(); return; } throw error; }
+  await exec('bash', ['-n', '-c', standInLoginCommand('runner').at(-1)!]);
+  expect(standInLoginCommand('runner').at(-1)).toContain('[ ! -L "$home/.campaign-board/env" ] || exit 1');
+});
+it('rejects OAuth failure in the action report after stand-in login', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'job-a-doctor-')); temporaryRoots.push(root);
+  const report = JSON.stringify({ checks: [{ id: 'claude-oauth', status: 'fail' }, { id: 'claude-max-subscription', status: 'pass' }] }) + '\n';
+  const actions = createActions({ root: process.cwd(), directory: root, env: { ...env, LOCALAPPDATA: root },
+    emit: () => {}, capture: async (spec: any) => ({ exitCode: 0, stdout: spec.step === 'doctor-report' ? report : '' }) });
+  const context = { name: 'runner', standInLogin: false };
+  await actions('stand-in-login', context);
+  context.standInLogin = true;
+  await actions('doctor-baseline', context);
+  await expect(actions('doctor-report', context)).rejects.toThrow('CI_DOCTOR_UNEXPECTED_FAILURE');
+});
+it('keeps a second DOCTOR_FAIL red and never launches the board', async () => {
+  const h = harness({ doctor: ['fail/DOCTOR_FAIL', 'fail/DOCTOR_FAIL'] });
+  expect(await runInstallation(h.options)).toBe(1);
+  expect(h.events).toContain('stand-in-login');
+  expect(h.events).not.toContain('launch-board');
+  expect(h.events.at(-1)).toBe('cleanup');
 });

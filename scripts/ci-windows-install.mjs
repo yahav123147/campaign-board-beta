@@ -129,6 +129,42 @@ export function doctorWithoutLogin(report) {
   const failed = report.checks.filter(check => check.status === 'fail');
   return failed.length === 1 && failed[0].id === 'claude-oauth';
 }
+export function doctorAllPass(report) {
+  const checks = report?.checks;
+  return Array.isArray(checks) && checks.length > 0
+    && checks.every(check => full(/^[a-z0-9-]{1,40}$/, check.id) && ['pass', 'warn'].includes(check.status))
+    && ['claude-oauth', 'claude-max-subscription'].every(id => checks.some(check => check.id === id && check.status === 'pass'));
+}
+export const STAND_IN_CREDENTIALS = JSON.stringify({ claudeAiOauth: {
+  accessToken: 'ci-stand-in-not-a-token', refreshToken: 'ci-stand-in-not-a-token', expiresAt: 4102444800000,
+  scopes: ['user:inference', 'user:profile'], subscriptionType: 'max', rateLimitTier: 'default_claude_max_20x',
+} });
+export function standInLoginCommand(name) {
+  ensure(full(/^[a-z_][a-z0-9_-]{0,31}$/, name), 'CI_LINUX_NAME_INVALID');
+  // The saved environment is the same file cb_tools_linux_env sources. Nothing
+  // inherited from Windows chooses the account, config directory or executable.
+  const script = `set -euo pipefail
+umask 077
+account=$(/usr/bin/id -un)
+home=$(/usr/bin/getent passwd "$account" | /usr/bin/cut -d: -f6)
+[ -n "$home" ] && [ -f "$home/.campaign-board/env" ] && [ ! -L "$home/.campaign-board/env" ] || exit 1
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+source "$home/.campaign-board/env"
+export HOME="$home"
+config=\${CLAUDE_CONFIG_DIR:-$HOME/.claude}
+case "$config" in /*) ;; *) exit 1;; esac
+[ ! -L "$config" ]
+/usr/bin/mkdir -p -- "$config"
+/bin/chmod 700 -- "$config"
+set -C
+printf '%s\\n' '${STAND_IN_CREDENTIALS}' > "$config/.credentials.json"
+/bin/chmod 600 -- "$config/.credentials.json"
+case "\${CAMPAIGN_COUNCIL_CLAUDE_BIN-}" in /*) ;; *) exit 1;; esac
+export DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+"$CAMPAIGN_COUNCIL_CLAUDE_BIN" auth status --json | /usr/bin/python3 -I -c 'import json,sys; r=json.load(sys.stdin); sys.exit(0 if r.get("loggedIn") is True and r.get("subscriptionType")=="max" else 1)'
+`;
+  return ['-d', 'Ubuntu-24.04', '-u', name, '--exec', '/usr/bin/env', '-i', '/usr/bin/bash', '--norc', '-c', script];
+}
 export function redactTail(text, runnerHome) {
   // Hygiene only. Every check runs on the whole physical line (split on LF or
   // CRLF only), so a carriage return or Unicode line separator can never split
@@ -160,7 +196,7 @@ export function redactTail(text, runnerHome) {
   }).join('\n');
 }
 export function diagnosticFiles(step, result, last) {
-  if (step === 'launch-gate') return []; // Launcher stdout is always private.
+  if (['launch-gate', 'launch-board', 'stand-in-login', 'stop-board'].includes(step)) return []; // Launcher stdout is always private.
   const captured = result ?? (last?.step === step ? last : undefined);
   return [captured?.stderrFile, captured?.stdoutFile].filter(Boolean);
 }
@@ -320,12 +356,14 @@ export function summaryRow({ step, expected, got, seconds }) {
   return `| ${cell(step)} | ${cell(expected)} | ${cell(got)} | ${Number(seconds).toFixed(2)} |\n`;
 }
 
-// Part 2 uses probeBoard with a stand-in login; part 1 does not call it.
+// Probe from the Windows driver, with all ports sharing one explicit budget.
 /** The request, clock and evidence sink are injectable; tests never fetch. */
-export async function probeBoard({ request, clock, log }) {
-  const deadline = clock.now() + 3 * MINUTE;
-  // Concurrent ports keep a silent server from multiplying the 3-minute bound.
+export async function probeBoard({ request, clock, log, deadlineMs, checkLauncher = async () => {} }) {
+  ensure(Number.isFinite(deadlineMs) && deadlineMs > 0, 'CI_HTTP_BUDGET');
+  const deadline = clock.now() + deadlineMs;
+  // Concurrent ports keep a silent server from multiplying the deadline.
   while (clock.now() < deadline) {
+    await checkLauncher();
     const responses = await Promise.all(Array.from({ length: 10 }, async (_, offset) => {
       const port = 4310 + offset;
       try {
@@ -337,6 +375,7 @@ export async function probeBoard({ request, clock, log }) {
       } catch { return { port, status: 0, board: false }; }
     }));
     await log(responses);
+    await checkLauncher();
     const found = responses.find(response => response.status === 200 && response.board);
     if (found) return found.port;
     await clock.sleep(Math.min(1000, Math.max(0, deadline - clock.now())));
@@ -383,8 +422,8 @@ export async function runInstallation({ platform, env, runner, actions, clock, e
     ensure(accepted.includes(parsed.pair), 'CI_UNEXPECTED_RESULT');
     return parsed;
   };
-  const phase = (step, withName = true) => product('phase', step, withName ? [context.name] : [],
-    (step === 'net-probe' ? (context.hostCount ?? 13) * 20 / 60 + 0.5 + 2 : PHASE_MINUTES[step]) * MINUTE);
+  const phase = (step, withName = true, accepted = EXPECTED[step]) => product('phase', step, withName ? [context.name] : [],
+    (step === 'net-probe' ? (context.hostCount ?? 13) * 20 / 60 + 0.5 + 2 : PHASE_MINUTES[step]) * MINUTE, accepted);
   try {
     await effect('preflight', 'Ubuntu-24.04 absent');
     Object.assign(context, await effect('release'));
@@ -419,11 +458,22 @@ export async function runInstallation({ platform, env, runner, actions, clock, e
     await effect('answers'); await phase('configure');
     await effect('doctor-baseline'); await phase('doctor');
     await effect('doctor-report', 'only claude-oauth fails without login');
+    await effect('onedrive-desktop');
     await product('board', 'shortcut', [context.name], PHASE_MINUTES.shortcut * MINUTE); await effect('check-shortcut', 'real Desktop link targeting System32 wsl.exe');
     // PROTOCOL first-start opens an independent visible console. Hosted runners
     // instead run the exact stored shortcut command in the background. launch.sh
     // still enforces doctor, which must stop this no-login launch.
     await effect('launch-gate', 'launcher stops at the doctor gate (no login in part 1)');
+    await effect('stand-in-login');
+    context.standInLogin = true;
+    await effect('doctor-baseline'); await phase('doctor', true, ['ok/DOCTOR_OK']);
+    await effect('doctor-report', 'all checks pass or warn; OAuth and Max pass');
+    await effect('launch-board', 'Windows HTTP 200 with board marker twice');
+    try { await effect('stop-board', 'diagnostic only'); }
+    catch (error) {
+      if (error?.message === 'CI_LAUNCH_EXITED') throw error;
+      emit('@@ci stop-after-kill=failed');
+    }
     return 0;
   } catch (error) {
     if (!recorded) await report(/^(?:CI_[A-Z_]+|PROTOCOL_ERROR)$/.test(error.message) ? error.message : 'CI_DRIVER_FAILED');
@@ -486,13 +536,31 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const quotePS = value => "'" + value.replaceAll("'", "''") + "'";
 const ROOT_ARGS = ['-d', 'Ubuntu-24.04', '-u', 'root', '--exec', '/usr/bin/env', '-i', '/usr/bin/bash', '--norc', '-c'];
 
-export function createActions({ root, directory, env, capture, emit, request = fetch }) {
+// ASCII payload builds Hebrew shell folder names without PowerShell argv quoting.
+export const ONEDRIVE_PATH = "$word = -join ([char[]]@(0x5d3,0x5d5,0x5d2,0x5de,0x5d4)); " +
+  "$folder = -join ([char[]]@(0x5e9,0x5d5,0x5dc,0x5d7,0x5df,0x20,0x5d4,0x5e2,0x5d1,0x5d5,0x5d3,0x5d4)); " +
+  String.raw`$unexpanded = '%USERPROFILE%\OneDrive - ' + $word + '\' + $folder; $desktop = [Environment]::ExpandEnvironmentVariables($unexpanded); `;
+
+async function startBackground({ executable, args, env, directory }) {
+  const out = await fs.open(path.join(directory, 'launch-supervisor.stdout.log'), 'wx');
+  const err = await fs.open(path.join(directory, 'launch-supervisor.stderr.log'), 'wx');
+  const state = { exitCode: null };
+  try {
+    const child = spawn(executable, args, { env, windowsHide: true, stdio: ['ignore', out.fd, err.fd] });
+    child.on('error', () => { state.exitCode = -1; });
+    child.on('exit', code => { state.exitCode = code ?? -1; });
+    child.unref();
+    return state;
+  } finally { await out.close(); await err.close(); }
+}
+
+export function createActions({ root, directory, env, capture, emit, request = fetch, background = startBackground, clock = { now: Date.now, sleep } }) {
   const clean = productEnvironment(env, 'board');
   const wslEnv = { ...clean, WSL_UTF8: '1', WSLENV: '' };
   const state = path.join(env.LOCALAPPDATA, 'CampaignBoard');
   const distroMarker = path.join(directory, 'distro-registered');
   const registered = "if (Test-Path -LiteralPath 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss') { [int](@(Get-ChildItem -LiteralPath 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss' | Get-ItemProperty | Where-Object { $_.DistributionName -ceq 'Ubuntu-24.04' }).Count -gt 0) } else { 0 }";
-  let distroAbsent = false, doctorBaseline;
+  let distroAbsent = false, doctorBaseline, launcher, boardPort;
   const powershell = (step, body, timeoutMs = 2 * MINUTE) => capture({ step, executable: 'powershell.exe',
     args: [...PS_ARGS, "$ErrorActionPreference='Stop'; " + body], timeoutMs, env: clean });
   const raw = async (step, executable, args, timeoutMs = 2 * MINUTE) => {
@@ -624,9 +692,26 @@ if ($link.TargetPath -ine (Join-Path ([Environment]::SystemDirectory) 'wsl.exe')
         const report = JSON.parse(added);
         const ids = report?.checks?.filter(check => check.status === 'fail').map(check => check.id);
         if (Array.isArray(ids) && ids.every(id => full(/^[a-z0-9-]{1,40}$/, id))) emit('@@ci doctor-failures=' + ids.join(','));
-        ensure(doctorWithoutLogin(report), 'CI_DOCTOR_UNEXPECTED_FAILURE'); return;
+        ensure((context.standInLogin ? doctorAllPass : doctorWithoutLogin)(report), 'CI_DOCTOR_UNEXPECTED_FAILURE'); return;
       }
-      case 'check-shortcut': await checkedPS(action, shortcut); return;
+      case 'stand-in-login': {
+        await raw(action, 'wsl.exe', standInLoginCommand(context.name));
+        emit('@@ci stand-in-login=ok'); return;
+      }
+      case 'onedrive-desktop': {
+        await checkedPS(action, ONEDRIVE_PATH + String.raw`
+$base = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\';
+$null = New-ItemProperty -LiteralPath ($base + 'User Shell Folders') -Name Desktop -Value $unexpanded -PropertyType ExpandString -Force;
+$null = New-ItemProperty -LiteralPath ($base + 'Shell Folders') -Name Desktop -Value $desktop -PropertyType String -Force;
+$null = [IO.Directory]::CreateDirectory($desktop);`);
+        // A fresh process must see the redirected shell folder.
+        await checkedPS(action, ONEDRIVE_PATH + "if ([Environment]::GetFolderPath('Desktop') -ine $desktop) { throw 'CI_DESKTOP_PATH' }");
+        return;
+      }
+      case 'check-shortcut': await checkedPS(action, shortcut + ONEDRIVE_PATH + `
+if ([IO.Path]::GetDirectoryName($record.Path) -ine $desktop) { throw 'CI_SHORTCUT_PATH' };
+$nameText = Get-BoardMessage 'SHORTCUT_NAME';
+if ([IO.Path]::GetFileName($record.Path) -cne ($nameText + '.lnk') -or (Test-Path -LiteralPath (Join-Path (Join-Path $env:USERPROFILE 'Desktop') ($nameText + '.lnk')))) { throw 'CI_SHORTCUT_PATH' };`); return;
       case 'launch-gate': {
         let exitCode = -1, doctorSeen = false, portAnswered = false;
         try {
@@ -666,6 +751,109 @@ exit $p.ExitCode;`, 6 * MINUTE);
         } finally {
           emit(`@@ci launch-gate exit=${exitCode} doctor-text=${Number(doctorSeen)} port-answered=${Number(portAnswered)}`);
         }
+      }
+      case 'launch-board': {
+        const stdout = path.join(directory, 'launch-board.stdout.log');
+        const stderr = path.join(directory, 'launch-board.stderr.log');
+        const pidFile = path.join(directory, 'launch-board.pid');
+        const current = JSON.parse(await fs.readFile(path.join(state, 'current.json'), 'utf8'));
+        ensure(full(/^[0-9a-f]{40}$/, current.commit), 'CI_LAUNCH_UNEXPECTED');
+        const catalog = JSON.parse(await fs.readFile(path.join(state, 'releases', current.commit, 'install/messages-he.json'), 'utf8'));
+        const texts = Object.fromEntries(['doctor', 'timeout', 'failed', 'ports', 'already_starting', 'win.opened', 'win.url', 'win.keep_open'].map(key => {
+          const value = catalog['launcher.' + key];
+          ensure(typeof value === 'string' && value.split('{')[0].length > 0, 'CI_LAUNCH_UNEXPECTED');
+          return [key.replace('win.', ''), value.split('{')[0]];
+        }));
+        let lastRound = [];
+        try {
+          launcher = await background({ executable: 'powershell.exe', env: clean,
+            args: [...PS_ARGS, "$ErrorActionPreference='Stop'; " + shortcut + `
+$p = Start-Process -FilePath $link.TargetPath -ArgumentList $link.Arguments -WorkingDirectory $link.WorkingDirectory -WindowStyle Hidden -RedirectStandardOutput ${quotePS(stdout)} -RedirectStandardError ${quotePS(stderr)} -PassThru;
+$null = $p.Handle;
+$p.Id | Set-Content -LiteralPath ${quotePS(pidFile)} -Encoding ASCII;
+$p.WaitForExit();
+if ($null -eq $p.ExitCode) { exit 125 };
+exit $p.ExitCode;`], directory });
+          const checkLauncher = async () => {
+            if (launcher.exitCode !== null) {
+              emit(`@@ci launch-board exit=${Number.isInteger(launcher.exitCode) ? launcher.exitCode : -1}`);
+              throw new Error('CI_LAUNCH_UNEXPECTED');
+            }
+          };
+          // launch.sh: up to 90s doctor + 120s HTTP + setup/browser margin.
+          boardPort = await probeBoard({ request, clock, log: async round => { lastRound = round; }, deadlineMs: 5 * MINUTE, checkLauncher });
+          try {
+            await checkLauncher();
+            const response = await request(`http://127.0.0.1:${boardPort}`, { redirect: 'error', signal: AbortSignal.timeout(10000) });
+            await checkLauncher();
+            const html = await response.text();
+            await checkLauncher();
+            ensure(response.status === 200 && html.includes(BOARD_MARKER) && html.includes('--font-heebo') && html.includes('/_next/'), 'CI_HTTP_UNSTABLE');
+          } catch (error) {
+            if (error.message === 'CI_LAUNCH_UNEXPECTED') throw error;
+            await checkLauncher();
+            throw new Error('CI_HTTP_UNSTABLE');
+          }
+          emit(`@@ci board-port=${boardPort}`);
+          // The launcher's own HTTP and browser attempts can finish after ours.
+          let browser = 'none';
+          const deadline = clock.now() + 15000;
+          do {
+            await checkLauncher();
+            const output = await fs.readFile(stdout, 'utf8').catch(() => '');
+            for (const kind of ['opened', 'url']) {
+              const text = texts[kind];
+              if (text && output.includes(text)) browser = kind;
+            }
+            if (browser !== 'none') break;
+            await clock.sleep(500);
+          } while (clock.now() < deadline);
+          await checkLauncher();
+          emit(`@@ci browser=${browser}`); return;
+        } catch (error) {
+          if (error.message === 'CI_HTTP_TIMEOUT') {
+            emit('@@ci board-probe ' + Array.from({ length: 10 }, (_, offset) => {
+              const port = 4310 + offset;
+              const status = lastRound.find(result => result.port === port)?.status;
+              return `${port}=${Number.isInteger(status) ? status : 0}`;
+            }).join(' '));
+          }
+          throw error;
+        } finally {
+          const output = await fs.readFile(stdout, 'utf8').catch(() => '');
+          emit('@@ci launch-board-text ' + Object.entries(texts).map(([key, text]) => `${key}=${Number(output.includes(text))}`).join(' '));
+        }
+      }
+      case 'stop-board': {
+        let kill = 'skipped';
+        const pid = (await fs.readFile(path.join(directory, 'launch-board.pid'), 'utf8').catch(() => '')).trim();
+        // The board must still be running when we stop it: an exit after
+        // launch-board's last check (its evidence reads, the summary write, this
+        // pid read) is a launch failure, never swallowed as stop evidence.
+        if (launcher && launcher.exitCode !== null) {
+          emit(`@@ci launch-board exit=${Number.isInteger(launcher.exitCode) ? launcher.exitCode : -1}`);
+          throw new Error('CI_LAUNCH_EXITED');
+        }
+        if (full(/^[1-9][0-9]*$/, pid)) {
+          kill = -1;
+          try {
+            const result = await capture({ step: action, executable: 'taskkill.exe', args: ['/PID', pid, '/T', '/F'], timeoutMs: 10000, env: clean });
+            if (Number.isInteger(result.exitCode)) kill = result.exitCode;
+          } catch { /* Still probe after a failed kill. */ }
+        }
+        if (kill === 'skipped') { emit('@@ci stop-after-kill=skipped'); return; }
+        let answered = false;
+        const deadline = clock.now() + 30000;
+        while (clock.now() < deadline) {
+          let response;
+          try {
+            response = await request(`http://127.0.0.1:${boardPort}`, { redirect: 'manual', signal: AbortSignal.timeout(Math.max(1, Math.min(2000, deadline - clock.now()))) });
+            answered = true;
+          } catch { answered = false; break; }
+          try { await response.body?.cancel(); } catch { /* HTTP already answered. */ }
+          await clock.sleep(Math.min(1000, Math.max(0, deadline - clock.now())));
+        }
+        emit(`@@ci stop-after-kill taskkill-exit=${kill} port-answered=${Number(answered)}`); return;
       }
       case 'cleanup': {
         const owned = await fs.readFile(distroMarker, 'utf8').catch(() => '');
