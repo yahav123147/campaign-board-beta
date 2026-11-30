@@ -615,6 +615,7 @@ complete a step. An I/O failure is surfaced as `PROTOCOL_ERROR` by board.sh.
 Darwin and invalid arguments return usage/2. On Linux, commands other than
 `run` and `help` also return usage/2. Root returns `RUN_AS_ROOT`/20 before any library loads or argument validation
 on both platforms. For `run <step>`, the result names the requested step.
+When plutil is unavailable, isolated Python reads the root-refusal catalog as UTF-8 and writes UTF-8 bytes; a library load failure emits the `PROTOCOL_ERROR` machine line.
 Ubuntu 24.04 on x86_64 is required, otherwise `PLATFORM_UNSUPPORTED`/20.
 Before `run`, the root packages action must provide `python3` and `perl`
 with `perl-modules` (including JSON::PP, Fcntl and File::Temp).
@@ -1712,8 +1713,7 @@ equals the last built-chain element's encoded subject, and its public key equals
 that element's public key (algorithm OID, encoded key value and encoded parameters
 must all match exactly). The AKI keyIdentifier must also differ from the
 certificate's own subject key identifier. These checks restrict the AKI rule to
-the shape of a cross-sign of the built root and reject self-signed certificates,
-including those whose equal issuer and subject names have different encodings.
+the shape of a cross-sign of the built root and reject self-issued (equal issuer and subject names, as encoded bytes or decoded names) certificates.
 Absent algorithm parameters (null on .NET 7 and later, empty on .NET Framework)
 compare as equal to each other and never equal to encoded parameters.
 The C# helper parses this `[0] IMPLICIT OCTET STRING` directly from raw DER
@@ -1906,8 +1906,14 @@ change Linux `board.sh run` semantics.
 
 `shortcut` uses `[Environment]::GetFolderPath('Desktop')`, including redirected
 OneDrive and localized folders. The Unicode name comes from
-`install.win.SHORTCUT_NAME`. WScript.Shell creates `<name>.lnk` under a temporary
-name, then a non-overwriting rename publishes it. Its target is
+`install.win.SHORTCUT_NAME`. The Unicode `IShellLinkW` / `IPersistFile` API creates
+`<name>.lnk` under a temporary name, then a non-overwriting rename publishes it.
+This preserves Hebrew shortcut names and profile paths on English-locale Windows;
+WScript.Shell converts paths through the ANSI code page and can fail on them.
+The C# helper compiles once per process and releases its COM objects after
+`IPersistFile.Save` or `Load`. Commands must fit the installer's 1024-character
+`INFOTIPSIZE` argument buffer, including the terminating NUL; longer commands
+return `fail ENTRY_STATE` before publication instead of being truncated. Its target is
 `[Environment]::SystemDirectory\wsl.exe`; its arguments are individually quoted
 with `ConvertTo-WindowsArgument`:
 
@@ -1920,7 +1926,13 @@ The working directory is the Windows user profile. Only the release's fixed
 `%LOCALAPPDATA%\CampaignBoard\board.ico`, using a temporary file and a
 non-overwriting move. An existing icon is reused only when its path and SHA-256
 match the ownership record. If the shipped icon changes, a temporary copy
-replaces the owned icon after an ownership recheck. Foreign or buyer-edited
+replaces the owned icon after an ownership recheck, retaining a backup with the
+old recorded `IconSha256`. A backup is restored or deleted only when its hash
+still matches and it is not a reparse point; mismatching backups stay untouched.
+If refresh replacement fails after moving the old icon to backup, restoration
+uses a non-overwriting move when the icon path is missing. After a failed refresh,
+the old icon is kept if it still passes the ownership check; otherwise the
+shortcut uses wsl.exe's icon. Foreign or buyer-edited
 icons stay untouched and the shortcut uses wsl.exe's icon.
 `%LOCALAPPDATA%\CampaignBoard\shortcut.json` records `Path`,
 `TargetPath`, `Arguments`, `WorkingDirectory`, `Sha256`, `IconLocation`,
@@ -1930,13 +1942,21 @@ command or icon changed, a temporary shortcut replaces that owned file after
 an ownership recheck. Foreign or buyer-edited files return
 `need-user SHORTCUT_EXISTS` untouched. Shortcut and icon hashes are computed
 from their temporary files before publication. A failure to write the ownership
-record removes each published file only if it still matches its pre-publication
-hash and returns `fail ENTRY_STATE`. A refused Desktop write
+record returns `fail ENTRY_STATE`. It removes a newly published shortcut or
+new icon only if that file still matches its pre-publication hash. A refreshed
+icon is instead restored from its verified backup, provided the refreshed icon
+still matches its pre-publication hash. Each cleanup action is best effort and
+cannot change the phase result. A refused Desktop write
 falls back to the profile root and returns `ok SHORTCUT_HOME`, with `Folder`
 substituted into the catalog line. Normal creation returns `ok SHORTCUT_CREATED`;
 an unchanged owned shortcut returns `skip SHORTCUT_PRESENT`. Both
 `SHORTCUT_PRESENT` and `SHORTCUT_EXISTS` include `Folder` for the catalog line,
 which names the shortcut and the folder.
+
+In test mode only (`CAMPAIGN_BOARD_TEST=1`), an absolute
+`CAMPAIGN_BOARD_ERROR_RECORD` path receives the caught exception's `ToString()`
+and `ScriptStackTrace` before a shortcut `ENTRY_STATE` result. Diagnostic writes
+are best effort and use UTF-8 without a BOM, as do the test launch records.
 
 The future uninstall package must remove a shortcut only when `shortcut.json`
 matches its path, target, arguments, working directory, and current hash. Never

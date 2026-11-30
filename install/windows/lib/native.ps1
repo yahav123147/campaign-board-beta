@@ -565,8 +565,9 @@ function Start-WslWindow {
         $env:WSL_UTF8 = '1'; $env:WSLENV = ''
         if ($env:CAMPAIGN_BOARD_TEST -ceq '1' -and $env:CAMPAIGN_BOARD_LOGIN_START_RECORD) {
             # Record precisely the launch that would occur, without a console.
-            @{ File = $file; Arguments = $arguments; CommandLine = $commandLine; WorkingDirectory = $WorkingDirectory; Environment = @{ WSL_UTF8 = $env:WSL_UTF8; WSLENV = [string]$env:WSLENV } } |
-                ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $env:CAMPAIGN_BOARD_LOGIN_START_RECORD -Encoding UTF8 -ErrorAction Stop
+            $json = @{ File = $file; Arguments = $arguments; CommandLine = $commandLine; WorkingDirectory = $WorkingDirectory; Environment = @{ WSL_UTF8 = $env:WSL_UTF8; WSLENV = [string]$env:WSLENV } } |
+                ConvertTo-Json -Depth 20
+            [IO.File]::WriteAllText($env:CAMPAIGN_BOARD_LOGIN_START_RECORD, $json, (New-Object Text.UTF8Encoding $false))
         } else {
             # Start-Process creates a visible console on Windows by default.
             # No -Wait and no redirected terminal streams.

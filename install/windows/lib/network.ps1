@@ -160,11 +160,11 @@ function Test-NetworkMozillaIssuer {
     # Only a non-self-issued cross-sign of the built root can use the AKI rule.
     # Compare encoded names, not their display strings.
     $subject = [Convert]::ToBase64String($Certificate.SubjectName.RawData)
-    # Decoded names also count, so a self-signed certificate cannot escape by
+    # Decoded names also count, so a self-issued certificate cannot escape by
     # encoding its equal issuer and subject names differently.
-    if ($subject -ceq [Convert]::ToBase64String($Certificate.IssuerName.RawData) -or
-        $Certificate.SubjectName.Name -ceq $Certificate.IssuerName.Name -or
-        $subject -cne [Convert]::ToBase64String($RootSubject)) { return $false }
+    if ($subject -cne [Convert]::ToBase64String($RootSubject) -or
+        $subject -ceq [Convert]::ToBase64String($Certificate.IssuerName.RawData) -or
+        $Certificate.SubjectName.Name -ceq $Certificate.IssuerName.Name) { return $false }
     # A cross-sign certifies the same key, not merely the same subject name.
     $publicKey = $Certificate.PublicKey
     if ($publicKey.Oid.Value -cne $RootPublicKey.Oid -or
@@ -180,7 +180,7 @@ function Test-NetworkMozillaIssuer {
             $issuerKeyId = [CampaignBoardNetworkProbe]::AuthorityKeyIdentifier($extension.RawData)
         }
     }
-    # Self-signed certificates can encode equal issuer and subject names differently.
+    # Self-issued certificates can encode equal issuer and subject names differently.
     return ($issuerKeyId -and $issuerKeyId -cne $subjectKeyId -and $Keys.ContainsKey($issuerKeyId))
 }
 

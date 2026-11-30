@@ -1,4 +1,4 @@
-# Test driver only. The future worker calls the bodies directly.
+# Test driver only. The Windows background worker and later packages call the bodies directly.
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib/native.ps1')
 . (Join-Path $PSScriptRoot 'lib/entry.ps1')

@@ -9,7 +9,7 @@ import sys
 
 def bound():
     value = float(sys.argv[3])
-    if not math.isfinite(value) or value <= 0:
+    if not math.isfinite(value) or value <= 0 or value > 600:
         raise ValueError("Invalid bound")
     return value
 

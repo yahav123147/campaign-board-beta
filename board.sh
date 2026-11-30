@@ -10,7 +10,7 @@ if [ "$(/usr/bin/id -u)" = 0 ]; then
     if [ -x /usr/bin/plutil ]; then
         /usr/bin/plutil -extract 'install\.mac\.RUN_AS_ROOT' raw -o - "$cb_board_root/install/messages-he.json" 2>/dev/null
     else
-        /usr/bin/python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["install.mac.RUN_AS_ROOT"])' "$cb_board_root/install/messages-he.json" 2>/dev/null
+        /usr/bin/python3 -I -c 'import json, sys; sys.stdout.buffer.write((json.load(open(sys.argv[1], encoding="utf-8"))["install.mac.RUN_AS_ROOT"] + "\n").encode("utf-8"))' "$cb_board_root/install/messages-he.json" 2>/dev/null
     fi
     printf '@@board step=%s status=fail code=RUN_AS_ROOT\n' "$cb_step"
     exit 20

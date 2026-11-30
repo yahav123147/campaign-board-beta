@@ -152,12 +152,15 @@ exec /usr/bin/env BASH_ENV="$STARTUP_FILE" bash --norc -p "$LOGIN_SCRIPT"
     expect(fs.readFileSync(env.LOGIN_RECORD!, 'utf8')).toContain('auth\nlogin\n');
     // Positive control: without -p the same environment does reach the child.
     const control = spawnSync('/bin/bash', ['--norc', '-c', `
-exec /usr/bin/env BASH_ENV="$STARTUP_FILE" bash --norc -c true
+function read() { /usr/bin/touch "$STARTUP_MARKER.read"; }
+export -f read
+exec /usr/bin/env BASH_ENV="$STARTUP_FILE" bash --norc -c 'read -r x </dev/null; true'
 `], { env: { ...env, STARTUP_MARKER: marker, STARTUP_FILE: startup }, encoding: 'utf8', timeout: 5000 });
     expect(control.status, control.stdout + control.stderr).toBe(0);
     expect(fs.existsSync(marker)).toBe(true);
+    expect(fs.existsSync(marker + ".read")).toBe(true);
   });
-  it.each([[[]], [['0']], [['-1']], [['nan']], [['inf']], [['x']]])("refuses a missing or invalid probe bound without running the CLI (%j)", bound => {
+  it.each([[[]], [['0']], [['-1']], [['nan']], [['inf']], [['x']], [['1e20']], [['601']]])("refuses a missing or invalid probe bound without running the CLI (%j)", bound => {
     const ran = path.join(base, "probe-ran"), fake = path.join(base, "probe-cli");
     write(fake, `#!/bin/bash\ntouch "${ran}"\necho '{"loggedIn":true}'\n`, 0o755);
     const r = spawnSync('/usr/bin/python3', ['-I', path.join(root, 'install/lib/linux-auth.py'), fake, 'max', ...bound], { encoding: 'utf8', timeout: 5000 });

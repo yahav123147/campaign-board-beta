@@ -379,9 +379,117 @@ function New-PhaseShortcutResult {
     return $result
 }
 
+function Initialize-PhaseShellLink {
+    if ($null -ne ('BoardInstallShellLinkV1' -as [type])) { return }
+    # Keep the COM vtable order and C# 5 syntax for Windows PowerShell 5.1.
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+using System.Text;
+
+public static class BoardInstallShellLinkV1 {
+    // The installer's fixed argument buffer includes the terminating NUL.
+    public const int INFOTIPSIZE = 1024;
+    private const int PathBufferSize = 32768;
+
+    [ComImport, Guid("00021401-0000-0000-C000-000000000046")]
+    private class ShellLink { }
+
+    [ComImport, Guid("000214F9-0000-0000-C000-000000000046"),
+        InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IShellLinkW {
+        void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path,
+            int size, IntPtr findData, uint flags);
+        void GetIDList(out IntPtr idList);
+        void SetIDList(IntPtr idList);
+        void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder description, int size);
+        void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string description);
+        void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder directory, int size);
+        void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string directory);
+        void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder arguments, int size);
+        void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string arguments);
+        void GetHotkey(out short hotkey);
+        void SetHotkey(short hotkey);
+        void GetShowCmd(out int command);
+        void SetShowCmd(int command);
+        void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path, int size, out int index);
+        void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string path, int index);
+        void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string path, uint reserved);
+        void Resolve(IntPtr window, uint flags);
+        void SetPath([MarshalAs(UnmanagedType.LPWStr)] string path);
+    }
+
+    public sealed class ShortcutData {
+        public string TargetPath { get; set; }
+        public string Arguments { get; set; }
+        public string WorkingDirectory { get; set; }
+        public string IconLocation { get; set; }
+    }
+
+    public static void Save(string path, string target, string arguments, string directory, string iconPath) {
+        if (arguments == null || arguments.Length >= INFOTIPSIZE)
+            throw new ArgumentException("Shortcut arguments exceed the INFOTIPSIZE buffer.");
+        object instance = new ShellLink();
+        try {
+            IShellLinkW link = (IShellLinkW)instance;
+            link.SetPath(target);
+            link.SetArguments(arguments);
+            link.SetWorkingDirectory(directory);
+            link.SetIconLocation(iconPath, 0);
+            ((IPersistFile)instance).Save(path, true);
+        } finally {
+            Marshal.FinalReleaseComObject(instance);
+        }
+    }
+
+    public static ShortcutData Read(string path) {
+        object instance = new ShellLink();
+        try {
+            ((IPersistFile)instance).Load(path, 0);
+            IShellLinkW link = (IShellLinkW)instance;
+            StringBuilder target = new StringBuilder(PathBufferSize);
+            StringBuilder arguments = new StringBuilder(INFOTIPSIZE);
+            StringBuilder directory = new StringBuilder(PathBufferSize);
+            StringBuilder icon = new StringBuilder(PathBufferSize);
+            int iconIndex;
+            link.GetPath(target, target.Capacity, IntPtr.Zero, 4); // SLGP_RAWPATH
+            link.GetArguments(arguments, arguments.Capacity);
+            link.GetWorkingDirectory(directory, directory.Capacity);
+            link.GetIconLocation(icon, icon.Capacity, out iconIndex);
+            return new ShortcutData {
+                TargetPath = target.ToString(), Arguments = arguments.ToString(),
+                WorkingDirectory = directory.ToString(),
+                IconLocation = icon.ToString() + "," + iconIndex.ToString(System.Globalization.CultureInfo.InvariantCulture)
+            };
+        } finally {
+            Marshal.FinalReleaseComObject(instance);
+        }
+    }
+}
+'@ -ErrorAction Stop
+}
+
+function New-PhaseShortcutFailure {
+    param([System.Management.Automation.ErrorRecord]$ErrorRecord)
+    # Diagnostics are test-only and must never replace the phase result.
+    try {
+        $path = $env:CAMPAIGN_BOARD_ERROR_RECORD
+        if ($env:CAMPAIGN_BOARD_TEST -ceq '1' -and $path -and
+            [IO.Path]::IsPathRooted($path) -and $path -notmatch '\A[A-Za-z]:(?![\\/])' -and
+            !($env:OS -eq 'Windows_NT' -and $path -match '\A[\\/](?![\\/])')) {
+            $text = $ErrorRecord.Exception.ToString() + [Environment]::NewLine + $ErrorRecord.ScriptStackTrace
+            [IO.File]::WriteAllText($path, $text, (New-Object Text.UTF8Encoding $false))
+        }
+    } catch { }
+    return (New-PhaseResult 'fail' 'ENTRY_STATE')
+}
+
 function Invoke-PhaseShortcut {
     param([string]$Name = '')
     $newIconPath = $null
+    $iconBackup = $null
+    $iconBackupHash = $null
     $iconCommitted = $false
     try {
         $account = Resolve-PhaseName $Name
@@ -392,6 +500,8 @@ function Invoke-PhaseShortcut {
         if (!$resolved.Success) { return (New-PhaseResult 'fail' 'HOME_INVALID') }
         $userProfile = Get-PhaseShortcutProfile
         $command = Start-WslWindow -User $account.Name -Home $resolved.Home -Script 'launch.sh' -WorkingDirectory $userProfile -Describe
+        # Leave room for NUL in the INFOTIPSIZE (1024 character) buffer.
+        if ($command.CommandLine.Length -ge 1024) { throw 'Shortcut arguments exceed the INFOTIPSIZE buffer.' }
         $desktop = [Environment]::GetFolderPath('Desktop')
         if ($env:CAMPAIGN_BOARD_TEST -ceq '1' -and $env:CAMPAIGN_BOARD_SHORTCUT_DESKTOP) { $desktop = $env:CAMPAIGN_BOARD_SHORTCUT_DESKTOP }
         $state = Get-EntryRoot
@@ -426,8 +536,20 @@ function Invoke-PhaseShortcut {
                         # Recheck ownership immediately before replacing only our file.
                         $iconHash = $null
                         if (Test-PhaseOwnedFile $iconPath $record.IconPath $record.IconSha256) {
-                            [IO.File]::Replace($iconTemp, $iconPath, [NullString]::Value)
-                            $newIconPath = $iconPath; $iconHash = $copiedHash
+                            $iconBackup = Join-Path $state ('.board-' + [Guid]::NewGuid().ToString('N') + '.bak')
+                            $iconBackupHash = $record.IconSha256
+                            try {
+                                [IO.File]::Replace($iconTemp, $iconPath, $iconBackup)
+                                $newIconPath = $iconPath; $iconHash = $copiedHash
+                            } catch {
+                                # Replace may have moved the original before failing.
+                                try {
+                                    if (!(Test-Path -LiteralPath $iconPath) -and (Test-PhaseOwnedFile $iconBackup $iconBackup $iconBackupHash)) {
+                                        [IO.File]::Move($iconBackup, $iconPath)
+                                    }
+                                } catch { }
+                                if (Test-PhaseOwnedFile $iconPath $record.IconPath $record.IconSha256) { $iconHash = $record.IconSha256 }
+                            }
                         }
                     } else {
                         # Never overwrite a file that appeared after the existence check.
@@ -457,19 +579,9 @@ function Invoke-PhaseShortcut {
                     [IO.File]::WriteAllText($temp, $json, (New-Object Text.UTF8Encoding $false))
                     Write-AtomicUtf8 $env:CAMPAIGN_BOARD_SHORTCUT_RECORD $json
                 } else {
-                    $shell = New-Object -ComObject WScript.Shell
-                    $shortcut = $null
-                    try {
-                        $shortcut = $shell.CreateShortcut($temp)
-                        $shortcut.TargetPath = $command.File
-                        $shortcut.Arguments = $command.CommandLine
-                        $shortcut.WorkingDirectory = $userProfile
-                        $shortcut.IconLocation = $icon
-                        $shortcut.Save()
-                    } finally {
-                        if ($null -ne $shortcut) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shortcut) }
-                        [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell)
-                    }
+                    Initialize-PhaseShellLink
+                    $shellIconPath = if ($iconHash) { $iconPath } else { $command.File }
+                    [BoardInstallShellLinkV1]::Save($temp, $command.File, $command.CommandLine, $userProfile, $shellIconPath)
                 }
                 $shortcutHash = (Get-FileHash -LiteralPath $temp -Algorithm SHA256).Hash
                 if ($owned) {
@@ -488,16 +600,30 @@ function Invoke-PhaseShortcut {
             } catch {
                 if ($published) {
                     if (Test-PhaseOwnedFile $path $path $shortcutHash) { [IO.File]::Delete($path) }
-                    return (New-PhaseResult 'fail' 'ENTRY_STATE')
+                    return (New-PhaseShortcutFailure $_)
                 }
                 if ((Test-Path -LiteralPath $path) -and !($record -and (Test-PhaseOwnedFile $path $record.Path $record.Sha256))) { return (New-PhaseShortcutResult 'need-user' 'SHORTCUT_EXISTS' $folder) }
-                if ($owned -or $folder -ceq $userProfile) { return (New-PhaseResult 'fail' 'ENTRY_STATE') }
+                if ($owned -or $folder -ceq $userProfile) { return (New-PhaseShortcutFailure $_) }
             } finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
         }
-        return (New-PhaseResult 'fail' 'ENTRY_STATE')
-    } catch { return (New-PhaseResult 'fail' 'ENTRY_STATE') }
+        throw 'No shortcut destination is available.'
+    } catch { return (New-PhaseShortcutFailure $_) }
     finally {
-        if ($newIconPath -and !$iconCommitted -and (Test-PhaseOwnedFile $newIconPath $newIconPath $iconHash)) { [IO.File]::Delete($newIconPath) }
+        # Cleanup is best effort and must never replace the phase result.
+        try {
+            if ($newIconPath -and !$iconCommitted -and $iconBackup -and
+                (Test-PhaseOwnedFile $newIconPath $newIconPath $iconHash) -and
+                (Test-PhaseOwnedFile $iconBackup $iconBackup $iconBackupHash)) {
+                [IO.File]::Replace($iconBackup, $newIconPath, [NullString]::Value)
+            }
+        } catch { }
+        try {
+            if ($newIconPath -and !$iconCommitted -and !$iconBackup -and
+                (Test-PhaseOwnedFile $newIconPath $newIconPath $iconHash)) { [IO.File]::Delete($newIconPath) }
+        } catch { }
+        try {
+            if ($iconBackup -and (Test-PhaseOwnedFile $iconBackup $iconBackup $iconBackupHash)) { [IO.File]::Delete($iconBackup) }
+        } catch { }
     }
 }
 

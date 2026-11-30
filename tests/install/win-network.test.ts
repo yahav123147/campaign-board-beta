@@ -354,6 +354,18 @@ exit 0
 // stores or bypassing the Windows-only private-file protection in production.
 for (const shell of powershells.length ? powershells : ["unavailable"])
   describe.skipIf(!powershells.length)(`Network AKI classification (${shell})`, () => {
+    it.each([
+      ['$null', ''],
+      ['@{ RawData = [byte[]]@() }', ''],
+      ['@{ RawData = [byte[]]@(5, 0) }', 'BQA='],
+    ])("normalizes mock encoded parameters %s", async (parameters, expected) => {
+      const dir = await directory();
+      const script = `. '${root}/install/windows/lib/network.ps1'
+ConvertTo-NetworkParameters ([pscustomobject]@{ EncodedParameters = ${parameters} }) | ConvertTo-Json -Compress`;
+      const r = await run(shell, ['-NoProfile', '-NonInteractive', '-Command', script], dir, process.env);
+      expect(r.code, r.stderr).toBe(0);
+      expect(JSON.parse(r.stdout)).toBe(expected);
+    });
     it.each(akiCases)("classifies $name", async ({ list, built, sent, exported }) => {
       const f = await windowsFixture(list, shell);
       await f.observe([chain("a", built, true, true, false, sent), chain("b", built, true, true, false, sent)]);

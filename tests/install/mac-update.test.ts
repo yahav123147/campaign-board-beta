@@ -23,6 +23,11 @@ function run(worker = false) {
   const script = path.join(root, 'install/steps/update.sh');
   return spawnSync('/bin/bash', worker ? ['-c', 'source "$1/install/lib/protocol.sh"; source "$1/install/lib/install-state.sh"; cb_board_root=$1; cb_install_attempt_identity update "$2"; cb_run_attempt update "$2" -- /bin/bash "$1/install/steps/update.sh"', 'test', root, attempt] : [script], { env, encoding: 'utf8', timeout: 60000 });
 }
+async function assertNoGateSurvivor(started: string, marker: string) {
+  const remaining = fs.statSync(started).mtimeMs + 3500 - Date.now();
+  if (remaining > 0) await new Promise(resolve => setTimeout(resolve, remaining));
+  expect(fs.existsSync(marker)).toBe(false);
+}
 type CommandResult = Pick<ReturnType<typeof run>, 'error' | 'status' | 'stdout' | 'stderr'>;
 function runAsync(): Promise<CommandResult> {
   // Keep Node's event loop free to reap the server after the updater sends TERM.
@@ -213,22 +218,31 @@ describe.skipIf(process.platform !== 'darwin')('Mac release update', () => {
     expect(read(saved)).toContain(`pending-sha: ${latest}\n`);
     expect(fs.existsSync(path.join(state, 'update.pending-pin'))).toBe(true);
   });
-  it.each([[1, false], [2, false], [1, true]] as const)('retries the S gate once after CLONE_FAILED (%s failures, timeout: %s)', (failures, timeout) => {
+  it.each([[1, false], [2, false], [1, true]] as const)('retries the S gate once after CLONE_FAILED (%s failures, timeout: %s)', async (failures, timeout) => {
     const trace = path.join(base, 's-gates');
     write(path.join(state, 'install-state.json'), '{invalid');
     if (timeout) env.CAMPAIGN_BOARD_VERIFY_SECONDS = '1';
     fakeGit(`if [[ "$*" == *"hash-object --no-filters --stdin-paths"* ]] && [ "$(/usr/bin/git -C ${quote(root)} rev-parse HEAD)" = ${quote(initial)} ]; then
   echo gate >> ${quote(trace)}
-  if [ "$(/usr/bin/wc -l < ${quote(trace)})" -le ${failures} ]; then ${timeout ? '/bin/sleep 3;' : ''} exit 2; fi
+  if [ "$(/usr/bin/wc -l < ${quote(trace)})" -le ${failures} ]; then ${timeout ? '/usr/bin/touch ' + quote(trace + '.started') + '; /bin/sleep 3; /usr/bin/touch ' + quote(trace + '.survived') + ';' : ''} exit 2; fi
 fi
 exec /usr/bin/git "$@"`);
     result(run(), failures === 1 ? 'UPDATE_CHECKOUT_FAILED' : 'UPDATE_ROLLBACK_INCOMPLETE', 20);
     expect(read(trace).trim().split('\n')).toHaveLength(2);
+    if (timeout) await assertNoGateSurvivor(trace + '.started', trace + '.survived');
     expect(git('rev-parse', 'HEAD')).toBe(initial);
     const saved = read(path.join(state, 'INSTALL-WITH-CLAUDE.md'));
     expect(saved).toContain(`sha: ${initial}\n`);
     expect(saved.includes(`pending-sha: ${latest}\n`)).toBe(failures === 2);
     expect(fs.existsSync(path.join(state, 'update.pending-pin'))).toBe(failures === 2);
+  });
+  it('detects a survivor left by incomplete gate cancellation', async () => {
+    const started = path.join(base, 'survivor.started'), marker = path.join(base, 'survivor.marker');
+    write(started, '');
+    const survivor = spawn('/bin/bash', ['-c', '/bin/sleep 3; /usr/bin/touch "$1"', 'test', marker], { stdio: 'ignore' });
+    children.push(survivor);
+    await expect(assertNoGateSurvivor(started, marker)).rejects.toThrow();
+    expect(fs.existsSync(marker)).toBe(true);
   });
   it('does not retry a non-retryable S gate answer', () => {
     const trace = path.join(base, 's-gates');
