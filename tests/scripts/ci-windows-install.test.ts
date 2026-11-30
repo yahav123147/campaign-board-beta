@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   runInstallation, productCommand, parseProtocol, productEnvironment, assertProductEnvironment,
-  stageBootstrap, fakeCurlSource, redactTail, summaryRow, WSL_CONF,
+  stageBootstrap, parseBootstrapTokens, fakeCurlSource, redactTail, summaryRow, WSL_CONF,
   verifyWslConf, doctorWithoutLogin, PHASE_MINUTES, BOARD_MARKER,
   createActions, createCapture, probeBoard, diagnosticFiles,
   PRODUCT_STATUS_SCRIPT, stageProbeScript,
@@ -83,22 +83,32 @@ describe('Job A core, with no network or Windows processes', () => {
     expect(h.output.join('\n')).toContain('@@board step=bootstrap status=ok code=BOOT_OK');
   });
 
-  it('uses byte-exact documented PowerShell wrappers for every product phase', async () => {
+  it('uses byte-exact documented Bash-tool payloads for every product phase', async () => {
     const protocol = await fs.readFile('install/PROTOCOL.md', 'utf8');
-    const block = protocol.slice(protocol.indexOf('Use these exact invocations in the PowerShell tool.'))
-      .match(/```powershell\n([\s\S]*?)```/)![1].trim().split('\n');
+    const start = protocol.indexOf('Use these exact invocations in the Bash tool');
+    expect(start).toBeGreaterThanOrEqual(0);
+    const block = protocol.slice(start).match(/```bash\n([\s\S]*?)```/);
+    expect(block).not.toBeNull();
+    const lines = block![1].trim().split('\n');
+    expect(lines).toHaveLength(3);
+    const payloads = lines.slice(1).map(line => {
+      const match = /^powershell\.exe -NoProfile -ExecutionPolicy Bypass -Command '([^']*)'$/.exec(line);
+      expect(match).not.toBeNull();
+      return match![1];
+    });
     const h = harness(); await runInstallation(h.options);
     for (const call of h.calls) {
       const tail = call.step === 'source' ? `source ${repository} ${commit}`
         : call.step === 'shortcut' ? 'shortcut runner'
         : ['board', 'bootstrap'].includes(call.kind) || ['linux-name', 'network', 'ca'].includes(call.step)
           ? call.step : `${call.step} runner`;
-      const expected = call.kind === 'bootstrap' ? block[0]
-        : block[1].replace('enable-wsl', tail).replace('install/windows/board.ps1',
+      const expected = call.kind === 'bootstrap' ? payloads[0]
+        : payloads[1].replace('enable-wsl', tail).replace('install/windows/board.ps1',
           call.kind === 'phase' ? 'install/windows/phase-test.ps1' : 'install/windows/board.ps1');
       expect(call.command).toBe(expected);
       expect(call.executable).toBe('powershell.exe');
-      expect(call.args).toEqual(['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', expected + '; exit $LASTEXITCODE']);
+      expect(call.args).toEqual(['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', expected]);
+      expect(call.verbatim).not.toBe(true);
     }
     expect(() => productCommand('board', 'source', [repository + "';bad", commit])).toThrow();
   });
@@ -202,15 +212,25 @@ it('substitutes exactly the three bootstrap pins and nothing else', async () => 
   expect(() => stageBootstrap(template.replace('__BOARD_COMMIT__', ''), pins)).toThrow();
 });
 
+it.each(["'--unknown'", "'--retry', '1024'", '$dynamic', "'-q', '-q'"])(
+  'refuses unknown or malformed bootstrap tokens: %s', async replacement => {
+    const template = await fs.readFile('install/windows/bootstrap.ps1', 'utf8');
+    expect(() => parseBootstrapTokens(template.replace("'-q'", replacement))).toThrow('CI_BOOTSTRAP_TOKENS');
+    expect(() => parseBootstrapTokens('')).toThrow('CI_BOOTSTRAP_TOKENS');
+    expect(() => parseBootstrapTokens(template + template)).toThrow('CI_BOOTSTRAP_TOKENS');
+  },
+);
+
 it('fake curl copies only the pinned zip to a new relative -o name and refuses other input', async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'job-a-test-')); temporaryRoots.push(root);
   const zip = path.join(root, 'source.zip'), script = path.join(root, 'curl.mjs');
   const url = `https://github.com/${repository}/releases/download/ci-job-a/board.zip`;
-  await fs.writeFile(zip, 'zip bytes'); await fs.writeFile(script, fakeCurlSource(zip, url));
-  const flags = ['-q', '-fsSL', '--proto', '=https', '--proto-redir', '=https', '--max-filesize', '268435456', '--ssl-revoke-best-effort', '--retry', '3'];
+  const flags = parseBootstrapTokens(await fs.readFile('install/windows/bootstrap.ps1', 'utf8'));
+  await fs.writeFile(zip, 'zip bytes'); await fs.writeFile(script, fakeCurlSource(zip, url, flags));
   await exec(process.execPath, [script, ...flags, '-o', 'board-' + 'a'.repeat(32) + '.zip.part', url], { cwd: root });
   expect(await fs.readFile(path.join(root, 'board-' + 'a'.repeat(32) + '.zip.part'), 'utf8')).toBe('zip bytes');
   for (const args of [[...flags, '-o', 'board-' + 'b'.repeat(32) + '.zip.part', url + 'bad'],
+    [...flags.slice(1), '-o', 'board-' + 'b'.repeat(32) + '.zip.part', url],
     [...flags, '-o', 'board-' + 'a'.repeat(32) + '.zip.part', url], [...flags, '-o', '../escape.zip', url],
     [...flags, '-o', path.join(root, 'absolute.zip'), url], [...flags, '-o', 'source.zip', url], ['--version'], [...flags, '-o', 'x', url, 'extra']]) {
     await expect(exec(process.execPath, [script, ...args], { cwd: root })).rejects.toThrow();

@@ -8,7 +8,6 @@ import { buildReleaseZip } from './package-client.mjs';
 
 const MINUTE = 60000;
 const PS_ARGS = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command'];
-const PS_PREFIX = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ';
 const CURRENT = "$current = Get-Content -LiteralPath (Join-Path $env:LOCALAPPDATA 'CampaignBoard/current.json') -Raw -Encoding UTF8 | ConvertFrom-Json; ";
 const RELEASE = "(Join-Path (Join-Path $env:LOCALAPPDATA 'CampaignBoard/releases') $current.commit)";
 export const BOARD_MARKER = '<html lang="he" dir="rtl">'; // app/layout.tsx root layout.
@@ -53,15 +52,16 @@ export function refusal(platform, env) {
 export function productCommand(kind, step, args = []) {
   ensure(['bootstrap', 'board', 'phase'].includes(kind) && Object.hasOwn(EXPECTED, step), 'CI_COMMAND_INVALID');
   for (const arg of args) ensure(full(/^[A-Za-z0-9_./-]+$/, arg) && !arg.includes('..'), 'CI_ARGUMENT_INVALID');
-  const body = kind === 'bootstrap'
-    ? "$ErrorActionPreference='Stop'; & (Join-Path $env:LOCALAPPDATA 'CampaignBoard/bootstrap.ps1'); exit $LASTEXITCODE"
-    : `$ErrorActionPreference='Stop'; ${CURRENT}& (Join-Path ${RELEASE} 'install/windows/${kind === 'phase' ? 'phase-test' : 'board'}.ps1') ${[step, ...args].join(' ')}; exit $LASTEXITCODE`;
-  // Run the literal PowerShell-tool wrapper in a PowerShell 5.1 outer shell.
-  // The outer shell decodes doubled single quotes before invoking the inner one.
-  const command = PS_PREFIX + "'" + body.replaceAll("'", "''") + "'";
-  // The extra outer exit also preserves 10/20/30 across our hosting shell;
-  // PowerShell otherwise translates a failing native command to exit 1.
-  return { executable: 'powershell.exe', args: [...PS_ARGS, command + '; exit $LASTEXITCODE'], command, kind, step };
+  const prefix = '$ProgressPreference="SilentlyContinue"; $ErrorActionPreference="Stop"; ';
+  const command = prefix + (kind === 'bootstrap'
+    ? '& (Join-Path $env:LOCALAPPDATA "CampaignBoard/bootstrap.ps1"); exit $LASTEXITCODE'
+    : `${CURRENT.replaceAll("'", '"')}& (Join-Path ${RELEASE.replaceAll("'", '"')} "install/windows/${kind === 'phase' ? 'phase-test' : 'board'}.ps1") ${[step, ...args].join(' ')}; exit $LASTEXITCODE`);
+  // Pass the documented Bash -Command payload without its shell single quotes.
+  // createCapture leaves windowsVerbatimArguments false: libuv wraps this argv
+  // element in double quotes and escapes its inner quotes with backslashes.
+  // Windows argv decoding restores the literal quotes before PowerShell parses
+  // the script. Do not pre-escape them or add another PowerShell process.
+  return { executable: 'powershell.exe', args: [...PS_ARGS, command], command, kind, step };
 }
 export function productEnvironment(base, kind, bootstrap = {}) {
   const env = Object.fromEntries(Object.entries(base).filter(([key]) => !/^CAMPAIGN_BOARD_|^(?:WSL_UTF8|WSLENV)$/i.test(key)));
@@ -108,11 +108,33 @@ export function stageBootstrap(template, { url, sha256, commit }) {
   return template;
 }
 export const buildCiRelease = buildReleaseZip; // Same exported builder release-windows calls, unchanged bytes.
-export function fakeCurlSource(zip, url) {
+export function parseBootstrapTokens(template) {
+  const lines = template.split(/\r?\n/).filter(line => /^\s*\$tokens\s*=/.test(line));
+  ensure(lines.length === 1, 'CI_BOOTSTRAP_TOKENS');
+  const match = /^\s*\$tokens\s*=\s*@\(\$prefix\)\s*\+\s*@\(((?:'[^'\r\n]+'\s*,\s*)+)'-o'\s*,\s*\$PartName\s*,\s*\$BoardZipUrl\s*\)\s*$/.exec(lines[0]);
+  ensure(match, 'CI_BOOTSTRAP_TOKENS');
+  const tokens = [...match[1].matchAll(/'([^']+)'/g)].map(token => token[1]);
+  // Validate flag/value pairs, not just individual words, without fixing order.
+  const allowed = new Map([
+    ['-q', null], ['-fsSL', null], ['--proto', '=https'], ['--proto-redir', '=https'],
+    ['--max-filesize', '268435456'], ['--ssl-revoke-best-effort', null], ['--retry', '3'],
+    ['--speed-limit', '1024'], ['--speed-time', '60'],
+  ]);
+  const seen = new Set();
+  for (let i = 0; i < tokens.length; i++) {
+    const flag = tokens[i];
+    ensure(allowed.has(flag) && !seen.has(flag), 'CI_BOOTSTRAP_TOKENS');
+    seen.add(flag);
+    const value = allowed.get(flag);
+    if (value !== null) ensure(tokens[++i] === value, 'CI_BOOTSTRAP_TOKENS');
+  }
+  return tokens;
+}
+export function fakeCurlSource(zip, url, tokens) {
   // No network, config, arbitrary filenames, traversal, overwrite or alternate URL.
   return `import fs from 'node:fs';
 const args = process.argv.slice(2);
-const flags = ['-q','-fsSL','--proto','=https','--proto-redir','=https','--max-filesize','268435456','--ssl-revoke-best-effort','--retry','3','-o'];
+const flags = ${JSON.stringify([...tokens, '-o'])};
 if (args.length !== flags.length + 2 || !flags.every((v, i) => args[i] === v)
     || !/^board-[a-f0-9]{32}\\.zip\\.part$/.test(args[flags.length])
     || args[flags.length + 1] !== ${JSON.stringify(url)}) process.exit(2);
@@ -573,13 +595,14 @@ if ($link.TargetPath -ine (Join-Path ([Environment]::SystemDirectory) 'wsl.exe')
         const built = JSON.parse(await fs.readFile(path.join(directory, 'release.json'), 'utf8'));
         const url = `https://github.com/${context.repository}/releases/download/ci-job-a/board.zip`;
         const template = await fs.readFile(path.join(root, 'install/windows/bootstrap.ps1'), 'utf8');
+        const tokens = parseBootstrapTokens(template);
         await fs.mkdir(state, { recursive: true });
         await fs.writeFile(path.join(state, 'bootstrap.ps1'), stageBootstrap(template, { url, sha256: built.sha256, commit: context.commit }));
         // Bootstrap permits only ASCII curl tokens, including forward slashes.
         // GitHub's RUNNER_TEMP has no spaces; fail clearly if that ever changes.
         const curlPrefix = path.join(directory, 'fake-curl.mjs').replaceAll('\\', '/');
         ensure(/^[A-Za-z0-9._:/=@+,-]+$/.test(curlPrefix), 'CI_CURL_PREFIX_INVALID');
-        await fs.writeFile(curlPrefix, fakeCurlSource(built.zip, url));
+        await fs.writeFile(curlPrefix, fakeCurlSource(built.zip, url, tokens));
         const endpoints = await fs.readFile(path.join(root, 'install/endpoints.txt'), 'utf8');
         const hostCount = endpoints.split('\n').filter(line => /^[^#\s]+ (both|windows)$/.test(line)).length;
         return { curlPrefix, hostCount };
