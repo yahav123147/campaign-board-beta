@@ -2124,3 +2124,60 @@ commit, the credential-rights proof passes and the deploy keys are checked:
 The verifier checks the downloaded copy; it cannot download a private draft
 asset. No release-owner token is used or stored by these tools. Rehearse the
 Safari download and missing-file handling before the live ceremony.
+
+## Windows installation phases on CI (Job A)
+
+The dispatch-only `windows-install.yml` runs only on a public repository, on
+`windows-2025`. `scripts/ci-windows-install.mjs` refuses other platforms and
+non-GitHub-hosted execution. Preflight requires Ubuntu-24.04 to be absent;
+an existing registration stops the job with `CI_DISTRO_PREEXISTING`, and an
+unknown registration state stops it with `CI_PREFLIGHT_FAILED`. After
+successful enable-wsl, the driver verifies registration and records ownership
+in `RUNNER_TEMP/job-a/distro-registered` for cleanup.
+
+The driver builds the release ZIP at `GITHUB_SHA` and runs the real bootstrap
+through a local fake-curl copy. Before enable-wsl, it runs production
+`board.ps1 network` without TEST and requires `ok/NET_CLEAN`. After `distro`,
+it runs `phase-test.ps1 ca` and requires `skip/NET_CLEAN`, before provisioning
+or any Linux downloads. Job A assumes a clean network and does not exercise a
+filtered network. It then exercises the foreground Windows entry and
+phase-test bodies with PowerShell 5.1: real WSL and Ubuntu provisioning,
+public source clone, Linux tools including the official Claude installer,
+configuration, doctor and the real Desktop shortcut. The wsl.conf fixture is
+appended to the distro's shipped file, retaining its boot/systemd settings;
+the check compares original bytes plus fixture plus the board's user lines.
+Shortcut uses production `board.ps1 shortcut <name>`, without TEST.
+Part 1 proves the launch path up to the doctor gate. Part 2 adds a stand-in
+login so the page is fetched from Windows. Every product result is checked
+against the protocol and recorded in the job summary. Raw logs stay on the
+disposable runner and are not uploaded. The first red step prints a filtered
+tail of up to 40 lines per captured file belonging to that step; a step with
+no process prints no previous step's files. Launcher output stays private.
+
+This does not prove the real release download (windows-release-check and beta
+testers cover that), a buyer's UAC prompt, Windows 11 compatibility, Claude
+login, or the background worker. Nothing in Job A reads
+`CAMPAIGN_BOARD_CI_RUNNER`: check-windows is not run, and doctor's resource
+checks run unsoftened inside WSL. Only bootstrap gets the fake-curl hooks;
+phase-test gets only the TEST gate, and every product call keeps CI_RUNNER.
+The driver sets WSL_UTF8 and WSLENV only on its own raw wsl.exe calls, never
+on product calls or the shortcut launch. No login credential is supplied:
+claude-status must return `need-user/CLAUDE_LOGIN`. Doctor must append exactly
+one new doctor.log line after the run's baseline and report the existing
+`fail/DOCTOR_FAIL` result with only the missing OAuth check failing; stale,
+replaced or multiple new reports and other failures are red. Configure has
+a 34-minute outer bound, including the two-minute answers receive and the
+30-minute step plus margin.
+
+The runner uses the exact shortcut command in a background process instead
+of first-start's visible independent console. Part 1 requires the launcher
+to exit within five minutes at the doctor gate, with a six-minute outer
+capture bound, the exact release catalog message and no answer on ports
+4310..4319. Every launch-gate outcome emits the safe numeric evidence line
+`@@ci launch-gate exit=<int> doctor-text=<0|1> port-answered=<0|1>`; exit is -1
+when no integer exit code was captured, and flags record positive observations.
+Any other launch outcome is red; launcher stdout stays in a private file.
+`RESTART_REQUIRED` is also a red installation finding because this runner
+cannot restart. Cleanup terminates only Ubuntu registered by this job, as
+recorded in the job folder, and never unregisters it. The driver switches to
+`board.ps1 start/wait` when the Windows worker merges.

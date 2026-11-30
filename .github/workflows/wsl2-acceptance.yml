@@ -50,9 +50,30 @@ name: WSL2 acceptance (criterion 5, real agents)
 # Run twenty-three: a browser-open smoke proves stage 5.4's launch on its own, and
 # a design review still blocked after the feedback budget is approved as a
 # recorded reviewer decision (runs 35977713894 and 35995878939 stopped there).
+# Token jobs
+# Before the first token run, the owner must manually set repository Actions
+# logs and artifacts retention to 1 day. Set COUNCIL_ACCEPTANCE_OAUTH_TOKEN
+# from stdin and delete the secret after every stop. Revocation (plan v6 9.3):
+# sign account B out of all devices on claude.ai, then log it back in on the Mini.
+# Set the non-secret variable COUNCIL_ACCEPTANCE_TOKEN_EXPIRES_AT to its UTC
+# expiry before dispatch. The lifetime and environment guards must both pass.
+# Token job guards (install plan v6 9.3): the CLI is pinned to an exact
+# version (repository variable COUNCIL_ACCEPTANCE_CLAUDE_VERSION, fallback
+# 2.1.328, the version checked on 25.11 to know CLAUDE_CODE_SUBPROCESS_ENV_SCRUB);
+# `claude --version` is recorded before any token is supplied and agents keep
+# the auto-updater off, so the scrub check and the run use the same binary.
+# Raw evidence stays in runner storage and is never uploaded. Before the first
+# token run the owner sets log and artifact retention to 1 day; the secret is
+# set from stdin and deleted after every stop; on a suspected leak, sign the
+# token's account out of all devices on claude.ai and log it back in on the Mini.
 on:
   workflow_dispatch:
     inputs:
+      flow:
+        description: "Pipeline flow"
+        type: choice
+        options: [direct]
+        default: direct
       site_url:
         description: "Public website the harvest stage reads (https://...)"
         required: false
@@ -63,15 +84,14 @@ on:
         description: "One verified business fact for the throwaway profile"
         required: false
 
+concurrency: { group: token-jobs, cancel-in-progress: false }
+
 permissions:
   contents: read
 
-env:
-  # sudo strips the environment; these are handed through explicitly per step.
-  TESTER_KEEP: "CLAUDE_CODE_OAUTH_TOKEN,COUNCIL_ACCEPTANCE_CLIENT_NAME,COUNCIL_ACCEPTANCE_CLIENT_FACT,COUNCIL_ACCEPTANCE_SITE_URL,COUNCIL_TEST_LINUX_SANDBOX,WSL_INTEROP,WSL_DISTRO_NAME"
-
 jobs:
   wsl2-acceptance:
+    if: github.event.repository.private == true
     name: WSL2 full flow with real agents
     runs-on: windows-latest
     timeout-minutes: 300
@@ -79,6 +99,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Token lifetime before WSL setup
+        id: token_life
+        shell: pwsh
+        env:
+          COUNCIL_ACCEPTANCE_TOKEN_EXPIRES_AT: ${{ vars.COUNCIL_ACCEPTANCE_TOKEN_EXPIRES_AT }}
+        run: node scripts/ci-token-life.mjs 300
       - uses: Vampire/setup-wsl@d1da7f2c0322a5ee4f24975344f67fc0f5baf364 # v7.0.0
         with:
           distribution: Ubuntu-24.04
@@ -87,12 +113,14 @@ jobs:
       - name: Node 24, Claude Code CLI, and an ordinary user inside WSL
         shell: wsl-bash {0}
         env:
-          WSLENV: "GITHUB_WORKSPACE/p"
+          COUNCIL_ACCEPTANCE_CLAUDE_VERSION: ${{ vars.COUNCIL_ACCEPTANCE_CLAUDE_VERSION || '2.1.328' }}
+          WSLENV: "GITHUB_WORKSPACE/p:COUNCIL_ACCEPTANCE_CLAUDE_VERSION/u"
         run: |
           set -euo pipefail
           curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -E bash -
           sudo apt-get install -y nodejs
-          sudo npm install -g @anthropic-ai/claude-code
+          [[ "$COUNCIL_ACCEPTANCE_CLAUDE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          sudo npm install -g @anthropic-ai/claude-code@"$COUNCIL_ACCEPTANCE_CLAUDE_VERSION"
           node -v && npm -v && claude --version
           id tester >/dev/null 2>&1 || useradd -m -s /bin/bash tester
           echo "tester ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/tester && chmod 440 /etc/sudoers.d/tester
@@ -101,6 +129,8 @@ jobs:
           chmod a+rw /run/WSL/*_interop 2>/dev/null || true
           rm -rf /home/tester/council && cp -r "$GITHUB_WORKSPACE" /home/tester/council && chown -R tester:tester /home/tester/council
           mkdir -p /home/tester/evidence && chown tester:tester /home/tester/evidence
+          # The one-time product spawn check needs TypeScript before setup.sh.
+          sudo -u tester -H bash -c 'cd ~/council && npm ci'
           echo "== diagnostics as tester =="
           sudo -u tester -H --preserve-env=WSL_INTEROP,WSL_DISTRO_NAME bash -c '
             id
@@ -119,15 +149,17 @@ jobs:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.COUNCIL_ACCEPTANCE_OAUTH_TOKEN }}
           COUNCIL_ACCEPTANCE_CLIENT_NAME: ${{ inputs.client_name || vars.COUNCIL_ACCEPTANCE_CLIENT_NAME }}
           COUNCIL_ACCEPTANCE_CLIENT_FACT: ${{ inputs.client_fact || vars.COUNCIL_ACCEPTANCE_CLIENT_FACT }}
-          WSLENV: "CLAUDE_CODE_OAUTH_TOKEN/u:COUNCIL_ACCEPTANCE_CLIENT_NAME/u:COUNCIL_ACCEPTANCE_CLIENT_FACT/u:TESTER_KEEP/u"
+          WSLENV: "CLAUDE_CODE_OAUTH_TOKEN/u:COUNCIL_ACCEPTANCE_CLIENT_NAME/u:COUNCIL_ACCEPTANCE_CLIENT_FACT/u"
         run: |
           set -euo pipefail
-          sudo -u tester -H --preserve-env="$TESTER_KEEP" bash -euo pipefail -s <<'EOS'
+          export CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1
+          sudo -u tester -H --preserve-env=CLAUDE_CODE_SUBPROCESS_ENV_SCRUB,COUNCIL_ACCEPTANCE_FLOW,COUNCIL_ACCEPTANCE_TOKEN_EXPIRES_AT,CLAUDE_CODE_OAUTH_TOKEN,COUNCIL_ACCEPTANCE_CLIENT_NAME,COUNCIL_ACCEPTANCE_CLIENT_FACT,COUNCIL_ACCEPTANCE_SITE_URL,COUNCIL_TEST_LINUX_SANDBOX,WSL_INTEROP,WSL_DISTRO_NAME bash -euo pipefail -s <<'EOS'
             export PATH="/mnt/c/Windows/System32/WindowsPowerShell/v1.0:$PATH"
             cd ~/council
             # The plan's checklist: the acceptance switch is opened on the test
             # machine only, never committed. Landing builds need it on Linux.
             echo '{ "linuxLanding": true }' > config/platform-acceptance.json
+            node scripts/ci-token-env-check.mjs
             ./setup.sh --name "$COUNCIL_ACCEPTANCE_CLIENT_NAME" --fact "$COUNCIL_ACCEPTANCE_CLIENT_FACT" --pipeline direct --enable-landing --directory "$HOME/council-client"
             test -f .env.local
             # Express approves the routine gates (3, 5.3); the driver acts as the human on the rest.
@@ -146,10 +178,11 @@ jobs:
         shell: wsl-bash {0}
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.COUNCIL_ACCEPTANCE_OAUTH_TOKEN }}
-          WSLENV: "CLAUDE_CODE_OAUTH_TOKEN/u:TESTER_KEEP/u"
+          WSLENV: "CLAUDE_CODE_OAUTH_TOKEN/u"
         run: |
           set -uo pipefail
-          sudo -u tester -H --preserve-env="$TESTER_KEEP" bash -uo pipefail -s <<'EOS'
+          export CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1
+          sudo -u tester -H --preserve-env=CLAUDE_CODE_SUBPROCESS_ENV_SCRUB,COUNCIL_ACCEPTANCE_FLOW,COUNCIL_ACCEPTANCE_TOKEN_EXPIRES_AT,CLAUDE_CODE_OAUTH_TOKEN,COUNCIL_ACCEPTANCE_CLIENT_NAME,COUNCIL_ACCEPTANCE_CLIENT_FACT,COUNCIL_ACCEPTANCE_SITE_URL,COUNCIL_TEST_LINUX_SANDBOX,WSL_INTEROP,WSL_DISTRO_NAME bash -uo pipefail -s <<'EOS'
             export PATH="/mnt/c/Windows/System32/WindowsPowerShell/v1.0:$PATH"
             cd ~/council
             npm run doctor 2>&1 | tee ~/evidence/doctor.log || true
@@ -165,36 +198,37 @@ jobs:
         shell: wsl-bash {0}
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.COUNCIL_ACCEPTANCE_OAUTH_TOKEN }}
-          WSLENV: "CLAUDE_CODE_OAUTH_TOKEN/u:TESTER_KEEP/u"
+          WSLENV: "CLAUDE_CODE_OAUTH_TOKEN/u"
         run: |
           set -uo pipefail
+          export CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1
           echo "== as root (comparison only) =="
-          ( cd /home/tester/council && CLAUDE_CODE_OAUTH_TOKEN="$CLAUDE_CODE_OAUTH_TOKEN" node scripts/ci-agent-sandbox-smoke.mjs /tmp/council-smoke-root /home/tester/council-client/landing ) 2>&1 | tail -30 || true
+          ( cd /home/tester/council && CI_EVIDENCE_DIR=/home/tester/evidence node scripts/ci-agent-sandbox-smoke.mjs /tmp/council-smoke-root /home/tester/council-client/landing ) || true
           echo "== as tester (the one that counts) =="
-          sudo -u tester -H --preserve-env="$TESTER_KEEP" bash -uo pipefail -c 'cd ~/council && node scripts/ci-agent-sandbox-smoke.mjs "$HOME/council-smoke" "$HOME/council-client/landing"' 2>&1 | tee /home/tester/evidence/agent-sandbox-smoke.log
-          grep -q "AGENT SANDBOX: OK" /home/tester/evidence/agent-sandbox-smoke.log
+          sudo -u tester -H --preserve-env=CLAUDE_CODE_SUBPROCESS_ENV_SCRUB,COUNCIL_ACCEPTANCE_FLOW,COUNCIL_ACCEPTANCE_TOKEN_EXPIRES_AT,CLAUDE_CODE_OAUTH_TOKEN,COUNCIL_ACCEPTANCE_CLIENT_NAME,COUNCIL_ACCEPTANCE_CLIENT_FACT,COUNCIL_ACCEPTANCE_SITE_URL,COUNCIL_TEST_LINUX_SANDBOX,WSL_INTEROP,WSL_DISTRO_NAME bash -uo pipefail -c 'cd ~/council && CI_EVIDENCE_DIR="$HOME/evidence" node scripts/ci-agent-sandbox-smoke.mjs "$HOME/council-smoke" "$HOME/council-client/landing"'
 
       # The Windows browser launch, exactly as stage 5.4 performs it, proven in
       # a minute: the design critics may keep a page from ever reaching 5.4.
       - name: Browser open smoke (stage 5.4's launch from WSL2 to the Windows browser)
         shell: wsl-bash {0}
-        env:
-          WSLENV: "TESTER_KEEP/u"
         run: |
           set -uo pipefail
-          sudo -u tester -H --preserve-env="$TESTER_KEEP" bash -uo pipefail -c 'cd ~/council && node scripts/ci-browser-open-smoke.mjs "http://127.0.0.1:1/council-acceptance-smoke"' 2>&1 | tee /home/tester/evidence/browser-open-smoke.log
+          sudo -u tester -H --preserve-env=CLAUDE_CODE_SUBPROCESS_ENV_SCRUB,COUNCIL_ACCEPTANCE_FLOW,COUNCIL_ACCEPTANCE_TOKEN_EXPIRES_AT,CLAUDE_CODE_OAUTH_TOKEN,COUNCIL_ACCEPTANCE_CLIENT_NAME,COUNCIL_ACCEPTANCE_CLIENT_FACT,COUNCIL_ACCEPTANCE_SITE_URL,COUNCIL_TEST_LINUX_SANDBOX,WSL_INTEROP,WSL_DISTRO_NAME bash -uo pipefail -c 'cd ~/council && node scripts/ci-browser-open-smoke.mjs "http://127.0.0.1:1/council-acceptance-smoke"' 2>&1 | tee /home/tester/evidence/browser-open-smoke.log
           grep -q "BROWSER OPEN: OK" /home/tester/evidence/browser-open-smoke.log
 
       # One step: the board must outlive the driver, and a background process
       # does not reliably survive a wsl-bash step boundary.
-      - name: Full direct-pipeline run with real agents
+      - name: Full pipeline run with real agents
         shell: wsl-bash {0}
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.COUNCIL_ACCEPTANCE_OAUTH_TOKEN }}
+          COUNCIL_ACCEPTANCE_FLOW: ${{ inputs.flow || 'direct' }}
+          COUNCIL_ACCEPTANCE_TOKEN_EXPIRES_AT: ${{ vars.COUNCIL_ACCEPTANCE_TOKEN_EXPIRES_AT }}
           COUNCIL_ACCEPTANCE_SITE_URL: ${{ inputs.site_url || vars.COUNCIL_ACCEPTANCE_SITE_URL }}
-          WSLENV: "CLAUDE_CODE_OAUTH_TOKEN/u:COUNCIL_ACCEPTANCE_SITE_URL/u:TESTER_KEEP/u"
+          WSLENV: "CLAUDE_CODE_OAUTH_TOKEN/u:COUNCIL_ACCEPTANCE_SITE_URL/u:COUNCIL_ACCEPTANCE_FLOW/u:COUNCIL_ACCEPTANCE_TOKEN_EXPIRES_AT/u"
         run: |
           set -uo pipefail
+          export CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1
           # The script goes through a file, not stdin: with `bash -s <<EOF` the
           # background board inherited the heredoc and the trailing `exit`
           # was never read, so run 35759101651 reported success on a failed
@@ -214,7 +248,7 @@ jobs:
             npm run dev > ~/evidence/board.log 2>&1 </dev/null &
             BOARD=$!
             trap 'kill "$BOARD" 2>/dev/null; sleep 5; pkill -u tester -f "next dev" 2>/dev/null; true' EXIT
-            node scripts/ci-wsl2-acceptance.mjs </dev/null
+            node scripts/ci-wsl2-acceptance.mjs --flow "$COUNCIL_ACCEPTANCE_FLOW" </dev/null
             code=$?
             echo "== driver exit code: $code =="
             echo "== Windows side: did a browser start after Start-Process? =="
@@ -231,21 +265,21 @@ jobs:
             exit "$code"
           EOS
           chown tester:tester /home/tester/run-flow.sh
-          sudo -u tester -H --preserve-env="$TESTER_KEEP" bash /home/tester/run-flow.sh </dev/null
+          sudo -u tester -H --preserve-env=CLAUDE_CODE_SUBPROCESS_ENV_SCRUB,COUNCIL_ACCEPTANCE_FLOW,COUNCIL_ACCEPTANCE_TOKEN_EXPIRES_AT,CLAUDE_CODE_OAUTH_TOKEN,COUNCIL_ACCEPTANCE_CLIENT_NAME,COUNCIL_ACCEPTANCE_CLIENT_FACT,COUNCIL_ACCEPTANCE_SITE_URL,COUNCIL_TEST_LINUX_SANDBOX,WSL_INTEROP,WSL_DISTRO_NAME bash /home/tester/run-flow.sh </dev/null
           rc=$?
           echo "== flow step exit code: $rc =="
           exit "$rc"
 
       - name: Full test suite inside WSL2 (pristine copy, ordinary user, switch closed as shipped)
-        if: always()
+        if: always() && steps.token_life.outcome == 'success'
         shell: wsl-bash {0}
         env:
           COUNCIL_TEST_LINUX_SANDBOX: "1"
-          WSLENV: "GITHUB_WORKSPACE/p:COUNCIL_TEST_LINUX_SANDBOX:TESTER_KEEP/u"
+          WSLENV: "GITHUB_WORKSPACE/p:COUNCIL_TEST_LINUX_SANDBOX"
         run: |
           set -euo pipefail
           rm -rf /home/tester/council-tests && cp -r "$GITHUB_WORKSPACE" /home/tester/council-tests && chown -R tester:tester /home/tester/council-tests
-          sudo -u tester -H --preserve-env="$TESTER_KEEP" bash -euo pipefail -s <<'EOS'
+          sudo -u tester -H --preserve-env=CLAUDE_CODE_SUBPROCESS_ENV_SCRUB,COUNCIL_ACCEPTANCE_FLOW,COUNCIL_ACCEPTANCE_TOKEN_EXPIRES_AT,CLAUDE_CODE_OAUTH_TOKEN,COUNCIL_ACCEPTANCE_CLIENT_NAME,COUNCIL_ACCEPTANCE_CLIENT_FACT,COUNCIL_ACCEPTANCE_SITE_URL,COUNCIL_TEST_LINUX_SANDBOX,WSL_INTEROP,WSL_DISTRO_NAME bash -euo pipefail -s <<'EOS'
             cd ~/council-tests
             [ -x ~/.campaign-council-venv/bin/python3 ] || python3 -m venv ~/.campaign-council-venv
             ~/.campaign-council-venv/bin/python3 -m pip install --quiet -r requirements-image-core.txt
@@ -257,18 +291,4 @@ jobs:
             node scripts/ci-assert-sandbox-tests-ran.mjs < ~/evidence/python-tests.log
           EOS
 
-      - name: Collect evidence for upload
-        if: always()
-        shell: wsl-bash {0}
-        env:
-          WSLENV: "RUNNER_TEMP/p"
-        run: |
-          rm -rf "$RUNNER_TEMP/evidence" && mkdir -p "$RUNNER_TEMP/evidence"
-          cp -r /home/tester/evidence/. "$RUNNER_TEMP/evidence/" 2>/dev/null || true
-          ls -R "$RUNNER_TEMP/evidence" | head -100
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: always()
-        with:
-          name: wsl2-acceptance-evidence
-          path: ${{ runner.temp }}/evidence
-          if-no-files-found: warn
+      # Raw evidence remains in /home/tester/evidence on this runner only.

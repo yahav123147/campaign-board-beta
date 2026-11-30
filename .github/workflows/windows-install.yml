@@ -1,0 +1,53 @@
+name: Windows installation phases (Job A)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-install:
+    # Job A belongs on the free public beta repository, never the private one.
+    # Same public repository guard as mac-install.yml.
+    if: github.event.repository.private == false
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Install dependencies
+        shell: powershell
+        run: npm ci
+      - name: Run real Windows installation phases
+        shell: powershell
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
+          CAMPAIGN_BOARD_CI_RUNNER: "1"
+        # Bootstrap uses the real release ZIP with only a local fake-curl copy.
+        # Real downloading is proven by windows-release-check and beta testers.
+        # No login token: doctor and the shortcut launch retain their real gates.
+        run: node scripts/ci-windows-install.mjs
+      - name: Stop board and publish summary
+        if: always()
+        shell: powershell
+        env:
+          CAMPAIGN_BOARD_CI_RUNNER: "1"
+        run: |
+          try {
+            node scripts/ci-windows-install.mjs --cleanup
+          } finally {
+            $summary = Join-Path $env:RUNNER_TEMP 'job-a/summary.md'
+            if (Test-Path -LiteralPath $summary) {
+              $text = Get-Content -LiteralPath $summary -Raw -Encoding UTF8
+              [IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, $text, (New-Object Text.UTF8Encoding $false))
+            }
+          }
+          # Cleanup is diagnostic only. The disposable runner keeps its distro.
+          exit 0

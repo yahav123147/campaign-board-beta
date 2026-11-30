@@ -1,0 +1,30 @@
+name: Token log cleanup
+
+on:
+  workflow_run:
+    workflows: ["WSL2 acceptance (criterion 5, real agents)"]
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  cleanup:
+    if: github.event.repository.private == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Delete completed token run logs
+        env:
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for delay in 30 60 120 0; do
+            if timeout 15s gh api -X DELETE "repos/$REPO/actions/runs/$RUN_ID/logs" >/dev/null 2>&1; then
+              exit 0
+            fi
+            if [ "$delay" -gt 0 ]; then sleep "$delay"; fi
+          done
+          echo "::warning::token run logs were not deleted; delete them by hand"
+          exit 1

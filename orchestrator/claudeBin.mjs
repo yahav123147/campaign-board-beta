@@ -9,13 +9,13 @@ const warnedValues = new Set();
  * @param {Record<string, string | undefined>} env
  * @returns {{ bin: string, reason?: string }}
  */
-export function resolveClaudeBinDetailed(env = process.env) {
+export function resolveClaudeBinDetailed(env = process.env, warn = console.warn) {
   const configured = env.CAMPAIGN_COUNCIL_CLAUDE_BIN;
   if (configured === undefined || configured.trim() === "") return { bin: "claude" };
   const fallback = (reason) => {
     if (!warnedValues.has(configured)) {
       warnedValues.add(configured);
-      console.warn(`Ignoring CAMPAIGN_COUNCIL_CLAUDE_BIN: ${reason}; falling back to claude.`);
+      warn(`Ignoring CAMPAIGN_COUNCIL_CLAUDE_BIN: ${reason}; falling back to claude.`);
     }
     return { bin: "claude", reason };
   };
@@ -40,6 +40,6 @@ export function resolveClaudeBinDetailed(env = process.env) {
 }
 
 /** @param {Record<string, string | undefined>} env */
-export function resolveClaudeBin(env = process.env) {
-  return resolveClaudeBinDetailed(env).bin;
+export function resolveClaudeBin(env = process.env, warn = console.warn) {
+  return resolveClaudeBinDetailed(env, warn).bin;
 }

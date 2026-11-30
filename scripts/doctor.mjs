@@ -1560,6 +1560,8 @@ export async function importTypeScriptModule(root, specifier) {
 
   /** @param {string} specifier */
   function moduleUrlFor(specifier) {
+    // Native modules retain their file URL and directory (spawnAgent's CLI resolver).
+    if (specifier.endsWith(".mjs")) return Promise.resolve(pathToFileURL(path.join(root, specifier)).href);
     let pending = urls.get(specifier);
     if (!pending) {
       pending = (async () => {
