@@ -252,6 +252,12 @@ it('uses clean real-boundary commands for root fixture, desktop verification and
   expect(verify).toContain("[Environment]::GetFolderPath('Desktop')");
   expect(verify).toContain('[BoardInstallShellLinkV1]::Read($record.Path)');
   expect(verify).toContain("[Environment]::SystemDirectory) 'wsl.exe'");
+  // Windows reports System32 vs system32 differently between the record and the
+  // shell link (real run 46458334850): paths compare case-insensitively, the
+  // arguments stay exact.
+  expect(verify).toContain('$link.TargetPath -ine $record.TargetPath');
+  expect(verify).toContain('$link.WorkingDirectory -ine $record.WorkingDirectory');
+  expect(verify).toContain('$link.Arguments -cne $record.Arguments');
   expect(calls.at(-1).args).toEqual(['--terminate', 'Ubuntu-24.04']);
 });
 
