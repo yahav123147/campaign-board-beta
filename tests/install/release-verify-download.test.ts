@@ -75,6 +75,9 @@ describe.skipIf(process.platform !== 'darwin')('MacBook release download verific
       await git(root, 'config', 'hook.probe.event', 'reference-transaction');
       await git(root, 'config', 'hook.probe.command', `touch '${marker}'`);
       await exec('/usr/bin/git', ['update-ref', 'refs/heads/probe-control', X], { cwd: root });
+      // Git without config-defined hooks (older Apple Git on CI runners) has nothing
+      // to run: skip only the positive control; the refusal below is still asserted.
+      if (!await fs.access(marker).then(() => true, () => false)) marker = undefined;
     }
     if (marker) { expect(await fs.readFile(marker, 'utf8')).toBe(''); await fs.unlink(marker); }
     const downloads = path.join(root, 'dist/downloads');
