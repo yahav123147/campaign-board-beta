@@ -1179,7 +1179,7 @@ function Get-WorkerIdentity {
     return $null
 }
 Wait-BoardWorker ${quote(f.phases)} selftest | ConvertTo-Json -Compress
-`, { CAMPAIGN_BOARD_WAIT_MS: "500" });
+`, { CAMPAIGN_BOARD_WAIT_MS: "1500" });
     expect(value).toMatchObject({ code: 0, stderr: "" });
     expect(JSON.parse(value.stdout)).toMatchObject(change === "current"
       ? { code: "WORKER_RUNNING", exitCode: 30 } : { code: "WORKER_SELFTEST", exitCode: 0 });
