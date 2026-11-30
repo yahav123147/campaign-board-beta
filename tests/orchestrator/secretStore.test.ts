@@ -195,6 +195,23 @@ describe("resolveWindowsPowerShell", () => {
     expect(resolveWindowsPowerShell({ PATH: "/home/u/.local/bin" }, probe([shim], { [shim]: "/usr/bin/pwsh" }))).toBeUndefined();
     expect(resolveWindowsPowerShell({ PATH: "" }, probe([]))).toBeUndefined();
   });
+  it("honors a validated explicit path even with a restricted PATH", () => {
+    const candidate = `/d${suffix}`;
+    expect(resolveWindowsPowerShell({ PATH: '/usr/bin:/bin', CAMPAIGN_BOARD_POWERSHELL_PATH: candidate }, probe([candidate, WSL_POWERSHELL_PATH]))).toBe(candidate);
+  });
+  it("accepts an executable explicit override with the Windows PowerShell suffix without a mount check", () => {
+    const candidate = `/home/user${suffix}`;
+    expect(resolveWindowsPowerShell({ PATH: '', CAMPAIGN_BOARD_POWERSHELL_PATH: candidate }, probe([candidate]))).toBe(candidate);
+  });
+  // Same rule as PATH entries (no mount-type check): only the location suffix decides.
+  it.each(['relative/Windows/System32/WindowsPowerShell/v1.0/powershell.exe', '/c/evil.exe', '/c/Windows/System32/WindowsPowerShell/v1.0/pwsh.exe'])('rejects an invalid explicit path %s', candidate => {
+    expect(resolveWindowsPowerShell({ PATH: '', CAMPAIGN_BOARD_POWERSHELL_PATH: candidate }, probe([candidate]))).toBeUndefined();
+  });
+  it("rejects a missing explicit executable and a symlink whose target is not Windows PowerShell", () => {
+    const candidate = `/d${suffix}`;
+    expect(resolveWindowsPowerShell({ PATH: '', CAMPAIGN_BOARD_POWERSHELL_PATH: candidate }, probe([]))).toBeUndefined();
+    expect(resolveWindowsPowerShell({ PATH: '', CAMPAIGN_BOARD_POWERSHELL_PATH: candidate }, probe([candidate, '/usr/bin/pwsh'], { [candidate]: '/usr/bin/pwsh' }))).toBeUndefined();
+  });
   it("is what the Windows backend commands spawn, with the default as the last resort", () => {
     // On a host without Windows interop nothing resolves, and the command
     // falls back to the default path so the failure is an ENOENT the reader

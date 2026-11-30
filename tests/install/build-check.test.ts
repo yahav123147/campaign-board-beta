@@ -117,11 +117,11 @@ describe("standalone check generator", () => {
     for (const match of native.matchAll(/\$result\.Code = '(NATIVE_UNAVAILABLE)'/g)) used.add(match[1]);
     const tools = await fs.readFile("install/lib/tools.sh", "utf8");
     for (const match of tools.matchAll(/cb_key=(install\.[a-z_]+\.[a-z_]+)/g)) used.add(match[1]);
-    const macSteps = (await Promise.all(["install/steps/platform.sh", "install/steps/clt.sh", "install/mac/claude.sh", "install/mac/finish.sh", "install/mac/launcher.template.sh", "install/lib/update.sh", "install/wsl/login-window.sh"]
+    const macSteps = (await Promise.all(["install/steps/platform.sh", "install/steps/clt.sh", "install/mac/claude.sh", "install/mac/finish.sh", "install/mac/launcher.template.sh", "install/lib/update.sh", "install/wsl/login-window.sh", "install/wsl/launch.sh"]
       .map(file => fs.readFile(file, "utf8")))).join("\n");
     for (const match of macSteps.matchAll(/cb_mac_result\s+(?:"[^"]*"|[a-z-]+)\s+(?:ok|skip|fail|need-user)\s+([A-Z][A-Z0-9_]+)/g)) used.add(`install.mac.${match[1]}`);
     for (const match of macSteps.matchAll(/cb_mac_message\s+([A-Z][A-Z0-9_]+)|cb_claude_code=([A-Z][A-Z0-9_]+)/g)) used.add(`install.mac.${match[1] ?? match[2]}`);
-    for (const match of macSteps.matchAll(/cb_(?:message|note)\s+((?:doctor|launcher|update)\.[a-z_]+)/g)) used.add(match[1]);
+    for (const match of macSteps.matchAll(/cb_(?:message|note)\s+((?:doctor|launcher|update)\.[a-z_]+(?:\.[a-z_]+)*)/g)) used.add(match[1]);
     for (const line of (await fs.readFile("install/endpoints.txt", "utf8")).split("\n")) {
       const [host, platform] = line.split(/\s+/);
       if (["both", "mac"].includes(platform)) used.add(`install.mac.site.${host}`);
@@ -129,7 +129,7 @@ describe("standalone check generator", () => {
     const windowsEntry = (await Promise.all(["bootstrap.ps1", "board.ps1", "elevated-wsl-install.ps1", "lib/entry.ps1", "lib/phases.ps1", "lib/network.ps1", "phase-test.ps1"]
       .map(file => fs.readFile(`install/windows/${file}`, "utf8")))).join("\n");
     for (const match of windowsEntry.matchAll(/'([A-Z][A-Z0-9_]+)'/g)) {
-      if (Object.hasOwn(messages, match[1])) used.add(match[1]);
+      if (Object.hasOwn(messages, match[1]) || Object.hasOwn(messages, `install.win.${match[1]}`)) used.add(match[1]);
     }
     const linuxAuth = await fs.readFile("install/lib/linux-auth.py", "utf8");
     for (const match of linuxAuth.matchAll(/"(CLAUDE_[A-Z_]+)"/g)) used.add(match[1]);
@@ -139,6 +139,8 @@ describe("standalone check generator", () => {
     for (const key of Object.keys(messages).filter(key => key.startsWith("install.win."))) {
       expect(used.has(key.slice("install.win.".length))).toBe(true);
       used.add(key);
+      // Windows-only codes have no unprefixed catalog entry.
+      if (!Object.hasOwn(messages, key.slice("install.win.".length))) used.delete(key.slice("install.win.".length));
     }
     const ops = (await Promise.all(["install/mac/ops.sh", "board.sh", "install/mac/launcher.template.sh"]
       .map(file => fs.readFile(file, "utf8")))).join("\n");

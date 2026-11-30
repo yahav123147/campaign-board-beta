@@ -39,6 +39,8 @@ const REQUIRED_ARCHIVE_FILES = Object.freeze([
   "install/wsl/net-probe.sh",
   "install/windows/phase-test.ps1",
   "install/wsl/clone.sh",
+  "install/wsl/launch.sh",
+  "install/wsl/open-browser.mjs",
   "install/wsl/login-window.sh",
   "install/steps/claude-status.sh",
   "install/lib/linux-auth.py",

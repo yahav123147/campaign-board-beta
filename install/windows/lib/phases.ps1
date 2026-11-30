@@ -357,3 +357,162 @@ function Invoke-PhaseLoginWait {
     }
     return (New-PhaseResult 'need-user' 'CLAUDE_LOGIN_TIMEOUT')
 }
+
+function Get-PhaseShortcutProfile {
+    $userProfile = [Environment]::GetFolderPath('UserProfile')
+    if ($env:CAMPAIGN_BOARD_TEST -ceq '1' -and $env:CAMPAIGN_BOARD_SHORTCUT_PROFILE) { $userProfile = $env:CAMPAIGN_BOARD_SHORTCUT_PROFILE }
+    if (![IO.Path]::IsPathRooted($userProfile)) { throw 'ENTRY_STATE' }
+    return $userProfile
+}
+
+function Test-PhaseOwnedFile {
+    param([string]$Path, [string]$RecordedPath, [string]$Sha256)
+    if (!$Sha256 -or $RecordedPath -cne $Path) { return $false }
+    if (![IO.File]::Exists($Path) -or ((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+    return ((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ceq $Sha256)
+}
+
+function New-PhaseShortcutResult {
+    param([string]$Status, [string]$Code, [string]$Folder)
+    $result = New-PhaseResult $Status $Code
+    $result | Add-Member -NotePropertyName Folder -NotePropertyValue $Folder
+    return $result
+}
+
+function Invoke-PhaseShortcut {
+    param([string]$Name = '')
+    $newIconPath = $null
+    $iconCommitted = $false
+    try {
+        $account = Resolve-PhaseName $Name
+        if ($account.Result) { return $account.Result }
+        $ownership = Confirm-PhaseOwner $account.Name
+        if ($ownership.ExitCode -ne 0) { return $ownership }
+        $resolved = Resolve-WslHome -User $account.Name -TimeoutMs (Get-PhaseTimeout 120000)
+        if (!$resolved.Success) { return (New-PhaseResult 'fail' 'HOME_INVALID') }
+        $userProfile = Get-PhaseShortcutProfile
+        $command = Start-WslWindow -User $account.Name -Home $resolved.Home -Script 'launch.sh' -WorkingDirectory $userProfile -Describe
+        $desktop = [Environment]::GetFolderPath('Desktop')
+        if ($env:CAMPAIGN_BOARD_TEST -ceq '1' -and $env:CAMPAIGN_BOARD_SHORTCUT_DESKTOP) { $desktop = $env:CAMPAIGN_BOARD_SHORTCUT_DESKTOP }
+        $state = Get-EntryRoot
+        [void][IO.Directory]::CreateDirectory($state)
+        $recordPath = Join-Path $state 'shortcut.json'
+        $record = $null
+        try { $record = Read-EntryJson $recordPath } catch { }
+        $nameText = Get-BoardMessage 'SHORTCUT_NAME'
+        if (!$nameText -or $nameText.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0) { throw 'ENTRY_STATE' }
+        $folders = @($desktop, $userProfile)
+        # Reuse an owned fallback, even when its recorded command is outdated.
+        foreach ($folder in $folders) {
+            if (!$folder) { continue }
+            $path = Join-Path $folder ($nameText + '.lnk')
+            if ($record -and (Test-PhaseOwnedFile $path $record.Path $record.Sha256)) { $folders = @($folder); break }
+        }
+        $icon = $command.File + ',0'
+        $iconPath = Join-Path $state 'board.ico'
+        $iconHash = $null
+        $iconOwned = $record -and (Test-PhaseOwnedFile $iconPath $record.IconPath $record.IconSha256)
+        if ($iconOwned) { $iconHash = $record.IconSha256 }
+        if ($iconOwned -or !(Test-Path -LiteralPath $iconPath)) {
+            $release = Split-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) -Parent
+            $shippedIcon = Join-Path (Join-Path $release 'app') 'favicon.ico'
+            if ([IO.File]::Exists($shippedIcon) -and
+                (!$iconOwned -or (Get-FileHash -LiteralPath $shippedIcon -Algorithm SHA256).Hash -cne $iconHash)) {
+                $iconTemp = Join-Path $state ('.board-' + [Guid]::NewGuid().ToString('N') + '.ico')
+                try {
+                    [IO.File]::Copy($shippedIcon, $iconTemp, $false)
+                    $copiedHash = (Get-FileHash -LiteralPath $iconTemp -Algorithm SHA256).Hash
+                    if ($iconOwned) {
+                        # Recheck ownership immediately before replacing only our file.
+                        $iconHash = $null
+                        if (Test-PhaseOwnedFile $iconPath $record.IconPath $record.IconSha256) {
+                            [IO.File]::Replace($iconTemp, $iconPath, [NullString]::Value)
+                            $newIconPath = $iconPath; $iconHash = $copiedHash
+                        }
+                    } else {
+                        # Never overwrite a file that appeared after the existence check.
+                        try { [IO.File]::Move($iconTemp, $iconPath); $newIconPath = $iconPath; $iconHash = $copiedHash }
+                        catch { if (!(Test-Path -LiteralPath $iconPath)) { throw } }
+                    }
+                } finally { if ([IO.File]::Exists($iconTemp)) { [IO.File]::Delete($iconTemp) } }
+            }
+        }
+        if ($iconHash) { $icon = $iconPath + ',0' }
+        foreach ($folder in $folders) {
+            if (!$folder) { continue }
+            $path = Join-Path $folder ($nameText + '.lnk')
+            $owned = $record -and (Test-PhaseOwnedFile $path $record.Path $record.Sha256)
+            if ((Test-Path -LiteralPath $path) -and !$owned) { return (New-PhaseShortcutResult 'need-user' 'SHORTCUT_EXISTS' $folder) }
+            if ($owned -and $record.TargetPath -ceq $command.File -and $record.Arguments -ceq $command.CommandLine -and
+                $record.WorkingDirectory -ceq $userProfile -and $record.IconLocation -ceq $icon -and $record.IconSha256 -ceq $iconHash) {
+                $iconCommitted = $true
+                return (New-PhaseShortcutResult 'skip' 'SHORTCUT_PRESENT' $folder)
+            }
+            $temp = Join-Path $folder ('.board-' + [Guid]::NewGuid().ToString('N') + '.lnk')
+            $published = $false
+            try {
+                if ($env:CAMPAIGN_BOARD_TEST -ceq '1' -and $env:CAMPAIGN_BOARD_SHORTCUT_RECORD) {
+                    $shortcutData = @{ Path = $path; TargetPath = $command.File; Arguments = $command.CommandLine; WorkingDirectory = $userProfile; IconLocation = $icon }
+                    $json = $shortcutData | ConvertTo-Json -Depth 20
+                    [IO.File]::WriteAllText($temp, $json, (New-Object Text.UTF8Encoding $false))
+                    Write-AtomicUtf8 $env:CAMPAIGN_BOARD_SHORTCUT_RECORD $json
+                } else {
+                    $shell = New-Object -ComObject WScript.Shell
+                    $shortcut = $null
+                    try {
+                        $shortcut = $shell.CreateShortcut($temp)
+                        $shortcut.TargetPath = $command.File
+                        $shortcut.Arguments = $command.CommandLine
+                        $shortcut.WorkingDirectory = $userProfile
+                        $shortcut.IconLocation = $icon
+                        $shortcut.Save()
+                    } finally {
+                        if ($null -ne $shortcut) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shortcut) }
+                        [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell)
+                    }
+                }
+                $shortcutHash = (Get-FileHash -LiteralPath $temp -Algorithm SHA256).Hash
+                if ($owned) {
+                    # Recheck ownership immediately before replacing only our file.
+                    if (!(Test-PhaseOwnedFile $path $record.Path $record.Sha256)) { return (New-PhaseShortcutResult 'need-user' 'SHORTCUT_EXISTS' $folder) }
+                    [IO.File]::Replace($temp, $path, [NullString]::Value)
+                } else {
+                    [IO.File]::Move($temp, $path)
+                }
+                $published = $true
+                $saved = @{ Path = $path; TargetPath = $command.File; Arguments = $command.CommandLine; WorkingDirectory = $userProfile; Sha256 = $shortcutHash; IconLocation = $icon; IconPath = $iconPath; IconSha256 = $iconHash }
+                Write-AtomicUtf8 $recordPath ($saved | ConvertTo-Json -Depth 20)
+                $iconCommitted = $true
+                $code = if ($folder -ceq $desktop) { 'SHORTCUT_CREATED' } else { 'SHORTCUT_HOME' }
+                return (New-PhaseShortcutResult 'ok' $code $folder)
+            } catch {
+                if ($published) {
+                    if (Test-PhaseOwnedFile $path $path $shortcutHash) { [IO.File]::Delete($path) }
+                    return (New-PhaseResult 'fail' 'ENTRY_STATE')
+                }
+                if ((Test-Path -LiteralPath $path) -and !($record -and (Test-PhaseOwnedFile $path $record.Path $record.Sha256))) { return (New-PhaseShortcutResult 'need-user' 'SHORTCUT_EXISTS' $folder) }
+                if ($owned -or $folder -ceq $userProfile) { return (New-PhaseResult 'fail' 'ENTRY_STATE') }
+            } finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
+        }
+        return (New-PhaseResult 'fail' 'ENTRY_STATE')
+    } catch { return (New-PhaseResult 'fail' 'ENTRY_STATE') }
+    finally {
+        if ($newIconPath -and !$iconCommitted -and (Test-PhaseOwnedFile $newIconPath $newIconPath $iconHash)) { [IO.File]::Delete($newIconPath) }
+    }
+}
+
+function Invoke-PhaseFirstStart {
+    param([string]$Name = '')
+    try {
+        $account = Resolve-PhaseName $Name
+        if ($account.Result) { return $account.Result }
+        $ownership = Confirm-PhaseOwner $account.Name
+        if ($ownership.ExitCode -ne 0) { return $ownership }
+        $resolved = Resolve-WslHome -User $account.Name -TimeoutMs (Get-PhaseTimeout 120000)
+        if (!$resolved.Success) { return (New-PhaseResult 'fail' 'HOME_INVALID') }
+        $ready = Invoke-Wsl -User $account.Name -Home $resolved.Home -Arguments @('/usr/bin/bash', '--norc', '-p', ($resolved.Home.TrimEnd('/') + '/campaign-board/install/wsl/launch.sh'), '--check-ready') -TimeoutMs (Get-PhaseTimeout 120000)
+        if ($ready.TimedOut -or $ready.Code -or $ready.ExitCode -ne 0) { return (New-PhaseResult 'need-user' 'FIRST_START_NOT_READY') }
+        Start-WslWindow -User $account.Name -Home $resolved.Home -Script 'launch.sh' -WorkingDirectory (Get-PhaseShortcutProfile)
+        return (New-PhaseResult 'ok' 'FIRST_START_OPENED')
+    } catch { return (New-PhaseResult 'fail' 'FIRST_START_FAILED') }
+}

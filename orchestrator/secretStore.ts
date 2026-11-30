@@ -156,7 +156,7 @@ const realProbe: WindowsPowerShellProbe = {
   runnable: (candidate) => {
     try {
       fs.accessSync(candidate, fs.constants.X_OK);
-      return true;
+      return fs.statSync(candidate).isFile();
     } catch {
       return false;
     }
@@ -169,22 +169,33 @@ const realProbe: WindowsPowerShellProbe = {
  * Windows interop is not found. The default automount puts it at
  * WSL_POWERSHELL_PATH. A distro with `automount.root = /` in /etc/wsl.conf
  * (drives under /c) or a Windows install off C: is found through PATH
- * instead, but only a candidate whose real path ends in
+ * instead. CAMPAIGN_BOARD_POWERSHELL_PATH retains a resolved location across
+ * a restricted server PATH. Every candidate's real path must end in
  * System32\WindowsPowerShell\v1.0\powershell.exe counts, so an arbitrary
  * powershell.exe shim earlier on PATH still cannot receive the service name.
  */
-export function resolveWindowsPowerShell(env: { readonly PATH?: string | undefined } = { PATH: process.env.PATH }, probe: WindowsPowerShellProbe = realProbe): string | undefined {
+export function resolveWindowsPowerShell(
+  env: { readonly PATH?: string | undefined; readonly CAMPAIGN_BOARD_POWERSHELL_PATH?: string | undefined } = { PATH: process.env.PATH, CAMPAIGN_BOARD_POWERSHELL_PATH: process.env.CAMPAIGN_BOARD_POWERSHELL_PATH },
+  probe: WindowsPowerShellProbe = realProbe,
+): string | undefined {
+  const validated = (candidate: string): string | undefined => {
+    if (!path.posix.isAbsolute(candidate) || /[\x00-\x1f\x7f]/.test(candidate)) return undefined;
+    try {
+      const real = probe.realpath(candidate);
+      if (path.posix.isAbsolute(real) && real.toLowerCase().endsWith(WINDOWS_POWERSHELL_SUFFIX) &&
+          probe.runnable(real)) return real;
+    } catch { /* Missing or inaccessible paths are not interop candidates. */ }
+    return undefined;
+  };
+  if (env.CAMPAIGN_BOARD_POWERSHELL_PATH) {
+    const explicit = validated(env.CAMPAIGN_BOARD_POWERSHELL_PATH);
+    if (explicit) return explicit;
+  }
+  // Unchanged default: the standard automount path is trusted as before.
   if (probe.runnable(WSL_POWERSHELL_PATH)) return WSL_POWERSHELL_PATH;
   for (const dir of (env.PATH ?? "").split(":").filter(Boolean)) {
-    const candidate = path.join(dir, "powershell.exe");
-    if (!probe.runnable(candidate)) continue;
-    let real: string;
-    try {
-      real = probe.realpath(candidate);
-    } catch {
-      continue;
-    }
-    if (real.toLowerCase().endsWith(WINDOWS_POWERSHELL_SUFFIX)) return real;
+    const candidate = validated(path.posix.join(dir, "powershell.exe"));
+    if (candidate) return candidate;
   }
   return undefined;
 }

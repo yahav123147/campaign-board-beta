@@ -984,16 +984,16 @@ Windows worker. Dot-source `lib/native.ps1` and `lib/entry.ps1` first. The bodie
 return exactly one object with `Status` (`ok`, `skip`, `fail`, or `need-user`),
 `Code`, `ExitCode` (0, 10, or 20), and `LastLine` (the validated terminal child
 line, or an empty string for locally produced results). They never print human
-messages, child output, or console settings. No worker or background launcher
-is added. Existing public commands and their `WORKER_PENDING` results remain
-unchanged, with the one new foreground `source` command described below.
+messages, child output, or console settings. No worker dispatcher is added. Existing worker commands and their
+`WORKER_PENDING` results remain unchanged. Foreground `source` is described
+below; `shortcut` and `first-start` are described in the Windows desktop section.
 
 `install/windows/phase-test.ps1 <phase> [name]` refuses without
 `CAMPAIGN_BOARD_TEST=1`. Supported phases are `linux-name`, `root-script`,
 `provision`, `clone`, `network`, `ca`, `net-probe`, `claude-login`,
-`login-wait`, and the eight Linux steps below. The optional name must
+`login-wait`, `shortcut`, `first-start`, and the eight Linux steps below. The optional name must
 match the validated saved account and is accepted only by provision, clone,
-the login bodies, and Linux steps. The driver emits the catalog message and exactly one
+the login and desktop bodies, and Linux steps. The driver emits the catalog message and exactly one
 `@@board step=<phase> status=<status> code=<CODE>` line, then exits with the
 body's exit code. It does not echo the child's raw output or its action step.
 
@@ -1895,3 +1895,113 @@ environment instead of opening a console. The test-only absolute
 `CAMPAIGN_BOARD_CLAUDE_CHECK` replaces only the offline structural check so
 macOS fixtures can run a shell stand-in for the Linux ELF; production ignores
 it. The real structural checker and its production rules are unchanged.
+
+## Windows desktop shortcut and first start
+
+`install/windows/board.ps1 shortcut [name]` and `first-start [name]` are
+foreground Windows commands. The same bodies are available through
+`phase-test.ps1` in test mode. They resolve the saved Linux account, confirm
+ownership, and resolve its home before constructing a command. They do not
+change Linux `board.sh run` semantics.
+
+`shortcut` uses `[Environment]::GetFolderPath('Desktop')`, including redirected
+OneDrive and localized folders. The Unicode name comes from
+`install.win.SHORTCUT_NAME`. WScript.Shell creates `<name>.lnk` under a temporary
+name, then a non-overwriting rename publishes it. Its target is
+`[Environment]::SystemDirectory\wsl.exe`; its arguments are individually quoted
+with `ConvertTo-WindowsArgument`:
+
+```
+-d Ubuntu-24.04 -u <name> --cd <home> --exec /usr/bin/bash --norc -p <home>/campaign-board/install/wsl/launch.sh
+```
+
+The working directory is the Windows user profile. Only the release's fixed
+`app/favicon.ico` is eligible for copying to
+`%LOCALAPPDATA%\CampaignBoard\board.ico`, using a temporary file and a
+non-overwriting move. An existing icon is reused only when its path and SHA-256
+match the ownership record. If the shipped icon changes, a temporary copy
+replaces the owned icon after an ownership recheck. Foreign or buyer-edited
+icons stay untouched and the shortcut uses wsl.exe's icon.
+`%LOCALAPPDATA%\CampaignBoard\shortcut.json` records `Path`,
+`TargetPath`, `Arguments`, `WorkingDirectory`, `Sha256`, `IconLocation`,
+`IconPath`, and `IconSha256`. An existing shortcut belongs to us only when its
+recorded path and hash match and it is not a reparse point. If the desired
+command or icon changed, a temporary shortcut replaces that owned file after
+an ownership recheck. Foreign or buyer-edited files return
+`need-user SHORTCUT_EXISTS` untouched. Shortcut and icon hashes are computed
+from their temporary files before publication. A failure to write the ownership
+record removes each published file only if it still matches its pre-publication
+hash and returns `fail ENTRY_STATE`. A refused Desktop write
+falls back to the profile root and returns `ok SHORTCUT_HOME`, with `Folder`
+substituted into the catalog line. Normal creation returns `ok SHORTCUT_CREATED`;
+an unchanged owned shortcut returns `skip SHORTCUT_PRESENT`. Both
+`SHORTCUT_PRESENT` and `SHORTCUT_EXISTS` include `Folder` for the catalog line,
+which names the shortcut and the folder.
+
+The future uninstall package must remove a shortcut only when `shortcut.json`
+matches its path, target, arguments, working directory, and current hash. Never
+remove a same-named foreign file or a shortcut changed by the buyer.
+
+`first-start` invokes the read-only `launch.sh --check-ready` probe through
+`Invoke-Wsl`. It requires a completed doctor entry in Linux `install-state.json`
+for the current board root and release. Missing or invalid readiness returns
+`need-user FIRST_START_NOT_READY`. `Start-WslWindow` builds the shortcut command
+in `-Describe` mode and launches that same command for first start, with the
+same profile working directory. It creates a visible independent console,
+without waiting or redirecting streams, so the running board is outside the
+installer tool call. Results are `ok FIRST_START_OPENED` or
+`fail FIRST_START_FAILED`.
+
+The Linux launcher refuses root before account-controlled reads, unsets
+`BASH_ENV` and `ENV`, takes the shared maintenance lock without creating state,
+requires an existing saved env file, loads CA settings through
+`cb_tools_linux_env`, and checks
+the saved CLI structurally through `cb_tools_linux_claude`. PATH contains only
+the pinned Linux Node directory, the saved CLI folder, `/usr/bin`, and `/bin`.
+A missing or non-executable pinned Node reports `launcher.failed`. Before the
+environment loader restricts PATH, the pinned Node invokes the application's
+`resolveWindowsPowerShell` and retains its result in
+`CAMPAIGN_BOARD_POWERSHELL_PATH`. The server and `open-browser.mjs` inherit this
+single supported override. If the early lookup fails, times out, or finds no
+executable, the override is unset and startup continues with the application's
+default lookup. For the override and PATH entries the resolver
+accepts only an absolute real path to an executable regular file ending in
+`Windows/System32/WindowsPowerShell/v1.0/powershell.exe` (the rule PATH entries
+already had; no mount-type check, so newer WSL drive mounts keep working). It
+tries the validated override, the default `/mnt/c` location (unchanged, trusted
+when executable), then inherited PATH;
+this supports alternate mount roots and Windows drives without widening the
+server PATH. Node injection variables are cleared for the early resolution.
+It shares `server.sh` / `ops.pl` maintenance and server locks, `starting.lock`,
+and `server.json` with the existing operations. Doctor runs with the selected
+PORT and a 90 second bound; the shared helper selects 4310 through 4319 and
+reads PREVIEW_PORT from `.env.local`. A live server is reused; a startup in
+progress is reported without starting a second server.
+
+The server runs `node_modules/.bin/next dev -H 127.0.0.1 --port $PORT`. A bounded
+120 second HTTP 200 wait uses `/usr/bin/curl`. `open-browser.mjs` imports the
+application's `windowsBrowserLaunch` through `importTypeScriptModule` and spawns
+its command. Before importing the helper, it accepts only the complete URL
+`http://127.0.0.1:4310` through `http://127.0.0.1:4319`, optionally followed by
+one slash. Failed browser opening prints a catalog line containing the URL.
+If a server is already open and browser opening fails, the URL remains visible
+through the exit-10 wait. Every already-starting result also uses exit 10.
+No keep-awake process is started. The window explains that closing it stops the
+board and that the computer must stay on and plugged in. Cleanup checks both
+PID and process start identity before killing its own server and removes only
+its matching record. Cleanup runs and descriptors 3, 4, 5 and 6 close before
+any wait for Enter, so a waiting failure holds no startup or maintenance lock.
+Failures wait for Enter for up to 600 seconds. A normal
+server exit or a console-close signal does not wait for Enter.
+
+Test-only hooks require `CAMPAIGN_BOARD_TEST=1`: `CAMPAIGN_BOARD_SHORTCUT_RECORD`
+records shortcut fields instead of using COM; `CAMPAIGN_BOARD_SHORTCUT_DESKTOP`
+and `CAMPAIGN_BOARD_SHORTCUT_PROFILE` select fixture folders. The existing
+`CAMPAIGN_BOARD_LOGIN_START_RECORD` records the visible command without launch.
+Linux fixtures must also pass `--test` as the first launcher argument. Neither
+the shortcut nor first-start passes that argument. Without it, the launcher
+unsets inherited `CAMPAIGN_BOARD_TEST` and every `CAMPAIGN_BOARD_*` test hook
+before reading state; the validated `CAMPAIGN_BOARD_POWERSHELL_PATH` production
+override is retained. Linux fixtures use the existing tool/environment hooks and
+`CAMPAIGN_BOARD_BROWSER` to record URL opening, with
+`CAMPAIGN_BOARD_HTTP_SECONDS` to shorten the HTTP bound.

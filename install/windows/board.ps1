@@ -8,8 +8,8 @@ $ErrorActionPreference = 'Stop'
 $phase = if ($args.Count -eq 1 -and $args[0] -cin @('status', 'enable-wsl', 'wait-enable-wsl', 'distro', 'network')) { $args[0] } else { 'board' }
 
 function Complete-Board {
-    param([string]$Status, [string]$Code, [int]$ExitCode, [string]$Attempt = '', [string]$Hosts = '')
-    Write-Output (Get-BoardMessage $Code @{ hosts = $Hosts })
+    param([string]$Status, [string]$Code, [int]$ExitCode, [string]$Attempt = '', [string]$Hosts = '', [string]$Folder = '')
+    Write-Output (Get-BoardMessage $Code @{ hosts = $Hosts; folder = $Folder })
     $line = "@@board step=$phase status=$Status code=$Code"
     if ($Attempt -cmatch '\A[0-9a-f]{32}\z') { $line += " attempt=$Attempt" }
     if ($Hosts) { $line += " hosts=$Hosts" }
@@ -22,6 +22,13 @@ if ($args.Count -gt 0 -and $args[0] -ceq 'source') {
     if ($args.Count -ne 3) { Complete-Board 'fail' 'USAGE' 20 }
     $result = Save-PhaseSource $args[1] $args[2]
     Complete-Board $result.Status $result.Code $result.ExitCode
+}
+
+if ($args.Count -in @(1, 2) -and $args[0] -cin @('shortcut', 'first-start')) {
+    $phase = $args[0]
+    $name = if ($args.Count -eq 2) { [string]$args[1] } else { '' }
+    $result = if ($phase -ceq 'shortcut') { Invoke-PhaseShortcut $name } else { Invoke-PhaseFirstStart $name }
+    Complete-Board $result.Status $result.Code $result.ExitCode -Folder ([string](Get-EntryOptionalField $result 'Folder'))
 }
 
 if ($args.Count -ne 1 -or $args[0] -cnotin @('status', 'enable-wsl', 'wait-enable-wsl', 'distro', 'network')) { Complete-Board 'fail' 'USAGE' 2 }

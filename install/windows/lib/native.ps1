@@ -540,7 +540,10 @@ function Invoke-Wsl {
 function Start-WslWindow {
     param(
         [Parameter(Mandatory = $true)][string]$User,
-        [Parameter(Mandatory = $true)][Alias('Home')][string]$LinuxHome
+        [Parameter(Mandatory = $true)][Alias('Home')][string]$LinuxHome,
+        [ValidateSet('login-window.sh', 'launch.sh')][string]$Script = 'login-window.sh',
+        [string]$WorkingDirectory = '',
+        [switch]$Describe
     )
     Test-WslUser $User
     if (!(Test-WslHome $LinuxHome)) { throw 'HOME_INVALID' }
@@ -549,9 +552,12 @@ function Start-WslWindow {
         $file = $env:CAMPAIGN_BOARD_WSL_EXE
         if ($env:CAMPAIGN_BOARD_WSL_PREFIX) { $prefix = @($env:CAMPAIGN_BOARD_WSL_PREFIX) }
     } else { $file = Join-Path ([Environment]::SystemDirectory) 'wsl.exe' }
-    $arguments = @($prefix) + @('-d', 'Ubuntu-24.04', '-u', $User, '--cd', $LinuxHome, '--exec', '/usr/bin/bash', '--norc', '-p', ($LinuxHome.TrimEnd('/') + '/campaign-board/install/wsl/login-window.sh'))
+    $arguments = @($prefix) + @('-d', 'Ubuntu-24.04', '-u', $User, '--cd', $LinuxHome, '--exec', '/usr/bin/bash', '--norc', '-p', ($LinuxHome.TrimEnd('/') + ('/campaign-board/install/wsl/' + $Script)))
     Test-NativeArguments $arguments
     $commandLine = ($arguments | ForEach-Object { ConvertTo-WindowsArgument $_ }) -join ' '
+    if ($Describe) {
+        return [pscustomobject]@{ File = $file; Arguments = $arguments; CommandLine = $commandLine; WorkingDirectory = $WorkingDirectory }
+    }
     # PS 5.1 has no Start-Process -Environment. Restore inherited variables
     # after synchronous process creation, including failed launches.
     $previousUtf8 = $env:WSL_UTF8; $previousWslEnv = $env:WSLENV
@@ -559,12 +565,14 @@ function Start-WslWindow {
         $env:WSL_UTF8 = '1'; $env:WSLENV = ''
         if ($env:CAMPAIGN_BOARD_TEST -ceq '1' -and $env:CAMPAIGN_BOARD_LOGIN_START_RECORD) {
             # Record precisely the launch that would occur, without a console.
-            @{ File = $file; Arguments = $arguments; Environment = @{ WSL_UTF8 = $env:WSL_UTF8; WSLENV = [string]$env:WSLENV } } |
+            @{ File = $file; Arguments = $arguments; CommandLine = $commandLine; WorkingDirectory = $WorkingDirectory; Environment = @{ WSL_UTF8 = $env:WSL_UTF8; WSLENV = [string]$env:WSLENV } } |
                 ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $env:CAMPAIGN_BOARD_LOGIN_START_RECORD -Encoding UTF8 -ErrorAction Stop
         } else {
             # Start-Process creates a visible console on Windows by default.
             # No -Wait and no redirected terminal streams.
-            $child = Start-Process -FilePath $file -ArgumentList $commandLine -PassThru -ErrorAction Stop
+            $options = @{ FilePath = $file; ArgumentList = $commandLine; PassThru = $true; ErrorAction = 'Stop' }
+            if ($WorkingDirectory) { $options.WorkingDirectory = $WorkingDirectory }
+            $child = Start-Process @options
             $child.Dispose()
         }
     } finally {
