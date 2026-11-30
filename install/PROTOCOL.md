@@ -2154,7 +2154,7 @@ against the protocol and recorded in the job summary. Raw logs stay on the
 disposable runner and are not uploaded. The first red step prints a filtered
 tail of up to 40 lines per captured file belonging to that step; a step with
 no process prints no previous step's files. Launcher output stays private.
-On a failed WSL install, Job A prints the recorded exit code, features and filtered output, and runs evidence probes including a `--web-download` attempt; the product's elevated command is unchanged.
+On a failed WSL install, Job A prints the recorded exit code, features and filtered output, and runs evidence probes: `--status` unquoted and quoted, the product's own launcher calling `--status`, the online list, a `--web-download` attempt and the list; the product's elevated command is unchanged.
 
 This does not prove the real release download (windows-release-check and beta
 testers cover that), a buyer's UAC prompt, Windows 11 compatibility, Claude

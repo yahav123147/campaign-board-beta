@@ -172,19 +172,32 @@ function evidenceTail(text, prefix, limit, home, emit) {
   }
 }
 
-async function wslEvidenceProbes({ runner, env, clock, emit, record }) {
-  const probes = [
+// Quoted-argument check: the product quotes every wsl.exe argument, and the
+// probes compare quoted and unquoted --status plus the product's own launcher.
+export const PRODUCT_STATUS_SCRIPT = "$ErrorActionPreference = 'Stop'; " +
+  ". (Join-Path (Get-Location) 'install/windows/lib/native.ps1'); " +
+  ". (Join-Path (Get-Location) 'install/windows/lib/entry.ps1'); " +
+  "$r = Invoke-NativeWslCommand -Arguments @('--status'); " +
+  "Write-Output ('product-exit=' + $r.ExitCode); Write-Output $r.Stdout; Write-Output $r.Stderr";
+export function evidenceProbes(root) {
+  return [
     // Quick probes get 2 minutes so the --web-download experiment fits the job.
-    ['wsl-status', ['--status'], 2],
-    ['wsl-online', ['--list', '--online'], 2],
-    ['wsl-web-download', ['--install', '-d', 'Ubuntu-24.04', '--no-launch', '--web-download'], 15],
-    ['wsl-list', ['-l', '-v'], 2],
+    { name: 'wsl-status', executable: 'wsl.exe', args: ['--status'], minutes: 2 },
+    { name: 'wsl-status-quoted', executable: 'wsl.exe', args: ['"--status"'], minutes: 2, verbatim: true },
+    { name: 'product-status', executable: 'powershell.exe', minutes: 2, cwd: root,
+      args: ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', PRODUCT_STATUS_SCRIPT] },
+    { name: 'wsl-online', executable: 'wsl.exe', args: ['--list', '--online'], minutes: 2 },
+    { name: 'wsl-web-download', executable: 'wsl.exe', args: ['--install', '-d', 'Ubuntu-24.04', '--no-launch', '--web-download'], minutes: 15 },
+    { name: 'wsl-list', executable: 'wsl.exe', args: ['-l', '-v'], minutes: 2 },
   ];
-  for (const [name, args, minutes] of probes) {
+}
+
+async function wslEvidenceProbes({ runner, env, clock, emit, record }) {
+  for (const { name, executable, args, minutes, verbatim, cwd } of evidenceProbes(process.cwd())) {
     const started = clock.now();
     let result;
     try {
-      result = await runner({ step: 'probe-' + name, executable: 'wsl.exe', args,
+      result = await runner({ step: 'probe-' + name, executable, args, verbatim: verbatim === true, cwd,
         timeoutMs: minutes * MINUTE, env: { ...productEnvironment(env, 'board'), WSL_UTF8: '1', WSLENV: '' } });
     } catch { result = { exitCode: -1, timedOut: false }; }
     const exitCode = Number.isInteger(result.exitCode) ? result.exitCode : -1;
@@ -328,7 +341,7 @@ export function createCapture(directory, baseEnv) {
       exitCode = await new Promise(resolve => {
         let done = false, timer;
         const child = spawn(spec.executable, spec.args, { env: spec.env ?? baseEnv, cwd: spec.cwd,
-          windowsHide: true, stdio: ['ignore', out.fd, err.fd] });
+          windowsHide: true, windowsVerbatimArguments: spec.verbatim === true, stdio: ['ignore', out.fd, err.fd] });
         const finish = code => { if (!done) { done = true; clearTimeout(timer); resolve(code); } };
         child.on('error', () => finish(-1));
         child.on('exit', code => finish(code ?? -1));
