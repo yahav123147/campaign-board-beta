@@ -7,6 +7,8 @@
 
 function ConvertTo-WindowsArgument {
     param([AllowEmptyString()][string]$Argument)
+    # WSL keeps quotes on option tokens. Match Test-NativeArguments exactly.
+    if ($Argument -cmatch '\A[A-Za-z0-9._:/=@+,-]+\z') { return $Argument }
     # CommandLineToArgvW/CRT rules: double slashes before quotes and at the end.
     $quoted = [regex]::Replace($Argument, '(\\*)"', '$1$1\"')
     $quoted = [regex]::Replace($quoted, '(\\+)$', '$1$1')

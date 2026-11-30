@@ -103,6 +103,7 @@ for (const shell of powershells.length ? powershells : ["unavailable"]) describe
     const launch = JSON.parse((await fs.readFile(record, "utf8")).replace(/^\uFEFF/, ""));
     expect(launch.File).toBe(process.execPath);
     expect(launch.Arguments).toEqual(["fake.cjs", "-d", "Ubuntu-24.04", "-u", "board", "--cd", "/home/board", "--exec", "/usr/bin/bash", "--norc", "-p", "/home/board/campaign-board/install/wsl/login-window.sh"]);
+    expect(launch.CommandLine).toBe(launch.Arguments.join(' '));
     expect(launch.Environment).toEqual({ WSL_UTF8: "1", WSLENV: "" });
   });
   it.skipIf(process.platform !== "win32")("launches one visible system WSL console in production and restores the environment", async () => {
@@ -133,7 +134,7 @@ $result = Invoke-PhaseClaudeLogin
     const record = JSON.parse(value.stdout);
     expect(record.Result.Code).toBe("CLAUDE_LOGIN_WINDOW"); expect(record.Starts).toHaveLength(1);
     expect(record.Starts[0]).toEqual({ File: path.join(record.SystemDirectory, "wsl.exe"),
-      Arguments: ['-d', 'Ubuntu-24.04', '-u', 'board', '--cd', '/home/board', '--exec', '/usr/bin/bash', '--norc', '-p', '/home/board/campaign-board/install/wsl/login-window.sh'].map(arg => `"${arg}"`).join(' '), Utf8: '1', WslEnv: '' });
+      Arguments: ['-d', 'Ubuntu-24.04', '-u', 'board', '--cd', '/home/board', '--exec', '/usr/bin/bash', '--norc', '-p', '/home/board/campaign-board/install/wsl/login-window.sh'].join(' '), Utf8: '1', WslEnv: '' });
     expect(record.Utf8).toBe('previous'); expect(record.WslEnv).toBe('previous-env');
   });
   it.each([["CLAUDE_READY", 0], ["CLAUDE_TIER_UNKNOWN", 0], ["CLAUDE_TIER", 20], ["CLAUDE_CLI_MISSING", 10], ["STEP_BUSY", 10]])("does not open a login window for %s", async (code, exit) => {

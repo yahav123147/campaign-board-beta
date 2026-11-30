@@ -221,7 +221,7 @@ for (const shell of powershells.length ? powershells : ['unavailable']) describe
   it("creates an exact Unicode shortcut, records ownership and skips its own", () => {
     expect(ps(invoke).Code, shortcutError()).toBe('SHORTCUT_CREATED');
     const saved = JSON.parse(read(env.CAMPAIGN_BOARD_SHORTCUT_RECORD!));
-    expect(saved.Arguments).toBe('"-d" "Ubuntu-24.04" "-u" "board" "--cd" "/home/board" "--exec" "/usr/bin/bash" "--norc" "-p" "/home/board/campaign-board/install/wsl/launch.sh"');
+    expect(saved.Arguments).toBe('-d Ubuntu-24.04 -u board --cd /home/board --exec /usr/bin/bash --norc -p /home/board/campaign-board/install/wsl/launch.sh');
     expect(saved.WorkingDirectory).toBe(env.CAMPAIGN_BOARD_SHORTCUT_PROFILE);
     expect(saved.IconLocation).toBe(saved.TargetPath + ',0');
     expect(saved.TargetPath).toMatch(/(?:^|[\\/])wsl\.exe$/);
@@ -383,6 +383,38 @@ ${invoke}`);
     const saved = JSON.parse(read(env.CAMPAIGN_BOARD_SHORTCUT_RECORD!));
     expect(saved.Path).toBe(old.Path); expect(saved.Arguments).toContain('/home/newboard');
     expect(ps("function Resolve-WslHome { return @{ Success = $true; Home = '/home/newboard' } }; " + invoke), shortcutError()).toMatchObject({ Code: 'SHORTCUT_PRESENT', Folder: env.CAMPAIGN_BOARD_SHORTCUT_DESKTOP });
+  });
+  it.each(['owned', 'modified', 'unrecorded'])("handles a legacy quoted shortcut that is %s", ownership => {
+    // Reproduce an earlier build through the real phase, including its file hash.
+    expect(ps(`function ConvertTo-WindowsArgument {
+  param([string]$Argument)
+  return ('"' + $Argument + '"')
+}
+${invoke}`).Code, shortcutError()).toBe('SHORTCUT_CREATED');
+    const recordPath = path.join(state, 'shortcut.json');
+    const oldRecord = read(recordPath);
+    const old = JSON.parse(oldRecord);
+    expect(old.Arguments).toContain('"-d" "Ubuntu-24.04"');
+    expect(old.Sha256.toLowerCase()).toBe(createHash('sha256').update(fs.readFileSync(old.Path)).digest('hex'));
+    if (ownership === 'modified') write(old.Path, 'buyer shortcut');
+    if (ownership === 'unrecorded') fs.rmSync(recordPath);
+    const before = fs.readFileSync(old.Path);
+    const result = ps(invoke);
+    if (ownership === 'owned') {
+      expect(result.Code, shortcutError()).toBe('SHORTCUT_CREATED');
+      const refreshed = JSON.parse(read(recordPath));
+      expect(refreshed.Path).toBe(old.Path);
+      expect(refreshed.Arguments).toBe(old.Arguments.replaceAll('"', ''));
+      expect(JSON.parse(read(old.Path)).Arguments).toBe(refreshed.Arguments);
+      expect(refreshed.Sha256).not.toBe(old.Sha256);
+      expect(refreshed.Sha256.toLowerCase()).toBe(createHash('sha256').update(fs.readFileSync(old.Path)).digest('hex'));
+      expect(ps(invoke).Code, shortcutError()).toBe('SHORTCUT_PRESENT');
+    } else {
+      expect(result).toMatchObject({ Status: 'need-user', Code: 'SHORTCUT_EXISTS' });
+      expect(fs.readFileSync(old.Path)).toEqual(before);
+      if (ownership === 'modified') expect(read(recordPath)).toBe(oldRecord);
+      else expect(fs.existsSync(recordPath)).toBe(false);
+    }
   });
   it("removes its published shortcut when recording ownership fails", () => {
     fs.mkdirSync(path.join(state, 'shortcut.json'));
