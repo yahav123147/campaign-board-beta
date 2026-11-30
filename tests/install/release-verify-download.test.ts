@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
-import { cleanup, git, GUIDE, snapshot, write, promisorSentinel, signatureSentinel, misplacedParent, hiddenTreeChange } from '../scripts/release-fixture';
+import { cleanup, supportsConfigHooks, git, GUIDE, snapshot, write, promisorSentinel, signatureSentinel, misplacedParent, hiddenTreeChange } from '../scripts/release-fixture';
 const exec = promisify(execFile);
 const script = path.resolve('scripts/release-verify-download.sh');
 const lines = {
@@ -75,9 +75,8 @@ describe.skipIf(process.platform !== 'darwin')('MacBook release download verific
       await git(root, 'config', 'hook.probe.event', 'reference-transaction');
       await git(root, 'config', 'hook.probe.command', `touch '${marker}'`);
       await exec('/usr/bin/git', ['update-ref', 'refs/heads/probe-control', X], { cwd: root });
-      // Git without config-defined hooks (older Apple Git on CI runners) has nothing
-      // to run: skip only the positive control; the refusal below is still asserted.
-      if (!await fs.access(marker).then(() => true, () => false)) marker = undefined;
+      // Skip only the positive control on Git without config-hook discovery.
+      if (!await supportsConfigHooks()) marker = undefined;
     }
     if (marker) { expect(await fs.readFile(marker, 'utf8')).toBe(''); await fs.unlink(marker); }
     const downloads = path.join(root, 'dist/downloads');

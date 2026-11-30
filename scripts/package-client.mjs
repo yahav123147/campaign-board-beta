@@ -1024,7 +1024,8 @@ export async function buildReleaseZip({ root, commit, destination }) {
     });
     await assertReleaseGitRepository(root, run);
     // check-attr interprets stdin paths relative to cwd, even with attr.tree.
-    root = (await run(["rev-parse", "--show-toplevel"])).stdout.trim();
+    root = (await run(["rev-parse", "--show-toplevel"])).stdout.replace(/\n$/, "");
+    if (!path.isAbsolute(root)) throw new Error("Invalid Git repository root.");
     const attributes = (await run(["rev-parse", "--git-path", "info/attributes"])).stdout.trim();
     try {
       if ((await fs.lstat(path.resolve(root, attributes))).size !== 0) throw new Error("Non-empty Git info/attributes.");

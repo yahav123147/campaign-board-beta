@@ -256,3 +256,23 @@ export async function hiddenTreeChange(root: string, revision: string, X: string
   child.child.stdin!.end(records.join('\n') + '\n');
   return git(root, 'commit-tree', (await child).stdout.trim(), '-p', X, '-m', 'hidden tree change');
 }
+
+// Probe discovery independently of execution, so a missing marker cannot hide a failure.
+export async function supportsConfigHooks() {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'board-hook-probe-'));
+  try {
+    await execFileAsync('/usr/bin/git', ['init', '-q'], { cwd: root });
+    try {
+      const { stdout } = await execFileAsync('/usr/bin/git', [
+        '-c', 'hook.probe.event=reference-transaction', '-c', 'hook.probe.command=true',
+        'hook', 'list', 'reference-transaction',
+      ], { cwd: root, env: { ...process.env, LC_ALL: 'C' } });
+      if (!stdout.split('\n').includes('probe')) throw new Error('Config hook discovery omitted probe.');
+      return true;
+    } catch (error) {
+      const failure = error as { code?: number; stderr?: string };
+      if (failure.code === 129 && /(?:unknown subcommand|usage: git hook run)/.test(failure.stderr ?? '')) return false;
+      throw error;
+    }
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+}

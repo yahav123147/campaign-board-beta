@@ -2077,6 +2077,11 @@ public beta branch release/<tag> whose head is Y. Its Ubuntu job checks
 GITHUB_SHA and records X, Y and ZIP_SHA256 in the summary. The dispatch ref
 must equal `release/` plus the printed TAG, else the job fails. These values
 are read from the environment.
+The workflow file must exist on the beta repository's default branch with Actions enabled
+(GitHub offers manual dispatch only then). Dispatch only on release/<tag>:
+any failed or cancelled windows-release-check run on Y blocks the verifier
+for that Y for good, so a new Y is needed. The MacBook verifier needs direct
+HTTPS access to api.github.com (it clears proxy variables).
 No push triggers it. Before the ceremony,
 make X and Y available on the public beta release branch so that this job can
 confirm Y without sign-in. The beta repository can differ from the release
@@ -2087,11 +2092,14 @@ commit, the credential-rights proof passes and the deploy keys are checked:
 
 1. Push Y and the immutable Windows lane tag using Touch ID on the owner's
    MacBook. The release tool itself does not perform this step.
-2. The owner signs in to the release-owner account in Safari, creates a draft
+2. Push X and Y to the public beta branch release/<tag>.
+3. On the public beta repository, start windows-release-check by manual dispatch
+   on branch release/<tag> (its head is Y) and wait until it succeeds.
+4. The owner signs in to the release-owner account in Safari, creates a draft
    release, and uploads board.zip.
-3. The owner downloads that same ZIP from the draft page in Safari into
+5. The owner downloads that same ZIP from the draft page in Safari into
    ~/Downloads. Safari's Open safe files after downloading must be off.
-4. Run `scripts/release-verify-download.sh <client checkout> <Y> <X> <ci owner/repo>`
+6. Run `scripts/release-verify-download.sh <client checkout> <Y> <X> <ci owner/repo>`
    on the MacBook. Y and X must be full lowercase 40-character commit hashes.
    X is the approved snapshot commit recorded by the coordinator. The verifier
    requires Y's embedded X and sole parent to equal that argument, and exactly
@@ -2107,7 +2115,7 @@ commit, the credential-rights proof passes and the deploy keys are checked:
    verdict. Only CAMPAIGN_BOARD_TEST=1 enables CAMPAIGN_BOARD_RELEASE_DOWNLOADS,
    CAMPAIGN_BOARD_RELEASE_API_FILE and CAMPAIGN_BOARD_RELEASE_API_RECORD fixture
    hooks; ordinary runs use ~/Downloads and the public API.
-5. Only after the successful Hebrew line and the owner's explicit yes does the
+7. Only after the successful Hebrew line and the owner's explicit yes does the
    owner press Publish release in Safari. On mismatch, do not publish and
    delete the draft. Sign out of Safari when the ceremony is complete.
 

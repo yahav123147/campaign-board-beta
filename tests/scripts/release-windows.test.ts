@@ -7,7 +7,7 @@ import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import { prepare, check, parseReleaseGuide } from '../../scripts/release-windows.mjs';
 import { buildReleaseZip } from '../../scripts/package-client.mjs';
-import { cleanup, git, GUIDE, snapshot, write, promisorSentinel, signatureSentinel, misplacedParent, hiddenTreeChange } from './release-fixture';
+import { cleanup, temporaryRoots, supportsConfigHooks, git, GUIDE, snapshot, write, promisorSentinel, signatureSentinel, misplacedParent, hiddenTreeChange } from './release-fixture';
 const exec = promisify(execFile);
 const options = { repo: 'example/client', tag: 'win-v1.2.3' };
 const sha = (data: Buffer) => createHash('sha256').update(data).digest('hex');
@@ -35,6 +35,37 @@ function zipFiles(bytes: Buffer) {
 }
 
 describe('Windows release', () => {
+  it.for(['prepare', 'buildReleaseZip'])('%s preserves a checkout name ending in a space', { timeout: 30000 }, async (operation, context) => {
+    const { root: sibling, X } = await snapshot();
+    const root = sibling + ' ';
+    temporaryRoots.push(root);
+    try { await fs.mkdir(root); }
+    catch (error) {
+      if (['EINVAL', 'ENOTSUP'].includes((error as NodeJS.ErrnoException).code ?? '')) context.skip();
+      throw error;
+    }
+    if ((await fs.stat(root)).ino === (await fs.stat(sibling)).ino) context.skip();
+    await fs.cp(sibling, root, { recursive: true });
+    // The sibling has the same objects but must never supply attributes or outputs.
+    await write(sibling, '.git/info/attributes', '* export-ignore\n');
+    const canonical = await fs.realpath(root);
+    expect(canonical.endsWith(' ')).toBe(true);
+    if (operation === 'prepare') {
+      const result = await prepare({ root, ...options });
+      expect(result.X).toBe(X);
+      expect(result.ZIP).toBe(path.join(canonical, 'dist/release', options.tag, 'board.zip'));
+      expect(await git(root, 'rev-parse', result.REF)).toBe(result.Y);
+      expect(await git(sibling, 'for-each-ref', 'refs/heads/release/')).toBe('');
+      expect(await check({ root, revision: result.Y })).toMatchObject({ RELEASE_CHECK: 'ok' });
+    } else {
+      const destination = path.join(root, 'direct.zip');
+      await buildReleaseZip({ root, commit: X, destination });
+      expect(zipFiles(await fs.readFile(destination)).get('README.md')!.bytes)
+        .toEqual(await fs.readFile(path.join(root, 'README.md')));
+    }
+    await expect(fs.access(path.join(sibling, 'dist'))).rejects.toThrow();
+  });
+
   it('prepares a guide-only child and checks a deterministic public snapshot ZIP', async () => {
     const { root, X } = await snapshot();
     const before = await temporaryFolders();
@@ -194,8 +225,10 @@ describe('Windows release', () => {
     await fs.appendFile(path.join(root, config), `\n[hook "probe"]\n event = reference-transaction\n command = touch '${marker}'\n`);
     if (source !== 'local') await git(root, 'config', source === 'include' ? 'include.path' : `includeIf.gitdir:${await fs.realpath(root)}/.git.path`, 'probe.config');
     await exec('/usr/bin/git', ['update-ref', 'refs/heads/probe-control', X], { cwd: root });
-    expect(await fs.readFile(marker, 'utf8')).toBe('');
-    await fs.unlink(marker);
+    if (await supportsConfigHooks()) {
+      expect(await fs.readFile(marker, 'utf8')).toBe('');
+      await fs.unlink(marker);
+    }
     const objects = await git(root, 'count-objects', '-v');
     await expect(prepare({ root, ...options, tag: 'win-v1.2.4' })).rejects.toThrow('Repository config defines Git hooks.');
     await expect(check({ root, revision: prepared.Y })).rejects.toThrow('Repository config defines Git hooks.');
@@ -276,7 +309,7 @@ describe('Windows release', () => {
       await git(root, 'config', `filter.probe.${kind}`, `touch dist/${kind}-marker; ${kind === 'process' ? 'exit 1' : 'cat'}`);
     }
     await git(root, 'config', 'core.fsmonitor', 'touch dist/fsmonitor-marker');
-    // Force a status implementation to inspect the filtered file.
+    // git status is the fsmonitor positive control.
     await write(root, 'README.md', 'dirty filter input');
     await exec('/usr/bin/git', ['status', '--porcelain'], { cwd: root }).catch(() => {});
     expect(await fs.readFile(path.join(root, 'dist/fsmonitor-marker'), 'utf8')).toBe('');
@@ -373,3 +406,24 @@ it('workflow requires the dispatch ref to be release/<printed tag>', async () =>
     expect(result === 0).toBe(success);
   }
 }, 30000);
+
+it('documents public beta dispatch before MacBook verification', async () => {
+  const protocol = (await fs.readFile('install/PROTOCOL.md', 'utf8')).split('## Windows release tool')[1];
+  const ceremony = protocol.split('Ceremony order')[1];
+  const push = ceremony.indexOf('Push X and Y to the public beta branch release/<tag>');
+  const dispatch = ceremony.indexOf('On the public beta repository, start windows-release-check by manual dispatch');
+  const verify = ceremony.indexOf('Run `scripts/release-verify-download.sh');
+  expect(push).toBeGreaterThanOrEqual(0);
+  expect(dispatch).toBeGreaterThan(push);
+  expect(verify).toBeGreaterThan(dispatch);
+  for (const text of [
+    'on branch release/<tag> (its head is Y) and wait until it succeeds.',
+    "default branch with Actions enabled",
+    'GitHub offers manual dispatch only then',
+    'Dispatch only on release/<tag>',
+    'any failed or cancelled windows-release-check run on Y blocks the verifier',
+    'for that Y for good, so a new Y is needed',
+    'direct HTTPS access to api.github.com',
+    'it clears proxy variables',
+  ]) expect(protocol.replace(/\s+/g, ' ')).toContain(text);
+});

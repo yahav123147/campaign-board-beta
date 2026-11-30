@@ -101,7 +101,8 @@ async function context(root, action) {
         return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
       } catch { fail(file === GUIDE ? 'Windows release guide is missing or invalid.' : 'Release bootstrap is missing or invalid.'); }
     };
-    root = (await git(['rev-parse', '--show-toplevel'])).toString().trim();
+    root = (await git(['rev-parse', '--show-toplevel'])).toString().replace(/\n$/, '');
+    requireValue(path.isAbsolute(root), 'Invalid Git repository root.');
     return await action({ root, git, read, temporary });
   } finally { await fs.rm(temporary, { recursive: true, force: true }); }
 }
