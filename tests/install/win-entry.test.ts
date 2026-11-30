@@ -6,6 +6,7 @@ import { execFile, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import { powershells } from "./shells";
+import { fileCommand } from "./file-command";
 import { crc32, writeClientZip } from "../../scripts/client-zip.mjs";
 import messages from "../../install/messages-he.json";
 
@@ -65,14 +66,7 @@ else { if (args.includes('--install')) process.stdout.write('x'.repeat(8000)); p
 }
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 async function run(shell: string, f: Fixture, script: string, args: string[] = [], extra = {}, strict = false) {
-  try {
-    const result = await exec(shell, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", `${strict ? 'Set-StrictMode -Version 2; ' : ''}[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('he-IL'); & (Join-Path $env:ENTRY_SCRIPT_DIR $env:ENTRY_SCRIPT_NAME) ${args.map(arg => arg === "-Attempt" ? arg : "'" + arg.replaceAll("'", "''") + "'").join(" ")}; exit $LASTEXITCODE`], { cwd: f.dir, env: { ...f.env, ENTRY_SCRIPT_DIR: path.dirname(script), ENTRY_SCRIPT_NAME: path.basename(script), ...extra }, timeout: 120000 });
-    return { ...result, code: 0 };
-  } catch (error) {
-    const result = error as { code: number; stdout: string; stderr: string };
-    if (typeof result.code !== "number") throw error;
-    return result;
-  }
+  return fileCommand(shell, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", `${strict ? 'Set-StrictMode -Version 2; ' : ''}[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('he-IL'); & (Join-Path $env:ENTRY_SCRIPT_DIR $env:ENTRY_SCRIPT_NAME) ${args.map(arg => arg === "-Attempt" ? arg : "'" + arg.replaceAll("'", "''") + "'").join(" ")}; exit $LASTEXITCODE`], { cwd: f.dir, env: { ...f.env, ENTRY_SCRIPT_DIR: path.dirname(script), ENTRY_SCRIPT_NAME: path.basename(script), ...extra }, timeout: 120000 });
 }
 function result(value: { code: number; stdout: string; stderr: string }, code: string, exit: number) {
   expect(value.stderr).toBe(""); expect(value.code, value.stdout).toBe(exit);
@@ -125,10 +119,26 @@ async function completion(f: Fixture, state: string, extra = {}) {
   const record = JSON.parse(await fs.readFile(filename, "utf8"));
   await fs.writeFile(filename, JSON.stringify({ ...record, state, ...extra })); return record;
 }
-afterEach(async () => { await Promise.all(temporary.splice(0).map(dir => fs.rm(dir, { recursive: true, force: true }))); });
+afterEach(async () => { await Promise.all(temporary.splice(0).map(dir => fs.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }))); });
 
 // Retain a visible skipped suite on hosts without either shell.
 for (const shell of powershells.length ? powershells : ["unavailable"]) describe.skipIf(!powershells.length)(`Windows entry (${shell})`, { timeout: 120000 }, () => {
+  it("reads empty registry fixture arrays under strict mode", async () => {
+    const f = await fixture();
+    await registry(f, []);
+    await fs.writeFile(path.join(f.env.CAMPAIGN_BOARD_REG_ROOT, "elevated.json"), "[]");
+    const script = path.join(f.dir, "empty-registry.ps1");
+    await fs.writeFile(script, `$ErrorActionPreference = 'Stop'
+. '${path.join(root, "lib/entry.ps1").replaceAll("'", "''")}'
+$distributions = @(Get-EntryDistributions)
+$null = @($distributions | Where-Object { $_.DistributionName -ceq 'Ubuntu-24.04' })
+@{ count = $distributions.Count; elevatedAbsent = ($null -eq (Get-EntryElevatedProcess 4242)) } | ConvertTo-Json -Compress
+exit 0
+`);
+    const value = await run(shell, f, script, [], {}, true);
+    expect(value).toMatchObject({ code: 0, stderr: "" });
+    expect(JSON.parse(value.stdout)).toEqual({ count: 0, elevatedAbsent: true });
+  });
   it("downloads a real release zip, handles a Unicode/spaced/apostrophe home and reuses a verified release", async () => {
     const f = await fixture(), script = await bootstrap(f);
     result(await run(shell, f, script), "BOOT_OK", 0);
@@ -147,6 +157,39 @@ for (const shell of powershells.length ? powershells : ["unavailable"]) describe
     await fs.writeFile(path.join(f.release, "hello.txt"), "broken");
     result(await run(shell, f, script), "BOOT_OK", 0);
     expect((await fs.readdir(path.join(f.state, "releases"))).some(name => name.startsWith(`${commit}.bad-`))).toBe(true);
+  });
+  it('resumes a verified release without ever creating a partial folder and republishes the same pointer and BOOT_OK lines', async () => {
+    const f = await fixture(), script = await bootstrap(f);
+    const first = await run(shell, f, script);
+    result(first, 'BOOT_OK', 0);
+    const pointer = await fs.readFile(path.join(f.state, 'current.json'), 'utf8');
+    const source = await fs.readFile(script, 'utf8');
+    const create = '[void][IO.Directory]::CreateDirectory($partial)';
+    expect(source).toContain(create);
+    // Fail even if a transient partial would have been removed before the run ends.
+    await fs.writeFile(script, source.replace(create, "throw 'unexpected extraction'; " + create));
+    await fs.unlink(path.join(f.state, 'current.json'));
+    const resumed = await run(shell, f, script);
+    result(resumed, 'BOOT_OK', 0);
+    expect(resumed.stdout).toBe(first.stdout);
+    expect(JSON.parse(await fs.readFile(path.join(f.state, 'current.json'), 'utf8'))).toEqual(JSON.parse(pointer));
+    expect(await fs.readdir(path.join(f.state, 'releases'))).toEqual([commit]);
+  });
+  it('extracts and replaces a verified release whose manifest differs from the pinned archive', async () => {
+    const f = await fixture(), script = await bootstrap(f);
+    result(await run(shell, f, script), 'BOOT_OK', 0);
+    const pointer = JSON.parse(await fs.readFile(path.join(f.state, 'current.json'), 'utf8'));
+    const manifest = path.join(f.release, 'MANIFEST.sha256');
+    await fs.writeFile(path.join(f.release, 'hello.txt'), 'older release\n');
+    const olderManifest = (await fs.readFile(manifest, 'utf8')).replace(hash('hello\n'), hash('older release\n'));
+    await fs.writeFile(manifest, olderManifest);
+    result(await run(shell, f, script), 'BOOT_OK', 0);
+    expect(await fs.readFile(path.join(f.release, 'hello.txt'), 'utf8')).toBe('hello\n');
+    expect(JSON.parse(await fs.readFile(path.join(f.state, 'current.json'), 'utf8'))).toEqual(pointer);
+    const backups = (await fs.readdir(path.join(f.state, 'releases'))).filter(name => name.startsWith(`${commit}.bad-`));
+    expect(backups).toHaveLength(1);
+    expect(await fs.readFile(path.join(f.state, 'releases', backups[0], 'MANIFEST.sha256'), 'utf8')).toBe(olderManifest);
+    expect((await fs.readdir(path.join(f.state, 'releases'))).filter(name => name.includes('.partial-'))).toEqual([]);
   });
   it.each(['RELEASE_ZIP_URL', '__BOARD_ZIP_URL__'])('reports an unfilled URL %s as unconfigured with the other pins filled', async placeholder => {
     const f = await fixture();
@@ -211,7 +254,7 @@ try { & (Join-Path $env:ENTRY_SCRIPT_DIR 'bootstrap.ps1'); exit $LASTEXITCODE } 
     result(await run(shell, f, script), 'BOOT_OK', 0);
     await expect(fs.stat(stale)).rejects.toThrow();
   });
-  it('cleans only old named parts and partial trees while preserving fresh and unrelated paths', async () => {
+  it('cleans only old partial download files', async () => {
     const f = await fixture(), script = await bootstrap(f);
     const oldPart = path.join(f.state, 'dl', 'board-' + 'c'.repeat(32) + '.zip.part');
     const freshPart = path.join(f.state, 'dl', 'board-' + 'd'.repeat(32) + '.zip.part');
@@ -222,23 +265,30 @@ try { & (Join-Path $env:ENTRY_SCRIPT_DIR 'bootstrap.ps1'); exit $LASTEXITCODE } 
     for (const tree of [oldTree, freshTree, unrelated]) { await fs.mkdir(tree, { recursive: true }); await fs.writeFile(path.join(tree, 'keep'), 'keep'); }
     for (const item of [oldPart, oldTree, unrelated]) await fs.utimes(item, 1, 1);
     result(await run(shell, f, script), 'BOOT_OK', 0);
-    for (const item of [oldPart, oldTree]) await expect(fs.stat(item)).rejects.toThrow();
-    for (const item of [freshPart, freshTree, unrelated]) expect(await fs.stat(item)).toBeDefined();
+    await expect(fs.stat(oldPart)).rejects.toThrow();
+    // Stale release folders are never deleted (a recursive delete can race a junction swap).
+    for (const item of [freshPart, freshTree, unrelated, oldTree]) expect(await fs.stat(item)).toBeDefined();
   });
-  it.skipIf(process.platform !== 'win32')('stale cleanup does not traverse a nested junction', async () => {
+  it.each(['directory', 'junction'])('stale download cleanup preserves a matching %s and buyer data', async kind => {
     const f = await fixture(), script = await bootstrap(f);
-    const tree = path.join(f.state, 'releases', commit + '.partial-' + 'e'.repeat(32));
+    const tree = path.join(f.state, 'dl', 'board-' + 'e'.repeat(32) + '.zip.part');
     const target = path.join(f.dir, 'buyer-data');
-    await fs.mkdir(tree, { recursive: true });
     await fs.mkdir(target);
     await fs.writeFile(path.join(target, 'keep'), 'buyer data');
-    await fs.symlink(target, path.join(tree, 'junction'), 'junction');
-    await fs.utimes(tree, 1, 1);
+    if (kind === 'directory') {
+      await fs.mkdir(path.join(tree, 'nested'), { recursive: true });
+      await fs.symlink(target, path.join(tree, 'nested/junction'), 'junction');
+      await fs.utimes(tree, 1, 1);
+    } else {
+      await fs.symlink(target, tree, 'junction');
+      await fs.lutimes(tree, 1, 1);
+    }
     result(await run(shell, f, script), 'BOOT_OK', 0);
     expect(await fs.readFile(path.join(target, 'keep'), 'utf8')).toBe('buyer data');
-    await expect(fs.stat(tree)).rejects.toThrow();
+    expect((await fs.stat(tree)).isDirectory()).toBe(true);
+    expect((await fs.lstat(kind === 'directory' ? path.join(tree, 'nested/junction') : tree)).isSymbolicLink()).toBe(true);
   });
-  it('removes its own failed download and partial tree while keeping another fresh run', async () => {
+  it('removes its own failed download but retains its failed partial folder and another fresh download', async () => {
     const f = await fixture(), script = await bootstrap(f);
     const original = await fs.readFile(script, 'utf8');
     const other = 'board-' + 'c'.repeat(32) + '.zip.part';
@@ -248,7 +298,10 @@ try { & (Join-Path $env:ENTRY_SCRIPT_DIR 'bootstrap.ps1'); exit $LASTEXITCODE } 
     expect((await fs.readdir(path.join(f.state, 'dl'))).filter(n => n.endsWith('.part'))).toEqual([other]);
     await fs.writeFile(script, original.replace('$outputStream.Write($buffer, 0, $count)', "throw 'extract failed'; $outputStream.Write($buffer, 0, $count)"));
     result(await run(shell, f, script), 'BOOT_ZIP', 20);
-    expect((await fs.readdir(path.join(f.state, 'releases'))).filter(n => n.includes('.partial-'))).toEqual([]);
+    const partials = (await fs.readdir(path.join(f.state, 'releases'))).filter(n => n.includes('.partial-'));
+    expect(partials).toHaveLength(1);
+    expect((await fs.stat(path.join(f.state, 'releases', partials[0]))).isDirectory()).toBe(true);
+    expect((await fs.readdir(path.join(f.state, 'dl'))).filter(n => n.endsWith('.part'))).toEqual([other]);
   });
   it.each(["IOException", "UnauthorizedAccessException"])("retries transient %s for both release moves", async exception => {
     const f = await fixture(), script = await bootstrap(f);
@@ -272,18 +325,26 @@ function Invoke-TestMove {
     result(await run(shell, f, script, [], { MOVE_TRACE: trace }), "BOOT_OK", 0);
     expect((await fs.readFile(trace, "utf8")).trim().split(/\r?\n/)).toEqual(["3", "3"]);
   });
-  it("publishes current.json even when reused-partial cleanup fails", async () => {
+  it("publishes current.json and retains a redundant partial when the release verifies only after extraction", async () => {
     const f = await fixture(), script = await bootstrap(f);
     result(await run(shell, f, script), "BOOT_OK", 0);
     await fs.rm(path.join(f.state, "current.json"));
-    const injection = `function Remove-Item {
-    [CmdletBinding()] param($LiteralPath, [switch]$Recurse, [switch]$Force)
-    Write-Error 'busy'
+    const injection = `$script:releaseChecks = 0
+function Test-BootManifest {
+    param([string]$Root)
+    if ([IO.Path]::GetFileName($Root) -ceq '${commit}') {
+        $script:releaseChecks++
+        if ($script:releaseChecks -eq 1) { return $false }
+    }
+    return (Test-ActualManifest $Root)
 }
 `;
-    await fs.writeFile(script, injection + await fs.readFile(script, "utf8"));
+    await fs.writeFile(script, injection + (await fs.readFile(script, "utf8")).replace('function Test-BootManifest {', 'function Test-ActualManifest {'));
     result(await run(shell, f, script), "BOOT_OK", 0);
     expect(JSON.parse(await fs.readFile(path.join(f.state, "current.json"), "utf8")).commit).toBe(commit);
+    const partials = (await fs.readdir(path.join(f.state, 'releases'))).filter(name => name.includes('.partial-'));
+    expect(partials).toHaveLength(1);
+    expect(await fs.readFile(path.join(f.state, 'releases', partials[0], 'hello.txt'), 'utf8')).toBe('hello\n');
   });
   it("publishes entry records through the retrying shared writer with ACL fallback", async () => {
     const f = await fixture();
@@ -314,13 +375,13 @@ exit 0
     if (mode === "extra") entries.push(["campaign-council/extra.txt", Buffer.from("extra")]);
     await fs.writeFile(path.join(f.state, "current.json"), "old pointer");
     result(await run(shell, f, await bootstrap(f, zip(entries))), "BOOT_MANIFEST", 20);
-    expect(await fs.readdir(path.join(f.state, "releases"))).toEqual([]);
+    expect(await fs.readdir(path.join(f.state, "releases"))).toEqual([expect.stringMatching(new RegExp(`^${commit}\\.partial-[0-9a-f]{32}$`))]);
     expect(await fs.readFile(path.join(f.state, "current.json"), "utf8")).toBe("old pointer");
   });
   it.each(["../x", "a/../../x", "C:x", "/x", "a\\b", "con.txt", "COM0.txt", "LPT0", "a:b", "aux/x", "x. ", "x."])("rejects unsafe ZIP name %s", async name => {
     const f = await fixture();
     result(await run(shell, f, await bootstrap(f, zip([[`campaign-council/${name}`, Buffer.from("bad")]]))), "BOOT_ZIP", 20);
-    expect(await fs.readdir(path.join(f.state, "releases"))).toEqual([]);
+    expect(await fs.readdir(path.join(f.state, "releases"))).toEqual([expect.stringMatching(new RegExp(`^${commit}\\.partial-[0-9a-f]{32}$`))]);
   });
   it("rejects placeholders, unsafe URLs and invalid local paths before downloading", async () => {
     const f = await fixture();
@@ -353,7 +414,7 @@ exit 0
     const data = zip(entries);
     if (mode === "link") data.writeUInt32LE((0o120777 << 16) >>> 0, data.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02])) + 38);
     result(await run(shell, f, await bootstrap(f, data)), "BOOT_ZIP", 20);
-    expect(await fs.readdir(path.join(f.state, "releases"))).toEqual([]);
+    expect(await fs.readdir(path.join(f.state, "releases"))).toEqual([expect.stringMatching(new RegExp(`^${commit}\\.partial-[0-9a-f]{32}$`))]);
     await expect(fs.stat(path.join(f.state, "current.json"))).rejects.toThrow();
   });
   it("rejects unknown phases and reports status without paths", async () => {
@@ -728,7 +789,7 @@ describe("Windows entry static contracts", () => {
     expect(entry).toContain("-AllowAclFallback");
     expect(bootstrap).toContain("catch [UnauthorizedAccessException]");
     expect(entry).toContain("catch [UnauthorizedAccessException]");
-    expect(bootstrap).toContain("Remove-Item -LiteralPath $partial -Recurse -Force -ErrorAction SilentlyContinue");
+    expect(bootstrap).not.toMatch(/-Recurse|Directory\]::Delete|\.Delete\(\$true\)|\brd\b|\brmdir\b|Remove-Item/i);
     expect(board).toMatch(/do \{\s*\$lock = Open-EntryLock \$phases\s*try \{[^]*?Read-EntryJson \$recordPath[^]*?finally \{ \$lock.Dispose\(\) \}/);
     // Liveness and the result must describe the same locked snapshot. Otherwise
     // completion between the read and process inspection can look like a crash.
@@ -745,12 +806,13 @@ describe("Windows entry static contracts", () => {
     const windows = source.split("## Windows entry")[1];
     const powershell = windows.match(/```powershell\n([^]*?)```/)![1].trim().split("\n");
     expect(powershell).toHaveLength(3);
+    for (const line of powershell) expect(line).toContain("-Command { $ProgressPreference='SilentlyContinue'; $ErrorActionPreference='Stop';");
     expect(powershell[0]).toContain("Join-Path $env:LOCALAPPDATA 'CampaignBoard'");
     expect(powershell[0]).toContain('[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false');
     expect(powershell[0]).not.toContain('$LASTEXITCODE');
     for (const line of powershell.slice(1)) {
       expect(line).not.toContain('"');
-      expect(line).toContain("-Command { $ErrorActionPreference='Stop';");
+      expect(line).toContain("-Command { $ProgressPreference='SilentlyContinue'; $ErrorActionPreference='Stop';");
       expect(line).toMatch(/; exit \$LASTEXITCODE \}$/);
     }
     expect(windows).toContain("without exactly one `@@board` line is a failure");

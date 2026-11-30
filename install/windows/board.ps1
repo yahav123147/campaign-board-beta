@@ -141,6 +141,7 @@ try {
             $attempt = [BitConverter]::ToString($bytes).Replace('-', '').ToLowerInvariant()
             # Fixed executable text: the only substituted token is validated random hex.
             $command = @'
+$ProgressPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'Stop'
 $local = $env:LOCALAPPDATA
 if ($env:CAMPAIGN_BOARD_TEST -eq '1' -and (Test-Path Env:CAMPAIGN_BOARD_LOCALAPPDATA)) { $local = $env:CAMPAIGN_BOARD_LOCALAPPDATA }

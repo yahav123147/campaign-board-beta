@@ -65,9 +65,10 @@ function Read-EntryText {
 
 function Read-EntryJson {
     param([string]$Path, $Stream = $null, $Clock = $null, [long]$DeadlineMs = [long]::MaxValue,
-        [ref]$ReadState, [switch]$ReservationHeld)
+        [ref]$ReadState, [switch]$ReservationHeld, [ref]$RawText)
     $state = 'UNAVAILABLE'
     $text = Read-EntryText -Path $Path -Stream $Stream -Clock $Clock -DeadlineMs $DeadlineMs -ReadState ([ref]$state) -ReservationHeld:$ReservationHeld
+    if ($RawText) { $RawText.Value = $text }
     if ($ReadState) { $ReadState.Value = $state }
     if ($Clock -and $Clock.ElapsedMilliseconds -ge $DeadlineMs) {
         if ($ReadState) { $ReadState.Value = 'UNAVAILABLE' }
@@ -108,7 +109,7 @@ function Invoke-NativeWslCommand {
 
 function Get-EntryDistributions {
     if ($env:CAMPAIGN_BOARD_TEST -eq '1' -and $env:CAMPAIGN_BOARD_REG_ROOT) {
-        return @(Read-EntryJson (Join-Path $env:CAMPAIGN_BOARD_REG_ROOT 'lxss.json'))
+        return @(Read-EntryJson (Join-Path $env:CAMPAIGN_BOARD_REG_ROOT 'lxss.json') | Where-Object { $null -ne $_ })
     }
     if (!(Test-Path -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss')) { return @() }
     return @(Get-ChildItem -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss' | Get-ItemProperty)
@@ -147,7 +148,7 @@ function Get-EntryElevatedProcess {
     param([int]$ElevatedPid)
     if ($ElevatedPid -le 0) { throw 'ENTRY_STATE' }
     if ($env:CAMPAIGN_BOARD_TEST -eq '1' -and $env:CAMPAIGN_BOARD_REG_ROOT) {
-        $processes = @(Read-EntryJson (Join-Path $env:CAMPAIGN_BOARD_REG_ROOT 'elevated.json'))
+        $processes = @(Read-EntryJson (Join-Path $env:CAMPAIGN_BOARD_REG_ROOT 'elevated.json') | Where-Object { $null -ne $_ })
         foreach ($process in $processes) {
             if (Get-EntryOptionalField $process 'queryError') { throw 'CIM_QUERY_FAILED' }
         }

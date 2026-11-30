@@ -1,3 +1,4 @@
+$ProgressPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib/native.ps1')
 . (Join-Path $PSScriptRoot 'lib/entry.ps1')
@@ -20,7 +21,7 @@ try {
         $lock = Open-WorkerLock $base
         if ($lock) { break }
         $marker = Read-EntryJson "$base.started.json"
-        if ($marker -and $marker.attempt -ceq (Get-WorkerCurrent $base) -and (Test-WorkerIdentity $marker -OwnerPath "$base.started.json") -ne $false) { exit 30 }
+        if ($marker -and (Get-WorkerOwnerFieldJson $marker 'attempt') -ceq (ConvertTo-Json -InputObject (Get-WorkerCurrent $base) -Compress -Depth 20) -and (Test-WorkerIdentity $marker -OwnerPath "$base.started.json") -ne $false) { exit 30 }
         if ($clock.ElapsedMilliseconds -ge 10000) { exit 30 }
         Start-Sleep -Milliseconds 50
     } while ($true)
@@ -28,7 +29,7 @@ try {
     $state = 'UNAVAILABLE'
     $previous = Read-WorkerOwner $lock -ReadState ([ref]$state)
     if ($state -eq 'UNAVAILABLE') { exit 30 }
-    if ($previous -and $previous.attempt -cne $attempt -and (Test-WorkerIdentity $previous -OwnerPath "$base.lock") -ne $false) { exit 30 }
+    if ($previous -and (Get-WorkerOwnerFieldJson $previous 'attempt') -cne (ConvertTo-Json -InputObject $attempt -Compress -Depth 20) -and (Test-WorkerIdentity $previous -OwnerPath "$base.lock") -ne $false) { exit 30 }
     $state = 'UNAVAILABLE'
     $record = Read-WorkerRecord $base -ReadState ([ref]$state) -ReservationHeld
     if ($state -in @('UNAVAILABLE', 'CORRUPT') -or ($state -eq 'RECORD' -and (Test-WorkerTerminal $record $attempt))) { exit 30 }

@@ -55,6 +55,24 @@ function Get-WorkerCurrent {
     return ''
 }
 
+function Get-WorkerClockTicks {
+    # Only used by the Linux test-mode identity path. Cache even a failed probe.
+    if (!(Get-Variable -Name WorkerClockTicks -Scope Script -ErrorAction SilentlyContinue)) {
+        $script:WorkerClockTicks = 100L
+        $exitCode = Get-Variable -Name LASTEXITCODE -Scope Global -ErrorAction SilentlyContinue
+        $savedExitCode = if ($exitCode) { $exitCode.Value } else { $null }
+        try {
+            $hz = 0L
+            $tickRate = & /usr/bin/getconf CLK_TCK 2>$null
+            if ($LASTEXITCODE -eq 0 -and [long]::TryParse([string]$tickRate, [ref]$hz) -and $hz -gt 0) { $script:WorkerClockTicks = $hz }
+        } catch {} finally {
+            if ($exitCode) { $global:LASTEXITCODE = $savedExitCode }
+            else { Remove-Variable -Name LASTEXITCODE -Scope Global -ErrorAction SilentlyContinue }
+        }
+    }
+    return $script:WorkerClockTicks
+}
+
 function Get-WorkerIdentity {
     param([int]$ProcessId, [int]$OperationTimeoutSec = 5)
     $unknown = @{ pid = $ProcessId; created = 'UNKNOWN' }
@@ -72,8 +90,21 @@ function Get-WorkerIdentity {
     $process = $null
     try {
         $process = [Diagnostics.Process]::GetProcessById($ProcessId)
+        if ($env:CAMPAIGN_BOARD_TEST -eq '1' -and $env:OS -ne 'Windows_NT' -and [IO.File]::Exists('/proc/stat')) {
+            # Linux StartTime derives boot time from a fresh uptime sample and
+            # jitters across processes. Kernel start ticks and btime are stable.
+            $stat = [IO.File]::ReadAllText("/proc/$ProcessId/stat")
+            $fields = $stat.Substring($stat.LastIndexOf(')') + 2).Trim() -split '\s+'
+            $boot = [regex]::Match([IO.File]::ReadAllText('/proc/stat'), '(?m)^btime ([0-9]+)$')
+            $hz = Get-WorkerClockTicks; $startTicks = 0L
+            if (!$boot.Success -or $fields.Count -lt 20 -or ![long]::TryParse($fields[19], [ref]$startTicks)) { return $unknown }
+            $ticks = 621355968000000000L + ([long]$boot.Groups[1].Value * 10000000L) + [long][Math]::Floor(([decimal]$startTicks * 10000000) / $hz)
+            return @{ pid = $ProcessId; created = [string]$ticks }
+        }
         return @{ pid = $ProcessId; created = [string]$process.StartTime.ToUniversalTime().Ticks }
-    } catch [UnauthorizedAccessException] { return $null }
+    } catch [IO.FileNotFoundException] { return $null }
+    catch [IO.DirectoryNotFoundException] { return $null }
+    catch [UnauthorizedAccessException] { return $null }
     catch [ComponentModel.Win32Exception] {
         if ($_.Exception.NativeErrorCode -eq 5) { return $null }
         return $unknown
@@ -136,12 +167,25 @@ function Open-WorkerLock {
 }
 
 function Read-WorkerOwner {
-    param($Lock, $Clock = $null, [long]$DeadlineMs = [long]::MaxValue, [ref]$ReadState)
+    param($Lock, $Clock = $null, [long]$DeadlineMs = [long]::MaxValue, [ref]$ReadState, [ref]$RawText)
     # The caller already holds FileShare.None. Torn/oversized metadata is stale.
     $state = 'UNAVAILABLE'
-    $record = Read-EntryJson -Stream $Lock -Clock $Clock -DeadlineMs $DeadlineMs -ReadState ([ref]$state)
+    $text = $null
+    $record = Read-EntryJson -Stream $Lock -Clock $Clock -DeadlineMs $DeadlineMs -ReadState ([ref]$state) -RawText ([ref]$text)
     if ($ReadState) { $ReadState.Value = $state }
+    if ($RawText) { $RawText.Value = $text }
     return $record
+}
+
+function Get-WorkerOwnerFieldJson {
+    param($Owner, [string]$Field, [string]$RawText)
+    # Structured identity fields are malformed. Compare their exact file
+    # snapshots instead of truncating them through depth-limited serialization.
+    $value = $null
+    if ($Owner -is [Collections.IDictionary]) { $value = $Owner[$Field] }
+    elseif ($null -ne $Owner -and $Owner.PSObject.Properties[$Field]) { $value = $Owner.PSObject.Properties[$Field].Value }
+    if ($null -ne $value -and $value -isnot [string] -and $value -isnot [ValueType]) { return ('raw:' + $RawText) }
+    return (ConvertTo-Json -InputObject $value -Compress -Depth 20 -WarningAction SilentlyContinue)
 }
 
 function Write-WorkerOwner {
@@ -281,6 +325,7 @@ function Get-WorkerEncodedCommand {
         environment = $settings; directory = (Get-WorkerDirectory); task = $TaskName; registeredUser = $RegisteredUser }
     $payload = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($config | ConvertTo-Json -Depth 20 -Compress)))
     $command = @'
+$ProgressPreference = 'SilentlyContinue'
 function Test-WorkerTaskOwner { OWNER_HELPER_TOKEN }
 $ErrorActionPreference = 'Stop'
 $result = 20
@@ -419,7 +464,7 @@ function Wait-WorkerMarker {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     do {
         $marker = Read-EntryJson "$Base.started.json"
-        if ($marker -and $marker.attempt -ceq $Attempt) { return $true }
+        if ($marker -and (Get-WorkerOwnerFieldJson $marker 'attempt') -ceq (ConvertTo-Json -InputObject $Attempt -Compress -Depth 20)) { return $true }
         Start-Sleep -Milliseconds ([Math]::Min(50, [Math]::Max(1, $budget - $clock.ElapsedMilliseconds)))
     } while ($clock.ElapsedMilliseconds -lt $budget)
     return $false
@@ -530,7 +575,7 @@ function Wait-BoardWorker {
     $deadline = if ($budget -gt 2000) { $budget - 2000 } else { $budget }
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $timing = @{ Clock = $clock; DeadlineMs = $deadline }
-    $unknownOnly = $true; $unknownAttempt = ''; $unknownOwner = $null
+    $unknownOnly = $true; $unknownAttempt = ''; $unknownOwner = $null; $unknownText = $null
     $waitToken = New-WorkerAttempt; $counterStarted = $false; $previousCount = 0; $previousAttempt = ''
     while ($clock.ElapsedMilliseconds -lt $deadline) {
         $entry = $null; $lock = $null; $observedUnknown = $false
@@ -564,8 +609,8 @@ function Wait-BoardWorker {
                 if ($recordState -eq 'RECORD' -and $attempt -and (Test-WorkerTerminal $record $attempt)) { return (ConvertTo-WorkerResult $record $Phase $attempt) }
                 $lock = Open-WorkerLock $base
                 if (!$lock -or $clock.ElapsedMilliseconds -ge $deadline) { break }
-                $ownerState = 'UNAVAILABLE'
-                $owner = Read-WorkerOwner $lock @timing -ReadState ([ref]$ownerState)
+                $ownerState = 'UNAVAILABLE'; $ownerText = $null
+                $owner = Read-WorkerOwner $lock @timing -ReadState ([ref]$ownerState) -RawText ([ref]$ownerText)
                 if ($ownerState -eq 'UNAVAILABLE' -or $clock.ElapsedMilliseconds -ge $deadline) { break }
                 # Workers must be able to take the phase lock during a slow CIM
                 # query. The entry reservation still prevents a competing start.
@@ -575,16 +620,17 @@ function Wait-BoardWorker {
                     $observedUnknown = $true
                     if ($unknownAttempt -and $unknownAttempt -cne $attempt) { $unknownOnly = $false }
                     if ($previousAttempt -cne $attempt) { $previousCount = 0 }
-                    $unknownAttempt = $attempt; $unknownOwner = $owner
+                    $unknownAttempt = $attempt; $unknownOwner = $owner; $unknownText = $ownerText
                 }
                 if ($clock.ElapsedMilliseconds -ge $deadline -or $alive -ne $false) { break }
                 $lock = Open-WorkerLock $base
                 if (!$lock -or $clock.ElapsedMilliseconds -ge $deadline) { break }
-                $latestOwner = Read-WorkerOwner $lock @timing -ReadState ([ref]$ownerState)
+                $latestText = $null
+                $latestOwner = Read-WorkerOwner $lock @timing -ReadState ([ref]$ownerState) -RawText ([ref]$latestText)
                 if ($ownerState -eq 'UNAVAILABLE' -or $clock.ElapsedMilliseconds -ge $deadline) { break }
                 $changed = $false
                 foreach ($field in @('pid', 'created', 'attempt')) {
-                    if ((Get-EntryOptionalField $latestOwner $field) -cne (Get-EntryOptionalField $owner $field)) { $changed = $true }
+                    if (![string]::Equals((Get-WorkerOwnerFieldJson $latestOwner $field $latestText), (Get-WorkerOwnerFieldJson $owner $field $ownerText), [StringComparison]::Ordinal)) { $changed = $true }
                 }
                 if ($changed) { break }
                 # Reconcile both files under both reservations after querying.
@@ -638,11 +684,11 @@ function Wait-BoardWorker {
                 if ($recordState -eq 'RECORD' -and (Test-WorkerTerminal $record $current)) { return (ConvertTo-WorkerResult $record $Phase $current) }
                 $lock = Open-WorkerLock $base
                 if ($lock -and $recordState -ne 'UNAVAILABLE') {
-                    $ownerState = 'UNAVAILABLE'
-                    $latest = Read-WorkerOwner $lock @finish -ReadState ([ref]$ownerState)
+                    $ownerState = 'UNAVAILABLE'; $latestText = $null
+                    $latest = Read-WorkerOwner $lock @finish -ReadState ([ref]$ownerState) -RawText ([ref]$latestText)
                     $same = $ownerState -eq 'RECORD'
                     foreach ($field in @('pid', 'created', 'attempt')) {
-                        if ((Get-EntryOptionalField $latest $field) -cne (Get-EntryOptionalField $unknownOwner $field)) { $same = $false }
+                        if (![string]::Equals((Get-WorkerOwnerFieldJson $latest $field $latestText), (Get-WorkerOwnerFieldJson $unknownOwner $field $unknownText), [StringComparison]::Ordinal)) { $same = $false }
                     }
                     $counter = Read-EntryJson "$base.unknown.json" @finish -ReservationHeld
                     if ($same -and (Get-EntryOptionalField $counter 'token') -ceq $waitToken) {

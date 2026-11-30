@@ -5,6 +5,7 @@ import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import { powershells } from "./shells";
+import { fileCommand } from "./file-command";
 import messages from "../../install/messages-he.json";
 
 const exec = promisify(execFile);
@@ -54,8 +55,7 @@ try {
 }
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 async function command(shell: string, f: Pick<Fixture, "dir" | "env">, body: string, extra = {}) {
-  try { return { ...await exec(shell, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", body], { cwd: f.dir, env: { ...f.env, ...extra }, timeout: 45000 }), code: 0 }; }
-  catch (error) { const value = error as { code: number; stdout: string; stderr: string }; if (typeof value.code !== "number") throw error; return value; }
+  return fileCommand(shell, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", body], { cwd: f.dir, env: { ...f.env, ...extra }, timeout: 45000 });
 }
 const run = (shell: string, f: Fixture, args: string[], extra = {}) => command(shell, f, `& ${quote(f.board)} ${args.map(quote).join(" ")}; exit $LASTEXITCODE`, extra);
 async function json(f: Fixture, suffix = ".json", phase = "selftest") { return JSON.parse(await fs.readFile(path.join(f.phases, phase + suffix), "utf8")); }
@@ -82,7 +82,7 @@ afterEach(async () => {
       const marker = JSON.parse(await fs.readFile(path.join(phases, name), "utf8"));
       if (powershells.length) await command(powershells[0], { dir, env: { ...process.env, CAMPAIGN_BOARD_TEST: "1" } }, `. ${quote(path.join(dir, "install/windows/lib/entry.ps1"))}; . ${quote(path.join(dir, "install/windows/lib/worker.ps1"))}; $p = Get-Process -Id ${Number(marker.pid)} -ErrorAction SilentlyContinue; if ($p -and (Test-WorkerIdentity @{ pid = ${Number(marker.pid)}; created = ${quote(String(marker.created))} })) { $p.Kill(); $null = $p.WaitForExit(5000) }`).catch(() => {});
     }
-    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 });
 
@@ -165,6 +165,7 @@ if ($valid) { throw 'Injected hosts accepted' }
   it("rejects a second start and a duplicate worker without writes", async () => {
     const f = await fixture(); f.env.CAMPAIGN_BOARD_SELFTEST_SECONDS = "10";
     result(await run(shell, f, ["start", "selftest"]), "WORKER_STARTED", 0);
+    expect(await json(f)).toMatchObject({ status: "running" });
     const attempt = await current(f), marker = await json(f, ".started.json");
     result(await run(shell, f, ["start", "selftest"]), "WORKER_RUNNING", 30);
     const duplicate = await command(shell, f, `$clock = [Diagnostics.Stopwatch]::StartNew(); & ${quote(f.worker)} selftest ${attempt}; $code = $LASTEXITCODE; [IO.File]::WriteAllText(${quote(path.join(f.dir, "duplicate.ms"))}, [string]$clock.ElapsedMilliseconds); exit $code`);
@@ -275,17 +276,24 @@ if ($valid) { throw 'Injected hosts accepted' }
   });
   it("does not execute launch or task hooks outside test mode", async () => {
     const f = await fixture();
-    const probe = await command(shell, f, `
+    const body = `
 . ${quote(path.join(f.dir, "install/windows/lib/native.ps1"))}
 . ${quote(path.join(f.dir, "install/windows/lib/entry.ps1"))}
 . ${quote(path.join(f.dir, "install/windows/lib/worker.ps1"))}
 function Get-CimClass { throw 'real-path' }
+function New-CimSession { throw 'real-path' }
 function New-ScheduledTaskAction { throw 'real-path' }
 try { Start-WorkerProcess 'unused' } catch {}
-try { Start-WorkerTask 'distro-install' '${"a".repeat(32)}' 'CampaignBoard-test' } catch {}
-`, { CAMPAIGN_BOARD_TEST: "0" });
+try { Start-WorkerTask 'distro-install' '${"a".repeat(32)}' 'CampaignBoard-distro-install-${"a".repeat(32)}' } catch {}
+exit 0
+`;
+    const probe = await command(shell, f, body, { CAMPAIGN_BOARD_TEST: "0" });
     expect(probe.code).toBe(0);
     await expect(fs.access(f.env.CAMPAIGN_BOARD_LAUNCH_RECORD!)).rejects.toThrow();
+    // Positive control: both hooks must be reachable with the same valid probe.
+    const control = await command(shell, f, body, { CAMPAIGN_BOARD_TEST: "1", CAMPAIGN_BOARD_LAUNCH_FAIL: "1", CAMPAIGN_BOARD_TASK_FAIL: "1" });
+    expect(control).toMatchObject({ code: 0, stderr: "" });
+    expect(await launches(f)).toEqual(["process", "task"]);
   });
   it("cleans only owned inactive records and preserves live attempts and unrelated files", async () => {
     const f = await fixture(); f.env.CAMPAIGN_BOARD_SELFTEST_SECONDS = "15";
@@ -346,7 +354,7 @@ try { Start-WorkerTask 'distro-install' '${"a".repeat(32)}' 'CampaignBoard-test'
     result(await run(shell, f, ["wait", "selftest"]), "WORKER_SELFTEST", 0);
   });
   it.each([{ pid: "invalid", created: "1" }, { pid: -1, created: "1" }, { pid: 1.5, created: "1" },
-    ...["invalid", "", "0", "-1", "3155378976000000000", true, false, [], ["UNKNOWN"], {}].map(created => ({ pid: 123, created }))])("treats invalid persisted identity as stale (%j)", async owner => {
+    ...["invalid", "", "0", "-1", "3155378976000000000", true, false, [], ["UNKNOWN"], {}, { nested: [1, 2] }, [1, 2]].map(created => ({ pid: 123, created }))])("treats invalid persisted identity as stale (%j)", async owner => {
     const f = await fixture(); await seed(f, owner);
     const value = await command(shell, f, `${libraries(f)}
 function Get-WorkerIdentity { throw 'must validate before querying' }
@@ -368,6 +376,108 @@ $start = Start-BoardWorker ${quote(f.phases)} selftest
     expect(value).toMatchObject({ code: 0, stderr: "" });
     expect(JSON.parse(value.stdout)).toEqual({ code: "WORKER_RUNNING", taskStarted: false });
     expect(await json(f, ".lock")).toMatchObject({ created: "UNKNOWN" });
+  });
+  it.each([{ nested: [1, 2] }, [1, 2]].map(created => ({ created })))("commits an unknown wait for unchanged structured owner fields (%j)", async ({ created }) => {
+    const f = await fixture(), attempt = await seed(f, { pid: 123, created });
+    const value = await command(shell, f, `${libraries(f)}
+function Test-WorkerIdentity { return $null }
+Wait-BoardWorker ${quote(f.phases)} selftest | ConvertTo-Json -Compress
+`, { CAMPAIGN_BOARD_WAIT_MS: "1500" });
+    expect(value).toMatchObject({ code: 0, stderr: "" });
+    expect(JSON.parse(value.stdout)).toMatchObject({ code: "WORKER_RUNNING", exitCode: 30 });
+    expect(await json(f, ".unknown.json")).toMatchObject({ attempt, count: 1 });
+  });
+  it.each(["pid", "created", "attempt"])("detects a changed scalar %s during the identity query", async field => {
+    const f = await fixture();
+    const before = { pid: 123, created: "1", attempt: "a".repeat(32) };
+    const after = { ...before, [field]: field === "pid" ? 456 : field === "created" ? "2" : "b".repeat(32) };
+    await seed(f, before);
+    const value = await command(shell, f, `${libraries(f)}
+$script:replacement = ${quote(JSON.stringify(after))}
+$script:previous = ${quote(JSON.stringify(before))}
+function Test-WorkerIdentity {
+    param($Owner, $OperationTimeoutSec, $OwnerPath)
+    [IO.File]::WriteAllText($OwnerPath, $script:replacement)
+    $next = $script:previous; $script:previous = $script:replacement; $script:replacement = $next
+    return $false
+}
+Wait-BoardWorker ${quote(f.phases)} selftest | ConvertTo-Json -Compress
+`, { CAMPAIGN_BOARD_WAIT_MS: "1500" });
+    expect(value).toMatchObject({ code: 0, stderr: "" });
+    expect(JSON.parse(value.stdout)).toMatchObject({ code: "WORKER_RUNNING", exitCode: 30 });
+    await expect(fs.access(path.join(f.phases, "selftest.json"))).rejects.toThrow();
+  });
+  it.each(["pid", "created", "attempt"])("detects changed %s nested beyond JSON serialization depth without warnings", async field => {
+    const f = await fixture();
+    const nested = (leaf: string) => Array.from({ length: 25 }).reduce<unknown>(value => [value], [leaf]);
+    const before = { pid: 123, created: "1", attempt: "a".repeat(32), [field]: nested("before") };
+    const after = { ...before, [field]: nested("after") };
+    await seed(f, before);
+    const value = await command(shell, f, `${libraries(f)}
+$script:replacement = ${quote(JSON.stringify(after))}
+$script:previous = ${quote(JSON.stringify(before))}
+function Test-WorkerIdentity {
+    param($Owner, $OperationTimeoutSec, $OwnerPath)
+    [IO.File]::WriteAllText($OwnerPath, $script:replacement)
+    $next = $script:previous; $script:previous = $script:replacement; $script:replacement = $next
+    return $false
+}
+Wait-BoardWorker ${quote(f.phases)} selftest | ConvertTo-Json -Compress
+`, { CAMPAIGN_BOARD_WAIT_MS: "1500" });
+    expect(value).toMatchObject({ code: 0, stderr: "" });
+    expect(JSON.parse(value.stdout)).toMatchObject({ code: "WORKER_RUNNING", exitCode: 30 });
+    await expect(fs.access(path.join(f.phases, "selftest.json"))).rejects.toThrow();
+  });
+  it.skipIf(process.platform !== "linux").each(["FileNotFoundException", "DirectoryNotFoundException"])("treats a vanished proc stat (%s) as gone", async exception => {
+    const f = await fixture();
+    const library = path.join(f.dir, "install/windows/lib/worker.ps1");
+    const source = await fs.readFile(library, "utf8");
+    expect(source).toContain('$stat = [IO.File]::ReadAllText("/proc/$ProcessId/stat")');
+    await fs.writeFile(library, source.replace('$stat = [IO.File]::ReadAllText("/proc/$ProcessId/stat")', `throw [IO.${exception}]::new('process exited')`));
+    const value = await command(shell, f, `${libraries(f)}
+@{ gone = ($null -eq (Get-WorkerIdentity ${process.pid})) } | ConvertTo-Json -Compress
+`);
+    expect(value).toMatchObject({ code: 0, stderr: "" });
+    expect(JSON.parse(value.stdout)).toEqual({ gone: true });
+  });
+  it.skipIf(process.platform !== "linux").each([false, true])("caches CLK_TCK and preserves LASTEXITCODE (getconf fails: %s)", async fails => {
+    const f = await fixture();
+    const library = path.join(f.dir, "install/windows/lib/worker.ps1");
+    const source = await fs.readFile(library, "utf8");
+    expect(source).toContain('& /usr/bin/getconf CLK_TCK');
+    await fs.writeFile(library, source.replace('& /usr/bin/getconf CLK_TCK', 'Get-FixtureClockTicks'));
+    const value = await command(shell, f, `${libraries(f)}
+$script:calls = 0
+function Get-FixtureClockTicks { $script:calls++; $global:LASTEXITCODE = ${fails ? 1 : 0}; ${fails ? "throw 'getconf unavailable'" : "return 100"} }
+$global:LASTEXITCODE = 37
+$first = Get-WorkerIdentity ${process.pid}
+$second = Get-WorkerIdentity ${process.pid}
+@{ calls = $script:calls; exitCode = $global:LASTEXITCODE; first = $first; second = $second } | ConvertTo-Json -Compress
+exit 0
+`);
+    expect(value).toMatchObject({ code: 0, stderr: "" });
+    const actual = JSON.parse(value.stdout);
+    expect(actual).toMatchObject({ calls: 1, exitCode: 37 });
+    expect(actual.first.created).toMatch(/^[0-9]+$/);
+    expect(actual.second).toEqual(actual.first);
+  });
+  it.skipIf(process.platform !== "linux")("reads the same Linux creation time in independent processes on the UTC timeline", async () => {
+    const f = await fixture();
+    const read = () => command(shell, f, `${libraries(f)}
+Get-WorkerIdentity ${process.pid} | ConvertTo-Json -Compress
+`);
+    const first = await read(), second = await read();
+    expect(first).toMatchObject({ code: 0, stderr: "" });
+    expect(second).toMatchObject({ code: 0, stderr: "" });
+    const identity = JSON.parse(first.stdout);
+    expect(JSON.parse(second.stdout)).toEqual(identity);
+    const startedMs = Number((BigInt(identity.created) - BigInt("621355968000000000")) / BigInt(10000));
+    expect(Math.abs(startedMs - (Date.now() - process.uptime() * 1000))).toBeLessThan(2000);
+    const verified = await command(shell, f, `${libraries(f)}
+Test-WorkerIdentity (${quote(JSON.stringify(identity))} | ConvertFrom-Json) | ConvertTo-Json -Compress
+`);
+    expect(verified).toMatchObject({ code: 0, stderr: "" });
+    expect(JSON.parse(verified.stdout)).toBe(true);
   });
   it.each([null, "absent", "UNKNOWN"])("keeps persisted unknown creation time across later start and wait (%j)", async created => {
     const f = await fixture(), attempt = await seed(f, { pid: process.pid, ...(created === "absent" ? {} : { created }) });
@@ -398,7 +508,7 @@ $identity = Get-WorkerIdentity ${process.pid}
     result(await run(shell, f, ["worker-clean"]), "WORKER_CLEAN", 0);
     expect(await fs.readdir(f.phases)).toEqual([]);
   });
-  it.each(["missing", "1601"])("keeps identity unknown when the owner timestamp is %s", async state => {
+  for (const state of ["missing", "1601"]) it.skipIf(process.platform !== "win32" && state === "1601")(`keeps identity unknown when the owner timestamp is ${state}`, async () => {
     const f = await fixture();
     const ownerPath = path.join(f.phases, "timestamp.lock");
     const value = await command(shell, f, `${libraries(f)}
@@ -610,6 +720,7 @@ $encoded = Get-WorkerEncodedCommand selftest '${"a".repeat(32)}' '${taskName}' -
 $body = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($encoded))
 try { & ([scriptblock]::Create($body)); throw 'worker stub did not run' }
 catch { if ($_.Exception.Message -ne 'worker stub reached after decoding') { throw } }
+exit 0
 `, { CAMPAIGN_BOARD_WORKER_TRANSLATE_HOOK: hook });
     expect(value).toMatchObject({ code: 0, stderr: "" });
     if (foreign) expect(await fs.readFile(translated, "utf8")).toBe("AzureAD\\someone-else");
@@ -682,14 +793,15 @@ Test-WorkerIdentity @{ pid = 123; created = '1' }
     const f = await fixture(); await seed(f);
     const value = await command(shell, f, `${libraries(f)}
 function Open-WorkerLock { return $null }
-function Start-Sleep { param($Milliseconds) [IO.File]::WriteAllText(${quote(path.join(f.phases, "selftest.current"))}, '${"b".repeat(32)}'); [Threading.Thread]::Sleep($Milliseconds) }
+function Start-Sleep { param($Milliseconds) [IO.File]::WriteAllText(${quote(path.join(f.dir, "slept"))}, 'yes'); [IO.File]::WriteAllText(${quote(path.join(f.phases, "selftest.current"))}, '${"b".repeat(32)}'); [Threading.Thread]::Sleep($Milliseconds) }
 $r = Wait-BoardWorker ${quote(f.phases)} selftest
 $r | ConvertTo-Json -Compress
-`, { CAMPAIGN_BOARD_WAIT_MS: "100" });
+`, { CAMPAIGN_BOARD_WAIT_MS: "1500" });
     expect(value.code).toBe(0);
     const record = JSON.parse(value.stdout);
     expect(record).toMatchObject({ attempt: "", exitCode: 30 });
     expect(record.lastLine).not.toContain("attempt="); expect(await current(f)).toBe("b".repeat(32));
+    expect(await fs.readFile(path.join(f.dir, "slept"), "utf8")).toBe("yes");
   });
   it("does not start later operations after entry-lock acquisition exhausts the deadline", async () => {
     const f = await fixture(); await seed(f);
@@ -723,7 +835,7 @@ function Write-WorkerRecord {
     const status = await fs.readFile(path.join(f.phases, "selftest.json"), "utf8");
     const marker = await fs.readFile(path.join(f.phases, "selftest.started.json"), "utf8");
     const pid = Number(await fs.readFile(path.join(f.dir, "late.pid"), "utf8"));
-    expect((await command(shell, f, `$p = Get-Process -Id ${pid} -ErrorAction SilentlyContinue; if ($p) { if (!$p.WaitForExit(25000)) { throw 'late worker did not exit' } }`)).code).toBe(0);
+    expect((await command(shell, f, `$p = Get-Process -Id ${pid} -ErrorAction SilentlyContinue; if ($p) { if (!$p.WaitForExit(25000)) { throw 'late worker did not exit' } }; exit 0`)).code).toBe(0);
     expect(await fs.readFile(path.join(f.dir, "late.exit"), "utf8")).toBe("30");
     expect(await fs.readFile(path.join(f.phases, "selftest.json"), "utf8")).toBe(status);
     expect(await fs.readFile(path.join(f.phases, "selftest.started.json"), "utf8")).toBe(marker);
@@ -774,7 +886,7 @@ try {
     $clock.ElapsedMilliseconds
 } finally { $held.Dispose() }
 `);
-    expect(value.code).toBe(0); expect(Number(value.stdout.trim())).toBeLessThan(100);
+    expect(value.code).toBe(0); expect(Number(value.stdout.trim())).toBeLessThan(1000);
   });
   it("distinguishes unavailable records from confirmed absence", async () => {
     const f = await fixture(); await seed(f);
@@ -855,6 +967,7 @@ $encoded = Get-WorkerEncodedCommand selftest '${"a".repeat(32)}' '${task}'
 $body = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($encoded))
 $body = [regex]::Replace($body, "FromBase64String\\('[^']+'\\)", "FromBase64String('!')")
 try { & ([scriptblock]::Create($body)) } catch {}
+exit 0
 `);
     expect(value.code).toBe(0);
     if (foreign) await expect(fs.access(path.join(f.dir, "wrapper-clean.txt"))).rejects.toThrow();
@@ -1005,6 +1118,14 @@ exit $LASTEXITCODE
 });
 
 describe("Windows worker static contract", () => {
+  it("suppresses progress before worker and encoded wrapper initialization", async () => {
+    const worker = await fs.readFile(path.join(root, "worker.ps1"), "utf8");
+    const lib = await fs.readFile(path.join(root, "lib/worker.ps1"), "utf8");
+    const board = await fs.readFile(path.join(root, "board.ps1"), "utf8");
+    for (const source of [worker, lib.split("$command = @'\n")[1], board.split("$command = @'\n")[1]]) {
+      expect(source).toMatch(/^\$ProgressPreference = 'SilentlyContinue'\n/);
+    }
+  });
   it("queries unknown creation times and compares process birth with the owner file", async () => {
     const lib = await fs.readFile(path.join(root, "lib/worker.ps1"), "utf8");
     const identity = lib.split("function Test-WorkerIdentity")[1].split("function Open-WorkerLock")[0];

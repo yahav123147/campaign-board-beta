@@ -793,11 +793,14 @@ All Windows state is beneath an absolute local `%LOCALAPPDATA%\CampaignBoard`:
   uses its own part name. Curl receives `-q -fsSL --proto =https --proto-redir =https
   --max-filesize 268435456 --ssl-revoke-best-effort --retry 3 --speed-limit 1024 --speed-time 60` before `-o` and
   the URL; configuration files cannot override these defaults.
-- `releases/<commit>.partial-<random hex>` is removed on validation failure.
-  A verified tree becomes `releases/<commit>`. An existing verified tree is
-  reused; a damaged one is moved to `<commit>.bad-<random hex>`. Both moves retry
-  I/O and access failures up to ten times with 500 ms back-off. Cleanup of a
-  redundant partial tree is non-fatal after the existing release is verified.
+- `releases/<commit>.partial-<random hex>` holds extraction until verification.
+  A verified tree becomes `releases/<commit>`. Before creating a partial folder,
+  bootstrap hashes the ZIP manifest stream and reuses an existing release only
+  if its manifest hash matches and its full manifest verification passes.
+  Otherwise extraction proceeds; a damaged or differing release is moved to
+  `<commit>.bad-<random hex>`. Both moves retry I/O and access failures up to ten
+  times with 500 ms back-off. A redundant partial folder is retained if the
+  existing release verifies after extraction.
 - `current.json` is atomically replaced only after verification. Its keys are
   `commit` (40 lowercase hexadecimal digits), `zipSha256` (64 lowercase hex digits), and
   `manifestSha256` (64 lowercase hex digits, SHA-256 of the exact verified
@@ -809,9 +812,9 @@ Bootstrap returns 0 for `BOOT_OK`, 10 for `need-user/BOOT_BUSY` (wait a minute a
 `BOOT_PATH`, `BOOT_DOWNLOAD`, `BOOT_CURL_OLD`, `BOOT_TLS`, `BOOT_HASH`, `BOOT_ZIP`,
 `BOOT_MANIFEST`, or `BOOT_STATE`. Before a verified catalog is available, its
 human line is just the ASCII code except BOOT_BUSY; after verification it uses the Hebrew catalog.
-Bootstrap holds one exclusive dl/bootstrap.lock for the whole run; contention returns BOOT_BUSY with a plain Hebrew line even before a catalog exists. Curl is bounded to 480000 ms with --speed-limit 1024 --speed-time 60. A cached dl/board-<sha>.zip is reused only when its SHA-256 matches the pin. While holding the lock, startup removes only installer-named parts and partial trees older than one hour; failure cleans only this run's part, partial tree and pointer temporary file.
-Stale directory cleanup uses IO.Directory.Delete(path, true) without traversing
-nested junction targets, and skips top-level reparse points. On a third BOOT_BUSY
+Bootstrap holds one exclusive dl/bootstrap.lock for the whole run; contention returns BOOT_BUSY with a plain Hebrew line even before a catalog exists. Curl is bounded to 480000 ms with --speed-limit 1024 --speed-time 60. A cached dl/board-<sha>.zip is reused only when its SHA-256 matches the pin. While holding the lock, startup removes only installer-named partial download files older than one hour, skipping directories and reparse points; failure cleans only this run's download part and pointer temporary file.
+Bootstrap never deletes folders; failed partial folders stay under the state root.
+On a third BOOT_BUSY
 in a row, ask the buyer to restart the computer and paste again; recurrence goes
 to support.
 Curl exits 2 and 4 mean the bundled curl is too old and return `BOOT_CURL_OLD`;
@@ -828,18 +831,18 @@ Use these exact invocations in the Bash tool (single quotes protect PowerShell
 variables from Bash expansion):
 
 ```bash
-powershell.exe -NoProfile -Command '$ErrorActionPreference="Stop"; [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false; Join-Path $env:LOCALAPPDATA "CampaignBoard"'
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command '$ErrorActionPreference="Stop"; & (Join-Path $env:LOCALAPPDATA "CampaignBoard/bootstrap.ps1"); exit $LASTEXITCODE'
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command '$ErrorActionPreference="Stop"; $current = Get-Content -LiteralPath (Join-Path $env:LOCALAPPDATA "CampaignBoard/current.json") -Raw -Encoding UTF8 | ConvertFrom-Json; & (Join-Path (Join-Path (Join-Path $env:LOCALAPPDATA "CampaignBoard/releases") $current.commit) "install/windows/board.ps1") enable-wsl; exit $LASTEXITCODE'
+powershell.exe -NoProfile -Command '$ProgressPreference="SilentlyContinue"; $ErrorActionPreference="Stop"; [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false; Join-Path $env:LOCALAPPDATA "CampaignBoard"'
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command '$ProgressPreference="SilentlyContinue"; $ErrorActionPreference="Stop"; & (Join-Path $env:LOCALAPPDATA "CampaignBoard/bootstrap.ps1"); exit $LASTEXITCODE'
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command '$ProgressPreference="SilentlyContinue"; $ErrorActionPreference="Stop"; $current = Get-Content -LiteralPath (Join-Path $env:LOCALAPPDATA "CampaignBoard/current.json") -Raw -Encoding UTF8 | ConvertFrom-Json; & (Join-Path (Join-Path (Join-Path $env:LOCALAPPDATA "CampaignBoard/releases") $current.commit) "install/windows/board.ps1") enable-wsl; exit $LASTEXITCODE'
 ```
 
 Use these exact invocations in the PowerShell tool, with a script block
 so Windows PowerShell 5.1 preserves the native exit code:
 
 ```powershell
-powershell.exe -NoProfile -Command { $ErrorActionPreference='Stop'; [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false; Join-Path $env:LOCALAPPDATA 'CampaignBoard' }
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command { $ErrorActionPreference='Stop'; & (Join-Path $env:LOCALAPPDATA 'CampaignBoard/bootstrap.ps1'); exit $LASTEXITCODE }
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command { $ErrorActionPreference='Stop'; $current = Get-Content -LiteralPath (Join-Path $env:LOCALAPPDATA 'CampaignBoard/current.json') -Raw -Encoding UTF8 | ConvertFrom-Json; & (Join-Path (Join-Path (Join-Path $env:LOCALAPPDATA 'CampaignBoard/releases') $current.commit) 'install/windows/board.ps1') enable-wsl; exit $LASTEXITCODE }
+powershell.exe -NoProfile -Command { $ProgressPreference='SilentlyContinue'; $ErrorActionPreference='Stop'; [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false; Join-Path $env:LOCALAPPDATA 'CampaignBoard' }
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command { $ProgressPreference='SilentlyContinue'; $ErrorActionPreference='Stop'; & (Join-Path $env:LOCALAPPDATA 'CampaignBoard/bootstrap.ps1'); exit $LASTEXITCODE }
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command { $ProgressPreference='SilentlyContinue'; $ErrorActionPreference='Stop'; $current = Get-Content -LiteralPath (Join-Path $env:LOCALAPPDATA 'CampaignBoard/current.json') -Raw -Encoding UTF8 | ConvertFrom-Json; & (Join-Path (Join-Path (Join-Path $env:LOCALAPPDATA 'CampaignBoard/releases') $current.commit) 'install/windows/board.ps1') enable-wsl; exit $LASTEXITCODE }
 ```
 
 Replace `enable-wsl` with the desired phase. The same wrappers work with `pwsh`

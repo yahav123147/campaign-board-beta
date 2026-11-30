@@ -5,6 +5,21 @@ const phases = ['distro-install', 'distro-version', 'ca', 'provision', 'clone', 
 const commands = ['status', 'enable-wsl', 'wait-enable-wsl', 'distro', 'network', 'source', 'claude-status', 'claude-login', 'shortcut', 'first-start', 'start', 'wait', 'worker-clean', 'answers-ready'];
 const read = (file: string) => fs.readFile(file, 'utf8');
 describe('Windows worker wiring contract', () => {
+  it('never deletes stale release folders, only stale partial download files', async () => {
+    const bootstrap = await read('install/windows/bootstrap.ps1');
+    const cleanup = bootstrap.split('# Only installer-named partial download files')[1].split('$archive =')[0];
+    expect(cleanup).toContain('Get-ChildItem -LiteralPath $dl -Force');
+    expect(cleanup).not.toContain('$releases');
+    expect(cleanup).not.toMatch(/Directory\]::Delete|Remove-Item/);
+    expect(cleanup).toContain('[IO.File]::Delete($item.FullName)');
+    expect(bootstrap).not.toMatch(/Remove-BootTree|Test-BootTreeReparse/);
+  });
+  it('forwards the optional raw owner text through a local reference', async () => {
+    const lib = await read('install/windows/lib/worker.ps1');
+    const owner = lib.split('function Read-WorkerOwner')[1].split('function ')[0];
+    expect(owner).toContain('-RawText ([ref]$text)');
+    expect(owner).not.toMatch(/-RawText \$RawText/);
+  });
   it('accepts exactly the production phases and gates selftest', async () => {
     const lib = await read('install/windows/lib/worker.ps1');
     const validator = lib.split('function Test-WorkerPhase')[1].split('function ')[0];
@@ -38,6 +53,7 @@ describe('Windows buyer instructions', () => {
     expect(guide).not.toMatch(/[\u2013\u2014]/);
     for (const pin of ['RELEASE_ZIP_URL', 'RELEASE_ZIP_SHA256', 'RELEASE_COMMIT']) expect(guide.split(pin)).toHaveLength(2);
     const bootstrap = await read('install/windows/bootstrap.ps1');
+    expect(bootstrap).toMatch(/^\$ProgressPreference = 'SilentlyContinue'\n/);
     const embedded = guide.split('```powershell bootstrap\n')[1].split('```')[0];
     expect(embedded).toBe(bootstrap.replace('__BOARD_ZIP_URL__', 'RELEASE_ZIP_URL').replace('__BOARD_ZIP_SHA256__', 'RELEASE_ZIP_SHA256').replace('__BOARD_COMMIT__', 'RELEASE_COMMIT'));
     for (const file of ['scripts/package-client.mjs', 'tests/scripts/package-client.test.ts']) expect(await read(file)).toContain('"INSTALL-WITH-CLAUDE-WINDOWS.md"');
@@ -60,7 +76,10 @@ describe('Windows buyer instructions', () => {
     const protocol = (await read('install/PROTOCOL.md')).split('## Windows entry')[1];
     const wrappers = [...prose.matchAll(/`(powershell\.exe [^`]+)`/g)].map(match => match[1]);
     expect(wrappers).toHaveLength(6);
-    for (const form of wrappers) expect(protocol).toContain(form);
+    for (const form of wrappers) {
+      expect(protocol).toContain(form);
+      expect(form).toMatch(/-Command (?:\{ \$ProgressPreference='SilentlyContinue';|'\$ProgressPreference="SilentlyContinue";)/);
+    }
   });
 });
 
