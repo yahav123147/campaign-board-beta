@@ -2249,6 +2249,77 @@ Any HTTP response counts as answered, even if discarding its body fails.
 A missing or invalid pid emits `@@ci stop-after-kill=skipped`; an unexpected
 stop action failure emits `@@ci stop-after-kill=failed` without a port claim.
 Stop evidence does not fail the job.
+
+Part 2b runs `preview-fixture` after `stop-board` and before cleanup. The
+driver starts a hidden, background `wsl.exe` as the saved Linux user with
+an empty Linux environment, sources the same saved environment as the
+stand-in login, reads `boardRoot` from install-state.json, and resolves the
+installed Node through `cb_tools_node_path`. It reads PREVIEW_PORT through
+`install/lib/finish.mjs preview` from the installed `.env.local` (default
+4322). NODE_OPTIONS and NODE_PATH are empty. A fixed ASCII TEST-only module
+is passed to that Node with `--input-type=module -e`, in the installed board
+root. No Windows path or buyer text is inserted in the module.
+
+The module uses doctor's `importTypeScriptModule`, `loadRelevantEnvironment`
+and the canonical `loadClientProfile` to obtain `landing.workspacePath`.
+It calls the product's `runLandingBuild` and `startPreviewServer` with that
+workspace as both source and dependency workspace. The build helpers live
+in `orchestrator/landingBuild.ts`, also used by the preview server, so the
+plain Node loader does not encounter the former stage-build/preview import
+cycle. `runStage5LpBuild.ts` retains its existing exports, and the client
+packager requires the new module. The build uses the
+product's offline bubblewrap sandbox, and the production preview uses its
+loopback-server namespace and relay. The fixture neither changes buyer
+landing capabilities nor writes platform-acceptance.json. Main already has
+`linuxLanding: true`. No new
+CAMPAIGN_BOARD_* hook is passed to any product command.
+
+Private complete lines record the Linux process PID (`@@fixture pid=<int>`),
+selected port, completed build, and completed server start. The fixed
+`@@fixture ready` line follows an in-Linux HTTP 200 from
+`http://127.0.0.1:<PREVIEW_PORT>/` (ten-second request timeout). The driver waits at most
+five minutes (four minutes for build/setup plus the server's 60 seconds),
+checking for an early process exit on every poll and reading stdout once
+more at the deadline. After Linux readiness, Windows polls
+`http://127.0.0.1:<PREVIEW_PORT>/` for up to 60 seconds, checking process
+liveness each round, with requests bounded by two seconds and the remaining
+budget and sleeps of at most one second. The first 200 with all markers
+is followed by a strict second fetch with a ten-second timeout.
+Both must return 200 with `<html`, `/_next/`, and the template's literal
+UTF-8 heading `סביבת דפי הנחיתה מוכנה`. Process exit during either response
+is red. Success emits `@@ci preview-port=<int>` and
+`@@ci preview-fixture=ok`.
+
+Any fixture failure emits one safe line:
+`@@ci preview-flags setup=<0|1> built=<0|1> started=<0|1> ready-line=<0|1> answered=<0|1> status=<int>`.
+Setup means the `@@fixture port=` line was seen. Built means the build completed, started
+means the preview start completed, ready-line means the full exact line
+was seen after Linux HTTP 200, and answered means the most recent Windows
+verification attempt received an HTTP response.
+Status is the most recent verification attempt's HTTP status, or 0 if none
+was captured for that attempt. A build failure therefore has built=0; a
+server start failure after a successful build has built=1 and started=0.
+All stdout, stderr, build output and sandbox profiles remain private;
+`diagnosticFiles` returns `[]` for this entire step, including stop calls.
+
+The module has a ten-minute total lifetime and calls `stopPreview` and the
+product child-process shutdown on SIGTERM. Its signal handlers register after
+childProcessRegistry imports: the registry waits on the shared shutdown promise
+first, so its exit code wins (143 for SIGTERM, 130 for SIGINT); the fixture
+handler still aborts the build and calls stopPreview synchronously.
+On success or failure, the driver sends
+`wsl.exe -d Ubuntu-24.04 -u <name> --exec /usr/bin/kill -TERM <pid>`
+when the reported Linux PID is validated as an integer from 2 through
+2147483647. This signals the Linux fixture and its product cleanup. It then
+taskkills the Windows wsl.exe host tree when its Windows PID is available;
+taskkill alone does not deliver Linux SIGTERM. Each stop command has a
+ten-second bound. It polls the known port from Windows for up to 30 seconds. `@@ci preview-stop port-answered=<0|1>` records only
+stop evidence; any HTTP response counts, even if discarding the body fails.
+Zero means no response was observed (also when no valid port was obtained),
+not proof that Linux descendants stopped. Distro cleanup remains the final
+backstop. Stop evidence does not change the fixture result. The workflow
+timeout remains 60 minutes.
+
 `RESTART_REQUIRED` is also a red installation finding because this runner
 cannot restart. Cleanup terminates only Ubuntu registered by this job, as
 recorded in the job folder, and never unregisters it. The driver switches to

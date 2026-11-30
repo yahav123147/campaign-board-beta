@@ -12,6 +12,7 @@ const PS_PREFIX = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ';
 const CURRENT = "$current = Get-Content -LiteralPath (Join-Path $env:LOCALAPPDATA 'CampaignBoard/current.json') -Raw -Encoding UTF8 | ConvertFrom-Json; ";
 const RELEASE = "(Join-Path (Join-Path $env:LOCALAPPDATA 'CampaignBoard/releases') $current.commit)";
 export const BOARD_MARKER = '<html lang="he" dir="rtl">'; // app/layout.tsx root layout.
+export const PREVIEW_MARKER = '\u05e1\u05d1\u05d9\u05d1\u05ea \u05d3\u05e4\u05d9 \u05d4\u05e0\u05d7\u05d9\u05ea\u05d4 \u05de\u05d5\u05db\u05e0\u05d4';
 export const WSL_CONF = '# Job A preserves this comment byte-for-byte\n[automount]\nenabled=true\n';
 export const ANSWERS = { name: 'Example Paper Kites', fact: 'A fictional shop making paper kites for workshops.' };
 // PROTOCOL phase bounds plus two minutes. Provision includes script install/readback
@@ -165,6 +166,85 @@ export DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 `;
   return ['-d', 'Ubuntu-24.04', '-u', name, '--exec', '/usr/bin/env', '-i', '/usr/bin/bash', '--norc', '-c', script];
 }
+
+// TEST-only fixed module, run solely by this hosted-runner driver. No product
+// hook, profile edit or acceptance-file write enables it for buyer launches.
+export const PREVIEW_FIXTURE_SCRIPT = String.raw`
+const root = process.cwd();
+const controller = new AbortController();
+let stopPreview = () => {};
+let shutdownTrackedChildren = async () => {};
+let closing = false;
+const stop = async (code) => {
+  if (closing) return;
+  closing = true;
+  clearTimeout(lifetime);
+  controller.abort();
+  stopPreview();
+  await shutdownTrackedChildren();
+  process.exit(code);
+};
+const lifetime = setTimeout(() => { void stop(1); }, 10 * 60_000);
+try {
+  const { pathToFileURL } = await import("node:url");
+  const fs = await import("node:fs/promises");
+  const path = await import("node:path");
+  const { importTypeScriptModule, loadRelevantEnvironment } = await import(pathToFileURL(root + "/scripts/doctor.mjs"));
+  const { loadClientProfile } = await importTypeScriptModule(root, "config/clientProfile");
+  const profile = await loadClientProfile({ env: await loadRelevantEnvironment(root), cwd: root });
+  const workspace = profile.landing?.workspacePath;
+  if (!workspace || !path.isAbsolute(workspace)) throw new Error("CI_PREVIEW_WORKSPACE");
+  const log = path.join(process.env.HOME, ".campaign-board/logs/preview-fixture.log");
+  await fs.mkdir(path.dirname(log), { recursive: true, mode: 0o700 });
+  await fs.writeFile(log, "", { flag: "wx", mode: 0o600 });
+  ({ shutdownTrackedChildren } = await importTypeScriptModule(root, "orchestrator/childProcessRegistry"));
+  // Register after the registry: its shared shutdown promise exits first
+  // (143 for SIGTERM, 130 for SIGINT); our handler still stops the preview.
+  process.once("SIGTERM", () => { void stop(0); });
+  process.once("SIGINT", () => { void stop(0); });
+  process.stdout.write("@@fixture pid=" + process.pid + "\n");
+  const { runLandingBuild } = await importTypeScriptModule(root, "orchestrator/landingBuild");
+  const preview = await importTypeScriptModule(root, "orchestrator/previewServer");
+  ({ stopPreview } = preview);
+  process.stdout.write("@@fixture port=" + preview.PREVIEW_PORT + "\n");
+  await fs.appendFile(log, await runLandingBuild(workspace, workspace, controller.signal, log));
+  process.stdout.write("@@fixture built\n");
+  await preview.startPreviewServer(log, workspace, workspace);
+  process.stdout.write("@@fixture started\n");
+  const response = await fetch("http://127.0.0.1:" + preview.PREVIEW_PORT + "/", { signal: AbortSignal.timeout(10000) });
+  await response.body?.cancel();
+  if (response.status !== 200) throw new Error("CI_PREVIEW_LINUX_HTTP");
+  process.stdout.write("@@fixture ready\n");
+} catch {
+  await stop(1);
+}
+`;
+
+export function previewFixtureCommand(name) {
+  ensure(full(/^[a-z_][a-z0-9_-]{0,31}$/, name), 'CI_LINUX_NAME_INVALID');
+  const script = `set -euo pipefail
+umask 077
+account=$(/usr/bin/id -un)
+[ "$(/usr/bin/id -u)" != 0 ] || exit 1
+home=$(/usr/bin/getent passwd "$account" | /usr/bin/cut -d: -f6)
+[ -n "$home" ] && [ -f "$home/.campaign-board/env" ] && [ ! -L "$home/.campaign-board/env" ] || exit 1
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+source "$home/.campaign-board/env"
+export HOME="$home"
+cb_board_root=$(/usr/bin/python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["boardRoot"])' "$home/.campaign-board/install-state.json")
+case "$cb_board_root" in /*) ;; *) exit 1;; esac
+source "$cb_board_root/install/lib/tools.sh"
+cb_tools="$home/.campaign-board/tools"
+cb_tools_node_path
+[ -x "$cb_node_dir/bin/node" ] || exit 1
+export NODE_OPTIONS= NODE_PATH=
+cd -- "$cb_board_root"
+PREVIEW_PORT=$("$cb_node_dir/bin/node" "$cb_board_root/install/lib/finish.mjs" preview "$cb_board_root/.env.local")
+export PREVIEW_PORT
+exec "$cb_node_dir/bin/node" --input-type=module -e '${PREVIEW_FIXTURE_SCRIPT}'
+`;
+  return ['-d', 'Ubuntu-24.04', '-u', name, '--exec', '/usr/bin/env', '-i', '/usr/bin/bash', '--norc', '-c', script];
+}
 export function redactTail(text, runnerHome) {
   // Hygiene only. Every check runs on the whole physical line (split on LF or
   // CRLF only), so a carriage return or Unicode line separator can never split
@@ -196,7 +276,7 @@ export function redactTail(text, runnerHome) {
   }).join('\n');
 }
 export function diagnosticFiles(step, result, last) {
-  if (['launch-gate', 'launch-board', 'stand-in-login', 'stop-board'].includes(step)) return []; // Launcher stdout is always private.
+  if (['launch-gate', 'launch-board', 'stand-in-login', 'stop-board', 'preview-fixture'].includes(step)) return []; // Launcher and fixture output stay private.
   const captured = result ?? (last?.step === step ? last : undefined);
   return [captured?.stderrFile, captured?.stdoutFile].filter(Boolean);
 }
@@ -474,6 +554,7 @@ export async function runInstallation({ platform, env, runner, actions, clock, e
       if (error?.message === 'CI_LAUNCH_EXITED') throw error;
       emit('@@ci stop-after-kill=failed');
     }
+    await effect('preview-fixture', 'Windows HTTP 200 with landing fixture marker twice');
     return 0;
   } catch (error) {
     if (!recorded) await report(/^(?:CI_[A-Z_]+|PROTOCOL_ERROR)$/.test(error.message) ? error.message : 'CI_DRIVER_FAILED');
@@ -541,19 +622,21 @@ export const ONEDRIVE_PATH = "$word = -join ([char[]]@(0x5d3,0x5d5,0x5d2,0x5de,0
   "$folder = -join ([char[]]@(0x5e9,0x5d5,0x5dc,0x5d7,0x5df,0x20,0x5d4,0x5e2,0x5d1,0x5d5,0x5d3,0x5d4)); " +
   String.raw`$unexpanded = '%USERPROFILE%\OneDrive - ' + $word + '\' + $folder; $desktop = [Environment]::ExpandEnvironmentVariables($unexpanded); `;
 
-async function startBackground({ executable, args, env, directory }) {
-  const out = await fs.open(path.join(directory, 'launch-supervisor.stdout.log'), 'wx');
-  const err = await fs.open(path.join(directory, 'launch-supervisor.stderr.log'), 'wx');
+async function startBackground({ executable, args, env, directory, stem = 'launch-supervisor' }) {
+  const out = await fs.open(path.join(directory, stem + '.stdout.log'), 'wx');
+  const err = await fs.open(path.join(directory, stem + '.stderr.log'), 'wx');
   const state = { exitCode: null };
   try {
     const child = spawn(executable, args, { env, windowsHide: true, stdio: ['ignore', out.fd, err.fd] });
     child.on('error', () => { state.exitCode = -1; });
     child.on('exit', code => { state.exitCode = code ?? -1; });
+    state.pid = child.pid;
     child.unref();
     return state;
   } finally { await out.close(); await err.close(); }
 }
 
+/** Effects are injectable for tests (fetch, background starts, clock). @param {any} options */
 export function createActions({ root, directory, env, capture, emit, request = fetch, background = startBackground, clock = { now: Date.now, sleep } }) {
   const clean = productEnvironment(env, 'board');
   const wslEnv = { ...clean, WSL_UTF8: '1', WSLENV: '' };
@@ -847,13 +930,109 @@ exit $p.ExitCode;`], directory });
         while (clock.now() < deadline) {
           let response;
           try {
-            response = await request(`http://127.0.0.1:${boardPort}`, { redirect: 'manual', signal: AbortSignal.timeout(Math.max(1, Math.min(2000, deadline - clock.now()))) });
+            response = await request(`http://127.0.0.1:${boardPort}`, { redirect: 'manual', signal: AbortSignal.timeout(Math.max(1, Math.min(2000, Math.ceil(deadline - clock.now())))) });
             answered = true;
           } catch { answered = false; break; }
           try { await response.body?.cancel(); } catch { /* HTTP already answered. */ }
           await clock.sleep(Math.min(1000, Math.max(0, deadline - clock.now())));
         }
         emit(`@@ci stop-after-kill taskkill-exit=${kill} port-answered=${Number(answered)}`); return;
+      }
+      case 'preview-fixture': {
+        let fixture, port, linuxPid, setup = false, built = false, started = false, ready = false, answered = false, status = 0;
+        const checkAlive = () => ensure(fixture?.exitCode === null, 'CI_PREVIEW_EXITED');
+        try {
+          // A direct, hidden wsl.exe child avoids another PowerShell quoting
+          // boundary. Its stdout/stderr stay in private, separate files.
+          fixture = await background({ executable: 'wsl.exe', args: previewFixtureCommand(context.name),
+            env: wslEnv, directory, stem: 'preview-fixture' });
+          // Four minutes for the build/setup plus the product server's 60s wait.
+          const deadline = clock.now() + 5 * MINUTE;
+          while (true) {
+            const output = await fs.readFile(path.join(directory, 'preview-fixture.stdout.log'), 'utf8').catch(() => '');
+            // Only complete, exact lines count. Partial writes cannot announce readiness.
+            const lines = output.split(/\r?\n/).slice(0, -1);
+            built = lines.includes('@@fixture built');
+            started = lines.includes('@@fixture started');
+            ready = lines.includes('@@fixture ready');
+            const pids = lines.filter(line => line.startsWith('@@fixture pid='));
+            if (pids.length) {
+              ensure(pids.length === 1 && /^@@fixture pid=[1-9][0-9]*$/.test(pids[0]), 'CI_PREVIEW_PID');
+              const value = Number(pids[0].slice('@@fixture pid='.length));
+              ensure(Number.isSafeInteger(value) && value > 1 && value <= 2147483647, 'CI_PREVIEW_PID');
+              linuxPid = value;
+            }
+            const ports = lines.filter(line => line.startsWith('@@fixture port='));
+            setup = ports.length > 0;
+            if (ports.length) {
+              ensure(ports.length === 1 && /^@@fixture port=[0-9]{4,5}$/.test(ports[0]), 'CI_PREVIEW_PORT');
+              const value = Number(ports[0].slice('@@fixture port='.length));
+              ensure(Number.isInteger(value) && value >= 1024 && value <= 65535, 'CI_PREVIEW_PORT');
+              port = value;
+            }
+            checkAlive();
+            if (ready || clock.now() >= deadline) break;
+            await clock.sleep(Math.min(1000, Math.max(0, deadline - clock.now())));
+          }
+          ensure(ready, 'CI_PREVIEW_TIMEOUT');
+          ensure(built && started && port, 'CI_PREVIEW_READY');
+          const fetchPreview = async (timeoutMs) => {
+            checkAlive();
+            answered = false;
+            status = 0;
+            const response = await request(`http://127.0.0.1:${port}/`, { redirect: 'error', signal: AbortSignal.timeout(timeoutMs) });
+            answered = true;
+            status = Number.isInteger(response.status) && response.status >= 100 && response.status <= 599 ? response.status : 0;
+            checkAlive();
+            const html = await response.text();
+            checkAlive();
+            return status === 200 && html.includes('<html') && html.includes('/_next/') && html.includes(PREVIEW_MARKER);
+          };
+          // WSL discovers localhost listeners asynchronously after Linux readiness.
+          const httpDeadline = clock.now() + MINUTE;
+          let reachable = false;
+          while (clock.now() < httpDeadline) {
+            checkAlive();
+            try { reachable = await fetchPreview(Math.max(1, Math.min(2000, Math.ceil(httpDeadline - clock.now())))); }
+            catch { checkAlive(); }
+            if (reachable) break;
+            await clock.sleep(Math.min(1000, Math.max(0, httpDeadline - clock.now())));
+          }
+          ensure(reachable, 'CI_PREVIEW_HTTP_TIMEOUT');
+          ensure(await fetchPreview(10000), 'CI_PREVIEW_HTTP');
+          emit(`@@ci preview-port=${port}`);
+          emit('@@ci preview-fixture=ok');
+        } catch (error) {
+          emit(`@@ci preview-flags setup=${Number(setup)} built=${Number(built)} started=${Number(started)} ready-line=${Number(ready)} answered=${Number(answered)} status=${status}`);
+          throw new Error(/^CI_PREVIEW_[A-Z_]+$/.test(error?.message) ? error.message : 'CI_PREVIEW_FAILED');
+        } finally {
+          // Stop evidence never replaces a fixture result, including a build failure.
+          if (linuxPid) {
+            try {
+              await capture({ step: action, executable: 'wsl.exe',
+                args: ['-d', 'Ubuntu-24.04', '-u', context.name, '--exec', '/usr/bin/kill', '-TERM', String(linuxPid)],
+                timeoutMs: 10000, env: wslEnv });
+            } catch { /* Still stop the Windows host and probe. Distro cleanup follows. */ }
+          }
+          if (Number.isSafeInteger(fixture?.pid) && fixture.pid > 0) {
+            try {
+              await capture({ step: action, executable: 'taskkill.exe', args: ['/PID', String(fixture.pid), '/T', '/F'], timeoutMs: 10000, env: clean });
+            } catch { /* Probe even when taskkill fails. Distro cleanup follows. */ }
+          }
+          let portAnswered = false;
+          const deadline = clock.now() + 30000;
+          while (port && clock.now() < deadline) {
+            let response;
+            try {
+              response = await request(`http://127.0.0.1:${port}/`, { redirect: 'manual', signal: AbortSignal.timeout(Math.max(1, Math.min(2000, Math.ceil(deadline - clock.now())))) });
+              portAnswered = true;
+            } catch { portAnswered = false; break; }
+            try { await response.body?.cancel(); } catch { /* The port answered. */ }
+            await clock.sleep(Math.min(1000, Math.max(0, deadline - clock.now())));
+          }
+          emit(`@@ci preview-stop port-answered=${Number(portAnswered)}`);
+        }
+        return;
       }
       case 'cleanup': {
         const owned = await fs.readFile(distroMarker, 'utf8').catch(() => '');

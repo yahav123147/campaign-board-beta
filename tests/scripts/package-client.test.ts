@@ -148,6 +148,7 @@ async function createRepository() {
     "config/standards/mockups/base-chapter.default.png",
     "app/page.tsx",
     "orchestrator/stageRegistry.ts",
+    "orchestrator/landingBuild.ts",
     "scripts/doctor.mjs",
     "scripts/cutout.py",
     "scripts/check-visible-images.mjs",
@@ -323,7 +324,7 @@ describe("packageClient", () => {
     expect(listing).toContain("campaign-council/app/api/runs/route.ts");
     expect(listing).toContain("campaign-council/install/PROTOCOL.md");
     expect(listing).toContain("campaign-council/install/lib/protocol.sh");
-    for (const required of ["install/PROTOCOL.md", "install/lib/protocol.sh", ...installerFiles, ...["SKILL.md", "fixes.md", "messages-he.md"].map(name => ".claude/skills/campaign-board/" + name)]) {
+    for (const required of ["orchestrator/landingBuild.ts", "install/PROTOCOL.md", "install/lib/protocol.sh", ...installerFiles, ...["SKILL.md", "fixes.md", "messages-he.md"].map(name => ".claude/skills/campaign-board/" + name)]) {
       const entries = listing.trim().split("\n").filter((entry) => entry !== `campaign-council/${required}`);
       expect(() => validateArchiveEntries(entries)).toThrow(`missing required file: ${required}`);
     }
@@ -512,7 +513,7 @@ it("golden-hash fixture is portable across native platforms", async () => {
   await fs.rm(path.join(root, "install"), { recursive: true, force: true });
   await fs.cp(path.resolve("tests/fixtures/golden-install"), path.join(root, "install"), { recursive: true });
   // Keep required Mac and Windows entries fixed too, independent of edits.
-  // Adding required Windows entry files changes the frozen archive hashes.
+  // Adding required files (including landingBuild.ts) changes these hashes.
   for (const file of installerFiles) await write(root, file, "fixture\n");
   await write(root, "install/mac/bootstrap.sh", "CB_CHECK_SHA256='" + "0".repeat(64) + "'\nCB_INSTALL_SHA256='" + "0".repeat(64) + "'\n");
   await write(root, "INSTALL-WITH-CLAUDE.md", "<!-- BEGIN MAC ENTRY SHA256 -->\n<!-- END MAC ENTRY SHA256 -->\n");
@@ -531,8 +532,8 @@ it("golden-hash fixture is portable across native platforms", async () => {
   const tarHash = digest(gunzipSync(await fs.readFile(result.archive)));
   // Archive cleanup removes the installer ignore source and strips its comments.
   expect({ zipHash, tarHash }).toEqual({
-    zipHash: "6da89fd806a24cc5ad0fdfdbdf0844ff493bfd10e0ca5f54e85abe8bf59269f1",
-    tarHash: "47f1bc3b163654194f300ec3db1aca2ea00e8bb287e2672abb18674e11a0f117",
+    zipHash: "ee5ce44b5fb3ac2595c0430d8eb390524df2b708fd51246851e03f921249ec31",
+    tarHash: "a9e815530f52ebd2abd41ed88a67607294ee23044719649ec55da9b7f0573664",
   });
   expect(await fs.readFile(result.checksum.replace(/\.sha256$/, '.info'), 'utf8'))
     .toBe(`# tar ${tarHash}\n# zlib ${process.versions.zlib}\n`);
