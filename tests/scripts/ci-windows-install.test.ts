@@ -10,7 +10,7 @@ import {
   stageBootstrap, fakeCurlSource, redactTail, summaryRow, WSL_CONF,
   verifyWslConf, doctorWithoutLogin, PHASE_MINUTES, BOARD_MARKER,
   createActions, createCapture, probeBoard, diagnosticFiles,
-  PRODUCT_STATUS_SCRIPT,
+  PRODUCT_STATUS_SCRIPT, stageProbeScript,
 } from '../../scripts/ci-windows-install.mjs';
 import { validateClientArchiveContents } from '../../scripts/package-client.mjs';
 import { cleanup, snapshot, temporaryRoots } from './release-fixture';
@@ -45,7 +45,7 @@ function harness(overrides: Record<string, string[] | undefined> = {}) {
     actions: async (name: string) => {
       events.push(name);
       if (name === 'release') return { curlPrefix: 'C:\\temp\\fake-curl.mjs' };
-      if (name === 'linux-user') return 'runner';
+      if (name === 'linux-user') return 'runner' as string;
     },
     emit: (line: string) => output.push(line), record: async (row: any) => { rows.push(row); },
     diagnose: async () => { events.push('diagnose'); },
@@ -608,4 +608,136 @@ it('checks the whole physical line before showing only the last progress segment
     expect(redactTail(line, home)).toBe(line);
   }
   expect(redactTail('step\r\r', home)).toBe('step');
+});
+
+const stageResult = (step: string, Stdout = '', Stderr = '') => ({ step, ExitCode: 0, Code: null,
+  TimedOut: false, StdoutTruncated: false, StderrTruncated: false, Stdout, Stderr });
+it.each(['net-probe', 'clone'])('collects product staging evidence after %s fails and stays red', async step => {
+  const h = harness({ [step]: ['fail/CLONE_STAGE_FAILED'] });
+  const runner = h.options.runner;
+  h.options.runner = async spec => {
+    if (!spec.step.startsWith('probe-stage')) return runner(spec);
+    h.calls.push(spec); h.events.push(spec.step);
+    const records = spec.step === 'probe-stage-account'
+      ? [stageResult('account', 'runner:x:1000:1000::/home/runner:/bin/bash\n')]
+      : ['terminate', 'mktemp-1', 'cd-root', 'stdin-read', 'stdin-owner', 'install', 'cleanup-1', 'mktemp-2', 'cleanup-2'].map(s => stageResult(s,
+        '/home/runner/.campaign-board-stage-Ab123456\nrunner notice\rprogress\tend\n' + 'line\n'.repeat(25), 'Authorization: secret'));
+    return { exitCode: 0, stderr: '', stdout: records.map(r => JSON.stringify(r)).join('\n') };
+  };
+  expect(await runInstallation(h.options)).toBe(1);
+  const probes = h.calls.filter(c => c.step.startsWith('probe-stage'));
+  expect(probes).toHaveLength(2);
+  for (const probe of probes) {
+    expect(probe.executable).toBe('powershell.exe');
+    expect(probe.cwd).toBe(process.cwd());
+    expect(probe.args.slice(0, -1)).toEqual(['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command']);
+    const script = probe.args.at(-1);
+    expect(script).not.toContain('"');
+    expect(script.indexOf('lib/native.ps1')).toBeLessThan(script.indexOf('lib/entry.ps1'));
+    expect(Object.keys(probe.env).some(k => /^CAMPAIGN_BOARD_|^(WSL_UTF8|WSLENV)$/i.test(k))).toBe(false);
+  }
+  expect(probes[0].args.at(-1)).toContain("Invoke-Wsl -User root -Arguments @('/usr/bin/getent', 'passwd', $name)");
+  const script = probes[1].args.at(-1);
+  const ordered = [
+    "Invoke-NativeWslCommand -Arguments @('--terminate','Ubuntu-24.04') -TimeoutMs 60000",
+    "Write-StageResult 'terminate' $r", 'foreach ($attempt', "Write-StageResult ('mktemp-' + $attempt) $r",
+    'foreach ($match in $stages)', 'if ($attempt -eq 1)',
+    "Invoke-Wsl -User root -Home $linuxHome -Arguments @('/usr/bin/pwd')",
+    "Write-StageResult 'cd-root' $r",
+    "Invoke-Wsl -User $name -Home $linuxHome -Arguments @('/usr/bin/sha256sum') -Stdin $probeBytes",
+    "Write-StageResult 'stdin-read' $r",
+    "Invoke-Wsl -User $name -Home $linuxHome -Arguments @('/usr/bin/ls','-lL','/proc/self/fd/0') -Stdin $probeBytes",
+    "Write-StageResult 'stdin-owner' $r", "Write-StageResult 'install' $r",
+  ];
+  for (const [i, fragment] of ordered.entries()) {
+    expect(script).toContain(fragment);
+    if (i) expect(script.indexOf(fragment)).toBeGreaterThan(script.indexOf(ordered[i - 1]));
+  }
+  expect(script).toContain("($stage + '/probe.txt')) -Stdin $probeBytes");
+  for (const step of ['terminate', 'cd-root', 'stdin-read', 'stdin-owner']) {
+    expect(h.output).toContain(`@@ci stage-probe step=${step} exit=0 code=none timedOut=false`);
+  }
+  for (const fragment of ["'/usr/bin/mktemp'", "'/usr/bin/install'", "'/dev/stdin'", "'/usr/bin/rm'", '-Home $linuxHome', '-TimeoutMs 60000', '[Text.Encoding]::UTF8.GetBytes', '[char]10']) expect(script).toContain(fragment);
+  expect(h.rows.filter(r => r.expected === 'diagnostic only')).toHaveLength(10);
+  expect(h.output).toContain('@@ci stage-probe step=mktemp-1 exit=0 code=none timedOut=false');
+  expect(h.output).toContain('@@ci stage-stdout: "<linux-home>/.campaign-board-stage-Ab123456"');
+  expect(h.output).toContain('@@ci stage-stdout: "<linux-name> notice\\rprogress\\tend"');
+  expect(h.output).toContain('@@ci stage-stderr: [redacted]');
+  expect(h.output.filter(l => l.startsWith('@@ci stage-stdout:'))).toHaveLength(181);
+  expect(h.output.join('\n')).not.toContain('/home/runner');
+  expect(h.events.indexOf('probe-stage-account')).toBeGreaterThan(h.events.indexOf(step));
+  expect(h.events.at(-1)).toBe('cleanup');
+});
+it.each([{}, { 'net-probe': ['fail/NET_FAILED'] }, { clone: ['fail/CLONE_FAILED'] }])('does not probe staging on other outcomes %j', async overrides => {
+  const h = harness(overrides); await runInstallation(h.options);
+  expect(h.calls.some(c => c.step.startsWith('probe-stage'))).toBe(false);
+});
+it.each(['{', JSON.stringify({ step: 'account' }), JSON.stringify(stageResult('account', 'runner:x:1:1::relative:/bin/bash\n')),
+  JSON.stringify(stageResult('account', 'other:x:1:1::/home/other:/bin/bash\n')),
+  JSON.stringify(stageResult('account', 'runner:x:1:1::/home/runner\nextra:/bin/bash\n'))])('refuses malformed staging evidence or invalid accounts %s', async stdout => {
+  const h = harness({ 'net-probe': ['fail/CLONE_STAGE_FAILED'] });
+  const runner = h.options.runner;
+  h.options.runner = async spec => {
+    if (!spec.step.startsWith('probe-stage')) return runner(spec);
+    h.calls.push(spec); return { stdout, stderr: '', exitCode: 0 };
+  };
+  expect(await runInstallation(h.options)).toBe(1);
+  expect(h.calls.filter(c => c.step.startsWith('probe-stage'))).toHaveLength(1);
+  expect(h.output).toContain('@@ci stage-probe parse=failed');
+});
+it.each(['bad-name\n', '../bad', 'Upper', 'a'.repeat(33)])('refuses invalid saved staging name %j', async name => {
+  const h = harness({ 'net-probe': ['fail/CLONE_STAGE_FAILED'] });
+  const actions = h.options.actions;
+  h.options.actions = async action => action === 'linux-user' ? name : actions(action);
+  expect(await runInstallation(h.options)).toBe(1);
+  expect(h.calls.some(c => c.step.startsWith('probe-stage'))).toBe(false);
+});
+
+it.each(['relative', '/home/../private', '/home/name\n', '/home/name"', '', '/'])('refuses unsafe stage probe homes %j', home => {
+  expect(() => stageProbeScript('runner', home)).toThrow('CI_LINUX_HOME_INVALID');
+});
+it.each(['malformed', 'timeout', 'throw', 'probe-failure'])('keeps failure and summary evidence when staging has %s', async outcome => {
+  const h = harness({ clone: ['fail/CLONE_STAGE_FAILED'] });
+  const runner = h.options.runner;
+  const actions = h.options.actions;
+  h.options.actions = async action => action === 'linux-user' ? 'token' : actions(action);
+  h.options.runner = async spec => {
+    if (!spec.step.startsWith('probe-stage')) return runner(spec);
+    h.calls.push(spec);
+    if (spec.step === 'probe-stage-account') return { stdout: JSON.stringify(stageResult('account', 'token:x:1:1::/home/token:/bin/bash\n')), stderr: '', exitCode: 0 };
+    if (outcome === 'throw') throw new Error('private exception');
+    return { stdout: outcome === 'malformed' ? '{' : JSON.stringify({ ...stageResult('mktemp-1', '/home/token token\rnotice\n'), ExitCode: null, Code: 'NATIVE_TIMEOUT', TimedOut: true }),
+      stderr: '', exitCode: 0, timedOut: outcome === 'timeout' };
+  };
+  expect(await runInstallation(h.options)).toBe(1);
+  expect(h.output).toContain('@@ci stage-stdout: "<linux-name>:x:1:1::<linux-home>:/bin/bash"');
+  if (outcome === 'probe-failure') {
+    expect(h.output).toContain('@@ci stage-probe step=mktemp-1 exit=null code=NATIVE_TIMEOUT timedOut=true');
+    expect(h.output).toContain('@@ci stage-stdout: "<linux-home> <linux-name>\\rnotice"');
+  } else {
+    expect(h.output).toContain(outcome === 'malformed' ? '@@ci stage-probe parse=failed line=1' : '@@ci stage-probe parse=failed');
+    expect(h.rows.at(-1)).toMatchObject({ expected: 'diagnostic only', got: 'parse=failed' });
+  }
+  expect(h.output.join('\n')).not.toMatch(/private exception|\/home\/token/);
+});
+
+it.each(['invalid-line', 'late-throw', 'null-without-timeout'])('preserves valid staging records with %s', async outcome => {
+  const h = harness({ clone: ['fail/CLONE_STAGE_FAILED'] });
+  const runner = h.options.runner;
+  h.options.runner = async spec => {
+    if (!spec.step.startsWith('probe-stage')) return runner(spec);
+    if (spec.step === 'probe-stage-account') return { stdout: JSON.stringify(stageResult('account', 'runner:x:1:1::/home/runner:/bin/bash\n')), stderr: '', exitCode: 0 };
+    const lines = [JSON.stringify(stageResult('terminate')), JSON.stringify(stageResult('mktemp-1'))];
+    if (outcome === 'invalid-line') lines.splice(1, 0, 'private malformed content');
+    if (outcome === 'null-without-timeout') lines.splice(1, 0, JSON.stringify({ ...stageResult('stdin-read'), ExitCode: null }));
+    // PowerShell writes two records, then throws: stdout survives the nonzero exit.
+    return { stdout: lines.join('\r\n') + '\r\n', stderr: 'private exception', exitCode: outcome === 'late-throw' ? 1 : 0 };
+  };
+  expect(await runInstallation(h.options)).toBe(1);
+  for (const step of ['terminate', 'mktemp-1']) {
+    expect(h.output).toContain(`@@ci stage-probe step=${step} exit=0 code=none timedOut=false`);
+    expect(h.rows.some(r => r.step === `probe-stage-${step}`)).toBe(true);
+  }
+  expect(h.output).toContain(outcome === 'late-throw' ? '@@ci stage-probe script-exit=1' : '@@ci stage-probe parse=failed line=2');
+  expect(h.output.join('\n')).not.toContain('private');
 });
