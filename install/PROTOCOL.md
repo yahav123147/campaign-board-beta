@@ -1677,3 +1677,113 @@ the instruction's explicit-consent `uninstall` flow, and update to the `start/wa
 followed by the deps, python and browser steps, doctor, and first-start when `update.stopped` was reported.
 Repairs have at most two attempts per failing id, then support. The agent never
 reads the support file or buyer content.
+
+## Windows filtered internet
+
+Run the foreground `board.ps1 network` command before any WSL work. It reads
+`both` and `windows` hosts from the manifest-verified `install/endpoints.txt`
+and observes their whole TLS chains from Windows with SNI. Every chain element's
+DER is retained, along with the server-sent certificates from the TLS callback's
+`chain.ChainPolicy.ExtraStore` on .NET Framework 4.x and .NET. If ExtraStore is
+empty, the built chain elements are used as the sent-certificate fallback.
+Connections run in parallel within one 15-second budget;
+no HTTP request or user data is sent.
+The foreground phase stays below two minutes. Each element's SHA-256 fingerprint
+and subject key identifier are compared with the shipped, manifest-verified
+`install/mozilla-roots.txt`. A host is Mozilla-clean if any element's full
+fingerprint is listed, or a non-root element's key identifier is listed (a
+cross-signed Mozilla key). The last element is the root and counts as Mozilla
+only by its full fingerprint, never by its subject key identifier alone.
+A host is also Mozilla-clean when any sent or built certificate has an Authority
+Key Identifier (OID 2.5.29.35) keyIdentifier matching a listed Mozilla key id.
+The C# helper parses this `[0] IMPLICIT OCTET STRING` directly from raw DER
+without additional assemblies. An AKI containing only issuer and serial number
+is ignored. This covers a server-sent cross certificate issued by a Mozilla key
+even when Windows builds a chain ending at its self-signed Windows-only form.
+A forged or copied AKI match is harmless to certificate export: it can only
+suppress export, never cause an additional certificate to be trusted in Linux.
+If Linux cannot validate that connection, trust fails visibly in `net-probe`.
+
+Only when neither the built-chain checks nor the sent/built AKI checks match
+Mozilla is the last built-chain element considered for
+export. Its exact fingerprint must be in CurrentUser Root or LocalMachine Root,
+TLS certificate validation must succeed, and an X509BasicConstraintsExtension
+must have CertificateAuthority true. Only then is the root certificate exported.
+An untrusted, invalid or non-CA inspection root returns `fail/NET_UNTRUSTED`
+before any record or PEM is saved. Different inspection roots return
+`fail/NET_MULTIPLE_ROOTS`. Unreachable endpoints return
+`need-user/NET_BLOCKED hosts=<comma-separated ASCII hosts>` (exit 10).
+The Hebrew catalog substitutes the same host list into `{hosts}`.
+Successful observations return `ok/NET_CLEAN` or `ok/NET_INSPECTED` (exit 0).
+Failures return exit 20. The public command prints one Hebrew line and one
+`@@board step=network status=... code=...` line, with `hosts` on blocked results.
+
+`%LOCALAPPDATA%\CampaignBoard\network.json` is atomically replaced and contains
+`version: 1`, UTC `observedAt`, `inspectionRootFingerprint` (SHA-256 or null),
+and `hosts` summaries with reachability, root fingerprint, key id, Mozilla
+membership and Windows trusted-root membership. `filter.pem` contains exactly
+one PEM certificate, with LF endings and 64-character base64 lines. Both files
+use a temporary file whose inherited ACLs are disabled and access is granted
+only to the current Windows user before any data is written. Existing destination
+files receive the same protected ACL before atomic replacement. A clean
+record removes the previous PEM. Failed observations do not replace a record.
+
+After `distro`, before package installation or any Linux download, call
+`Invoke-PhaseCa`. It re-observes every Windows endpoint, including when the saved
+record is clean. It computes the network decision before checking for changed
+roots. Untrusted, invalid and non-CA inspection observations return
+`fail/NET_UNTRUSTED` first; multiple roots or blocked endpoints also keep their
+network failure codes. If both observations are clean it returns `skip/NET_CLEAN`
+without WSL calls. An inspection root appearing after a clean record returns
+`fail/NET_ROOT_CHANGED`; the buyer reruns the installation sentence, which reruns
+`network`. For an inspected record, it requires the same inspection fingerprint
+and checks the saved PEM against the observed certificate. A changed root,
+disappearing inspection root or changed PEM returns `fail/NET_ROOT_CHANGED`
+before any root call. Unreachable or untrusted observations keep their network
+failure codes. The manifest-verified root script is installed and read back
+using the existing root-script checks. CA import uses exactly:
+
+```text
+wsl.exe -d Ubuntu-24.04 -u root --exec /usr/bin/env -i /usr/bin/bash -p /root/campaign-board-provision.sh ca
+```
+
+PEM bytes are passed unchanged on stdin, never in arguments or shell text.
+The existing root action contract remains unchanged: one PEM certificate,
+maximum 65536 bytes, with success only after the Linux trust store is updated.
+The result is `ok/CA_IMPORTED` or `skip/CA_PRESENT`. Root-call `ROOT_BUSY` and
+`PROVISION_TIMEOUT` map to `fail/ROOT_WAIT`, as in `Confirm-PhaseOwner`.
+
+Once the owned Linux account is available, call `Invoke-PhaseNetProbe` for
+both clean and inspected connections before clone or other user downloads.
+The worker must sequence `network`, `distro`, `ca`, account provisioning, then
+`net-probe`; worker orchestration is separate from these phase bodies.
+`ca` and `net-probe` are exposed by the gated `phase-test.ps1` driver pending
+the worker merge. They are not public foreground board commands.
+
+The probe verifies the release's `install/wsl/net-probe.sh` and endpoints,
+checks ownership of the saved Linux account and resolves its home via getent.
+As that user, it makes a private mktemp directory under the resolved home,
+stages the two files with `/usr/bin/install -m 0600 /dev/stdin <stage>/<file>`,
+then runs `/usr/bin/bash --norc <stage>/net-probe.sh`. The directory is removed
+after completion or failure. The script refuses root, independently resolves
+home using getent and never reads the inherited HOME. It exports SSL_CERT_FILE,
+CURL_CA_BUNDLE, REQUESTS_CA_BUNDLE and NODE_EXTRA_CA_CERTS, all pointing to
+`/etc/ssl/certs/ca-certificates.crt`. Each Windows/both host is tested with:
+
+```text
+/usr/bin/curl -q -sS --proto =https --max-time 20 -o /dev/null https://<host>/
+```
+
+Any HTTP status counts as reachable; TLS and connection failures are blocked.
+The script prints exactly one line, either
+`@@board step=net-probe status=ok code=NET_OK hosts=` (exit 0), or
+`@@board step=net-probe status=need-user code=NET_BLOCKED hosts=a,b` (exit 10).
+The Windows body validates the status, exit code and host names before
+returning the result. Setup failures return a single fail line and exit 20.
+
+Synthetic observations use `CAMPAIGN_BOARD_NETWORK_OBSERVATION` only when
+`CAMPAIGN_BOARD_TEST=1`. The JSON fixture supplies each host's DER root,
+reachability and Windows trust membership; fingerprint, key id and Mozilla
+membership are still derived by the library. Bash curl/getent/id hook paths
+also require that test gate; hooks outside test mode are refused. Production
+uses fixed absolute commands. Test hooks never bypass an actual root UID.

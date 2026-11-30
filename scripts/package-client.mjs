@@ -35,6 +35,8 @@ const REQUIRED_ARCHIVE_FILES = Object.freeze([
   "install/windows/lib/native.ps1",
   "install/windows/lib/entry.ps1",
   "install/windows/lib/phases.ps1",
+  "install/windows/lib/network.ps1",
+  "install/wsl/net-probe.sh",
   "install/windows/phase-test.ps1",
   "install/wsl/clone.sh",
   "INSTALL-WITH-CLAUDE.md",

@@ -23,6 +23,7 @@ const installerFiles = [
   "install/windows/elevated-wsl-install.ps1",
   "install/windows/lib/native.ps1",
   "install/windows/lib/entry.ps1",
+  "install/windows/lib/network.ps1", "install/wsl/net-probe.sh",
   "install/windows/lib/phases.ps1", "install/windows/phase-test.ps1", "install/wsl/clone.sh",
   "install/linux-apt-packages.txt", "install/wsl/root-provision.sh",
   "INSTALL-WITH-CLAUDE.md", "install/mac/bootstrap.sh",
@@ -529,8 +530,8 @@ it("golden-hash fixture is portable across native platforms", async () => {
   const tarHash = digest(gunzipSync(await fs.readFile(result.archive)));
   // Archive cleanup removes the installer ignore source and strips its comments.
   expect({ zipHash, tarHash }).toEqual({
-    zipHash: "3caf09c7603e618dcb614d243bfd7d8a771fcffbae53ca40fc9bb7a1007046c0",
-    tarHash: "45adf3429fd0a11031680f39b3bdbff57019623ed1a17b9721fa82c054fcdbf3",
+    zipHash: "3b40da621ef50e401743d23276a84ebed337992f0e5272403165fb4cd46a7359",
+    tarHash: "71aa9ae43e0661503c62bc0681ad5ba2ee0fafcf5953c09d92c3e43698d9eecd",
   });
   expect(await fs.readFile(result.checksum.replace(/\.sha256$/, '.info'), 'utf8'))
     .toBe(`# tar ${tarHash}\n# zlib ${process.versions.zlib}\n`);

@@ -4,13 +4,15 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib/native.ps1')
 . (Join-Path $PSScriptRoot 'lib/entry.ps1')
 . (Join-Path $PSScriptRoot 'lib/phases.ps1')
-$phase = if ($args.Count -eq 1 -and $args[0] -cin @('status', 'enable-wsl', 'wait-enable-wsl', 'distro')) { $args[0] } else { 'board' }
+. (Join-Path $PSScriptRoot 'lib/network.ps1')
+$phase = if ($args.Count -eq 1 -and $args[0] -cin @('status', 'enable-wsl', 'wait-enable-wsl', 'distro', 'network')) { $args[0] } else { 'board' }
 
 function Complete-Board {
-    param([string]$Status, [string]$Code, [int]$ExitCode, [string]$Attempt = '')
-    Write-Output (Get-BoardMessage $Code)
+    param([string]$Status, [string]$Code, [int]$ExitCode, [string]$Attempt = '', [string]$Hosts = '')
+    Write-Output (Get-BoardMessage $Code @{ hosts = $Hosts })
     $line = "@@board step=$phase status=$Status code=$Code"
     if ($Attempt -cmatch '\A[0-9a-f]{32}\z') { $line += " attempt=$Attempt" }
+    if ($Hosts) { $line += " hosts=$Hosts" }
     Write-Output $line
     exit $ExitCode
 }
@@ -22,8 +24,12 @@ if ($args.Count -gt 0 -and $args[0] -ceq 'source') {
     Complete-Board $result.Status $result.Code $result.ExitCode
 }
 
-if ($args.Count -ne 1 -or $args[0] -cnotin @('status', 'enable-wsl', 'wait-enable-wsl', 'distro')) { Complete-Board 'fail' 'USAGE' 2 }
+if ($args.Count -ne 1 -or $args[0] -cnotin @('status', 'enable-wsl', 'wait-enable-wsl', 'distro', 'network')) { Complete-Board 'fail' 'USAGE' 2 }
 try {
+    if ($phase -ceq 'network') {
+        $result = Invoke-PhaseNetwork
+        Complete-Board $result.Status $result.Code $result.ExitCode -Hosts ([string](Get-EntryOptionalField $result 'Hosts'))
+    }
     $state = Get-EntryRoot
     $phases = Join-Path $state 'phases'
     [void][IO.Directory]::CreateDirectory($phases)

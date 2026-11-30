@@ -3,14 +3,18 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib/native.ps1')
 . (Join-Path $PSScriptRoot 'lib/entry.ps1')
 . (Join-Path $PSScriptRoot 'lib/phases.ps1')
+. (Join-Path $PSScriptRoot 'lib/network.ps1')
 $phase = 'board'
 $result = New-PhaseResult 'fail' 'USAGE'
 if ($env:CAMPAIGN_BOARD_TEST -ceq '1' -and $args.Count -in @(1, 2)) {
     $name = if ($args.Count -eq 2) { [string]$args[1] } else { '' }
     $requested = [string]$args[0]
-    if ($requested -cin @('linux-name', 'root-script', 'provision', 'clone', 'node', 'python', 'claude-install', 'deps', 'browser', 'configure', 'doctor')) {
+    if ($requested -cin @('network', 'ca', 'net-probe', 'linux-name', 'root-script', 'provision', 'clone', 'node', 'python', 'claude-install', 'deps', 'browser', 'configure', 'doctor')) {
         $phase = $requested
         switch -CaseSensitive ($phase) {
+            'network' { if ($args.Count -eq 1) { $result = Invoke-PhaseNetwork } }
+            'ca' { $result = Invoke-PhaseCa $name }
+            'net-probe' { $result = Invoke-PhaseNetProbe $name }
             'linux-name' { if ($args.Count -eq 1) { $result = Get-PhaseLinuxName } }
             'root-script' { if ($args.Count -eq 1) { $result = Install-PhaseRootScript } }
             'provision' { $result = Invoke-PhaseProvision $name }
@@ -20,6 +24,9 @@ if ($env:CAMPAIGN_BOARD_TEST -ceq '1' -and $args.Count -in @(1, 2)) {
     }
 }
 # On PowerShell 5.1 redirected Hebrew may use OEM encoding; tests assert only the protocol line.
-Write-Output (Get-BoardMessage $result.Code)
-Write-Output "@@board step=$phase status=$($result.Status) code=$($result.Code)"
+$hostsText = [string](Get-EntryOptionalField $result 'Hosts')
+Write-Output (Get-BoardMessage $result.Code @{ hosts = $hostsText })
+$line = "@@board step=$phase status=$($result.Status) code=$($result.Code)"
+if ($hostsText) { $line += " hosts=$hostsText" }
+Write-Output $line
 exit $result.ExitCode
