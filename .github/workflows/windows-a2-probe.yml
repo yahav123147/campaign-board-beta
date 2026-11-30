@@ -1,0 +1,26 @@
+name: Windows A2 feasibility probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-a2-probe:
+    # Same public repository guard as Job A; never spend private runner minutes.
+    if: github.event.repository.private == false
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Probe secondary local user and WSL
+        shell: powershell
+        # Numeric evidence only. RUNNER_TEMP/a2 is never uploaded or printed.
+        run: node scripts/ci-windows-a2-probe.mjs

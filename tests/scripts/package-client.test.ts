@@ -1133,6 +1133,10 @@ it('ships the Windows release tools and workflow through the privacy scanner', a
   const root = await createRepository();
   const files = [
     'scripts/release-windows.mjs',
+    'scripts/ci-windows-install.mjs',
+    'scripts/ci-windows-a2-probe.mjs',
+    '.github/workflows/windows-install.yml',
+    '.github/workflows/windows-a2-probe.yml',
     'scripts/release-git.mjs',
     'scripts/release-verify-download.sh',
     'scripts/package-client.mjs',

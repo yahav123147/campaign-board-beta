@@ -2324,3 +2324,25 @@ timeout remains 60 minutes.
 cannot restart. Cleanup terminates only Ubuntu registered by this job, as
 recorded in the job folder, and never unregisters it. The driver switches to
 `board.ps1 start/wait` when the Windows worker merges.
+
+### Windows A2 feasibility probe
+
+`windows-a2-probe.yml` is dispatch-only on public GitHub-hosted Windows runners.
+Its public output is limited to `@@a2 step=<fixed-name> ok=<0|1> code=<integer>`
+and one `@@a2 summary` line; raw output and credentials are never published.
+Codes -1, -2 and 124 mean unavailable evidence, a failed prerequisite and timeout.
+`groups-only-users` is a separate observation; enumeration failure does not
+invalidate account creation. `profile` observes an existing non-ASCII profile
+path separately from logon success. Early WSL checks are named
+`*-wsl-status-before-install`; a non-zero `*-wsl-list` is expected with no distros.
+
+Summary fields: `start-process` and `schtask` mean the corresponding logon
+returned the expected SID and usable LOCALAPPDATA; `wsl-status` means the chosen
+method's fresh `wsl --status` succeeded after runner export; `import` means the
+second user imported the successfully exported archive; `run` means import,
+`/usr/bin/true` and the exact printf output all succeeded. Failed export skips
+import, and failed import skips run/printf, with code -2. Observation failures do
+not fail the driver; driver/cleanup errors do. Step deadlines total 2420 seconds; timeout cleanup adds overhead and may exceed
+the controller cap. The 41-minute controller cap, five-second kill grace and
+25-second parallel cleanup bound the probe at 41:30, excluding setup overhead,
+within the 45-minute workflow budget.
