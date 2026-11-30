@@ -464,17 +464,20 @@ export async function probeBoard({ request, clock, log, deadlineMs, checkLaunche
 }
 
 /** Pure orchestration. All effects, including time, are injected. @param {any} options */
-export async function runInstallation({ platform, env, runner, actions, clock, emit, record, diagnose }) {
+export async function runInstallation({ platform, env, runner, actions, clock, emit, record, diagnose, mode = 'a' }) {
+  const a2 = mode === 'a2';
+  if (!['a', 'a2'].includes(mode)) { emit('@@ci a2-refused=1'); return 2; }
   const reason = refusal(platform, env);
-  if (reason) { emit(reason); return 2; }
+  if (reason) { emit(a2 ? '@@ci a2-refused=1' : reason); return 2; }
   let context;
-  try { context = validPins(env); } catch { emit('Job A requires a valid GITHUB_REPOSITORY and GITHUB_SHA.'); return 2; }
+  try { context = validPins(env); } catch { emit(a2 ? '@@ci a2-refused=1' : 'Job A requires a valid GITHUB_REPOSITORY and GITHUB_SHA.'); return 2; }
   let active = '', expected = '', started = 0, result, recorded = false;
   const begin = (step, expectation) => { active = step; expected = expectation; started = clock.now(); result = undefined; recorded = false; };
   const report = async got => {
     const seconds = (clock.now() - started) / 1000;
     await record({ step: active, expected, got, seconds }); recorded = true;
-    emit(`@@ci step=${active} got=${got} seconds=${seconds.toFixed(2)}`);
+    emit(a2 ? `@@ci step=${active} result=${got} seconds=${Math.ceil(seconds)}`
+      : `@@ci step=${active} got=${got} seconds=${seconds.toFixed(2)}`);
   };
   const effect = async (name, expectation = 'ok') => {
     begin(name, expectation);
@@ -489,6 +492,12 @@ export async function runInstallation({ platform, env, runner, actions, clock, e
     assertProductEnvironment(spec.env, kind);
     result = await runner(spec);
     const parsed = parseProtocol(result, step);
+    // A2 exposes strictly parsed pairs, never arbitrary protocol extras.
+    if (a2) {
+      await report(accepted.includes(parsed.pair) ? parsed.pair : `unexpected/${parsed.pair}`);
+      ensure(accepted.includes(parsed.pair), 'CI_UNEXPECTED_RESULT');
+      return parsed;
+    }
     emit(parsed.line);
     await report(parsed.pair);
     if (parsed.code === 'RESTART_REQUIRED') emit('@@ci RESTART_REQUIRED: runner cannot restart; this is an installation finding.');
@@ -509,8 +518,9 @@ export async function runInstallation({ platform, env, runner, actions, clock, e
     Object.assign(context, await effect('release'));
     await product('bootstrap', 'bootstrap', [], 17 * MINUTE);
     await product('board', 'network', [], PHASE_MINUTES.network * MINUTE);
+    if (a2) await effect('a2-import', 'runner export and per-user import');
     const deadline = clock.now() + 30 * MINUTE;
-    let enabled = await product('board', 'enable-wsl', [], 10 * MINUTE);
+    let enabled = await product('board', 'enable-wsl', [], 10 * MINUTE, a2 ? ['skip/WSL_PRESENT'] : EXPECTED['enable-wsl']);
     // Final ok/skip needs no polling. wait-enable-wsl requires an elevation request.
     while (enabled.status === 'running') {
       begin('wait-enable-wsl', 'ok/WSL_ENABLED within 30 minutes');
@@ -538,7 +548,7 @@ export async function runInstallation({ platform, env, runner, actions, clock, e
     await effect('answers'); await phase('configure');
     await effect('doctor-baseline'); await phase('doctor');
     await effect('doctor-report', 'only claude-oauth fails without login');
-    await effect('onedrive-desktop');
+    await effect(a2 ? 'native-desktop' : 'onedrive-desktop');
     await product('board', 'shortcut', [context.name], PHASE_MINUTES.shortcut * MINUTE); await effect('check-shortcut', 'real Desktop link targeting System32 wsl.exe');
     // PROTOCOL first-start opens an independent visible console. Hosted runners
     // instead run the exact stored shortcut command in the background. launch.sh
@@ -552,16 +562,17 @@ export async function runInstallation({ platform, env, runner, actions, clock, e
     try { await effect('stop-board', 'diagnostic only'); }
     catch (error) {
       if (error?.message === 'CI_LAUNCH_EXITED') throw error;
-      emit('@@ci stop-after-kill=failed');
+      emit(a2 ? '@@ci a2-stop=failed' : '@@ci stop-after-kill=failed');
     }
-    await effect('preview-fixture', 'Windows HTTP 200 with landing fixture marker twice');
+    if (a2) emit('@@ci a2-preview=skipped');
+    else await effect('preview-fixture', 'Windows HTTP 200 with landing fixture marker twice');
     return 0;
   } catch (error) {
-    if (!recorded) await report(/^(?:CI_[A-Z_]+|PROTOCOL_ERROR)$/.test(error.message) ? error.message : 'CI_DRIVER_FAILED');
-    await diagnose(active, result);
+    if (!recorded) await report((a2 ? /^(?:CI_[A-Z0-9_]+|PROTOCOL_ERROR)$/ : /^(?:CI_[A-Z_]+|PROTOCOL_ERROR)$/).test(error.message) ? error.message : a2 ? 'CI_A2_FAILED' : 'CI_DRIVER_FAILED');
+    if (!a2) await diagnose(active, result);
     return 1;
   } finally {
-    try { await actions('cleanup', context); } catch { emit('@@ci cleanup=failed (diagnostic only)'); }
+    try { await actions('cleanup', context); } catch { emit(a2 ? '@@ci a2-cleanup=failed' : '@@ci cleanup=failed (diagnostic only)'); }
   }
 }
 
@@ -636,6 +647,13 @@ async function startBackground({ executable, args, env, directory, stem = 'launc
   } finally { await out.close(); await err.close(); }
 }
 
+export const SHORTCUT_CHECK = `${CURRENT}. (Join-Path ${RELEASE} 'install/windows/lib/native.ps1'); . (Join-Path ${RELEASE} 'install/windows/lib/entry.ps1'); . (Join-Path ${RELEASE} 'install/windows/lib/phases.ps1');
+Initialize-PhaseShellLink;
+$record = Get-Content -LiteralPath (Join-Path $env:LOCALAPPDATA 'CampaignBoard/shortcut.json') -Raw -Encoding UTF8 | ConvertFrom-Json;
+if (!(Test-Path -LiteralPath $record.Path -PathType Leaf) -or [IO.Path]::GetDirectoryName($record.Path) -ine [Environment]::GetFolderPath('Desktop') -or [IO.Path]::GetExtension($record.Path) -ine '.lnk') { throw 'CI_SHORTCUT_PATH' };
+$link = [BoardInstallShellLinkV1]::Read($record.Path);
+if ($link.TargetPath -ine (Join-Path ([Environment]::SystemDirectory) 'wsl.exe') -or $link.TargetPath -ine $record.TargetPath -or $link.Arguments -cne $record.Arguments -or $link.WorkingDirectory -ine $record.WorkingDirectory) { throw 'CI_SHORTCUT_TARGET' };`;
+
 /** Effects are injectable for tests (fetch, background starts, clock). @param {any} options */
 export function createActions({ root, directory, env, capture, emit, request = fetch, background = startBackground, clock = { now: Date.now, sleep } }) {
   const clean = productEnvironment(env, 'board');
@@ -659,12 +677,7 @@ export function createActions({ root, directory, env, capture, emit, request = f
     const result = await powershell(step, body, timeoutMs);
     ensure(!result.timedOut && result.exitCode === 0 && !result.truncated, 'CI_CHECK_FAILED'); return result.stdout;
   };
-  const shortcut = `${CURRENT}. (Join-Path ${RELEASE} 'install/windows/lib/native.ps1'); . (Join-Path ${RELEASE} 'install/windows/lib/entry.ps1'); . (Join-Path ${RELEASE} 'install/windows/lib/phases.ps1');
-Initialize-PhaseShellLink;
-$record = Get-Content -LiteralPath (Join-Path $env:LOCALAPPDATA 'CampaignBoard/shortcut.json') -Raw -Encoding UTF8 | ConvertFrom-Json;
-if (!(Test-Path -LiteralPath $record.Path -PathType Leaf) -or [IO.Path]::GetDirectoryName($record.Path) -ine [Environment]::GetFolderPath('Desktop') -or [IO.Path]::GetExtension($record.Path) -ine '.lnk') { throw 'CI_SHORTCUT_PATH' };
-$link = [BoardInstallShellLinkV1]::Read($record.Path);
-if ($link.TargetPath -ine (Join-Path ([Environment]::SystemDirectory) 'wsl.exe') -or $link.TargetPath -ine $record.TargetPath -or $link.Arguments -cne $record.Arguments -or $link.WorkingDirectory -ine $record.WorkingDirectory) { throw 'CI_SHORTCUT_TARGET' };`;
+  const shortcut = SHORTCUT_CHECK;
   return async (action, context) => {
     switch (action) {
       case 'wsl-install-evidence': {
@@ -1059,11 +1072,24 @@ async function tailFile(file) {
     } finally { await handle.close(); }
   } catch { return ''; }
 }
+export function selectMode(argv) {
+  if (!argv.length) return 'a';
+  if (argv.length === 1 && ['--a2', '--cleanup', '--build-zip'].includes(argv[0])) return argv[0].slice(2);
+  throw new Error('CI_ARGUMENT_INVALID');
+}
 export async function main(argv = process.argv.slice(2)) {
   const env = process.env, emit = line => process.stdout.write(line + '\n');
-  const reason = refusal(process.platform, env);
-  if (reason) { emit(reason); return 2; }
-  if (argv.length > 1 || (argv.length && !['--cleanup', '--build-zip'].includes(argv[0]))) { emit('Job A: invalid arguments.'); return 2; }
+  let mode;
+  // Preserve Job A's refusal-before-argument-validation ordering.
+  if (!argv.includes('--a2')) {
+    const reason = refusal(process.platform, env);
+    if (reason) { emit(reason); return 2; }
+  }
+  try { mode = selectMode(argv); } catch { emit(argv.includes('--a2') ? '@@ci a2-refused=1' : 'Job A: invalid arguments.'); return 2; }
+  if (mode === 'a2') {
+    const { runA2 } = await import('./ci-windows-install-a2.mjs');
+    return runA2({ platform: process.platform, env, emit });
+  }
   if (!env.RUNNER_TEMP || !env.LOCALAPPDATA) { emit('Job A requires RUNNER_TEMP and LOCALAPPDATA.'); return 2; }
   const directory = path.join(env.RUNNER_TEMP, 'job-a');
   await fs.mkdir(directory, { recursive: true });
@@ -1095,7 +1121,23 @@ export async function main(argv = process.argv.slice(2)) {
     },
   });
 }
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  try { process.exitCode = await main(); }
-  catch { process.stderr.write('Job A driver failed. Raw output remains in RUNNER_TEMP/job-a.\n'); process.exitCode = 1; }
+export function startMain(run = main) {
+  let settled = false;
+  const pendingExit = () => { if (!settled) process.exitCode = 13; };
+  process.on('beforeExit', pendingExit);
+  process.on('exit', pendingExit);
+  const finish = code => {
+    settled = true;
+    process.removeListener('beforeExit', pendingExit);
+    process.removeListener('exit', pendingExit);
+    process.exitCode = code;
+  };
+  // A2 imports the shared helpers from this module. Finish module evaluation
+  // before awaiting that adapter, avoiding a circular top-level-await deadlock.
+  Promise.resolve().then(run).then(finish).catch(() => {
+    process.stderr.write(process.argv.includes('--a2') ? '@@ci a2-driver=failed\n'
+      : 'Job A driver failed. Raw output remains in RUNNER_TEMP/job-a.\n');
+    finish(1);
+  });
 }
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) startMain();

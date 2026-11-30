@@ -2346,3 +2346,122 @@ not fail the driver; driver/cleanup errors do. Step deadlines total 2420 seconds
 the controller cap. The 41-minute controller cap, five-second kill grace and
 25-second parallel cleanup bound the probe at 41:30, excluding setup overhead,
 within the 45-minute workflow budget.
+
+### Windows installation under a Hebrew account (Job A2)
+
+`windows-install-a2.yml` is dispatch-only, public-repository-only, uses the same
+pinned checkout/setup-node actions as Job A, and runs on `windows-2025` with a
+60-minute job timeout. Invoke `node scripts/ci-windows-install.mjs --a2`. Other
+argument combinations are refused. The driver requires Windows, GitHub Actions,
+a GitHub-hosted runner, valid repository/commit pins and fresh runner storage.
+It reuses Job A's orchestration, literal product commands, protocol parser,
+release builder, bootstrap fake-curl, shortcut validation and stand-in login.
+
+One long-lived PowerShell controller creates the real local account named
+`דנה כהן`, with membership in Users only. It generates a random SecureString
+password in process and retains the PSCredential there through cleanup. There
+is no scheduled task, plaintext password conversion, password in Node, argv,
+environment, files or logs. Its request protocol consists only of an increasing
+integer ID, a fixed step name and an integer timeout. An ASCII stop marker asks
+for cleanup. Scripts are generated before startup; the account has read/execute
+access to them and write access only to shared capture files and its own profile.
+The controller owns request/result files, so the second user cannot replace
+commands or acknowledge requests. No caller-supplied command text is evaluated.
+
+Every product command and per-user check starts through
+`Start-Process -Credential -LoadUserProfile`. Each worker checks its SID, actual
+Windows username, Hebrew profile path including the space, and LOCALAPPDATA under
+that profile. It resolves USERPROFILE, LOCALAPPDATA, APPDATA and temporary folders
+for that user, removes inherited installer hooks, and applies exactly Job A's
+product hook allowlist: CI_RUNNER, TEST only for bootstrap/phase-test, and the two
+fake-curl settings only for bootstrap. No Windows-name override is used. WSL_UTF8
+and WSLENV are set only for the driver's raw WSL probes, never product commands.
+The account's own registry, state files, release directory, shell Desktop and
+WSL registration are used throughout; the product exercises its normal
+`\\wsl.localhost` transfers and Hebrew messages.
+
+The sequence and accepted results are:
+
+1. Check identity and absence of Ubuntu-24.04 for both runner and account; build
+   and stage the pinned release under the account; bootstrap `ok/BOOT_OK`;
+   production network `ok/NET_CLEAN`.
+2. Runner install `wsl --install -d Ubuntu-24.04 --no-launch --web-download`,
+   runner export to an atomically published archive, then account import
+   `wsl --import Ubuntu-24.04 <its LOCALAPPDATA destination> <archive> --version 2`
+   and root `/usr/bin/true`. Each command must exit zero. Registrations stay
+   separate. Neither account may have the distro before this experiment.
+3. Product enable-wsl must return `skip/WSL_PRESENT`. With a usable registered
+   distro, `board.ps1` takes this branch before the administrator check. An
+   elevation attempt, WSL_ENABLED, ADMIN_REQUIRED or restart request is red.
+   Distro must return `ok/DISTRO_OK`; `need-user/DISTRO_FIRST_RUN` is accepted
+   for at most three retries, five seconds apart, with the fourth call requiring
+   DISTRO_OK. The product checks registration state 1, WSL version 2, Ubuntu 24.04
+   and a successful root probe. WSL_MISSING, WORKER_PENDING and all failures are red.
+4. CA `skip/NET_CLEAN`; source `ok/SOURCE_SAVED`; seed the shipped wsl.conf;
+   linux-name `ok/LINUX_NAME_SAVED`; provision `ok/WSLCONF_UPDATED` or
+   `skip/WSLCONF_PRESENT`; reread the selected Linux name and compare wsl.conf
+   bytes. Hebrew is not a valid Linux name, so the product's normal candidate
+   selection tries board, board2 through board9. This fresh-account fixture must
+   select exactly `board`, both before and after provision. An invalid token
+   exposes length only; any other name fails without being printed.
+5. net-probe `ok/NET_OK`; clone `ok/CLONE_OK` or `skip/CLONE_PRESENT`;
+   node `ok/NODE_OK` or `skip/NODE_PRESENT`; python `ok/PYTHON_OK` or
+   `skip/PYTHON_PRESENT`; claude-install `ok/CLAUDE_INSTALLED` or
+   `skip/CLAUDE_PRESENT`; claude-status `need-user/CLAUDE_LOGIN`;
+   deps `ok/DEPS_OK` or `skip/DEPS_PRESENT`; browser `ok/BROWSER_OK` or
+   `skip/BROWSER_PRESENT`; fixture answers; configure `ok/CONFIGURE_OK` or
+   `ok/CONFIGURE_PRESENT`.
+6. Fresh doctor baseline; doctor `fail/DOCTOR_FAIL`, with exactly one appended
+   report whose only failed check is claude-oauth. Create and check the actual
+   unredirected `<account profile>/Desktop`; shortcut `ok/SHORTCUT_CREATED` or
+   `skip/SHORTCUT_PRESENT`, with the catalog filename and System32 wsl.exe target.
+7. Run the stored shortcut command as the account. Require exit 20 within five
+   minutes, the release's exact Hebrew doctor-gate message, and no HTTP answer
+   on ports 4310..4319 in that user's session. Then install the fixed stand-in
+   credentials, require the real CLI's loggedIn/Max result, and rerun doctor for
+   `ok/DOCTOR_OK` and one fresh report with OAuth/Max passing and no failures.
+8. Launch the stored shortcut as the account, preserving its PID and creation
+   time. Require a live launcher and two HTTP 200 responses with the board's
+   Hebrew/RTL root, font and Next.js markers. First allow five minutes for
+   Invoke-WebRequest in the account's session, with no redirects and the same
+   markers twice. Emit `@@ci a2-fetch-user=1` on success (0 on failure, which
+   fails the job). Only after that confirmation, probe from the runner for
+   30 seconds and require a second matching response. Emit the independent
+   `@@ci a2-fetch-runner=0|1` result and the verified user-session port. Runner
+   reachability is diagnostic; user-session reachability is required. A launcher
+   that exits before stopping the board fails the run. Release-catalog launcher
+   and browser text is matched privately and exposed only as fixed numeric
+   flags and opened/url/none. Stop evidence records taskkill's numeric exit and
+   whether the account's board ports still answer within 30 seconds. The optional preview
+   fixture is skipped (`@@ci a2-preview=skipped`) to reserve the 60-minute budget.
+9. Stop the board and clean up. Only registrations absent before this job's own
+   install/import attempt may be terminated, including partial registrations.
+   Never unregister anything. The runner registration remains the runner's;
+   the disposable account may remain. Final cleanup codes are numeric evidence.
+   Missing completion evidence, forced controller shutdown, or a nonzero
+   cleanup code fails the job even if installation succeeded.
+
+All product phase bounds remain Job A's bounds, capped by the aggregate budget.
+The controller accepts work for at most 52 minutes. User launches run in bounded
+in-process runspaces, so a blocked Start-Process can be cancelled without losing
+its credential. Worker PID cancellation prevents a late launch from doing work.
+PID-file cancellation validates the account SID, powershell.exe image and
+creation time before killing; skipped targets are recorded privately.
+Node has a 54-minute controller watchdog, a five-second taskkill bound and
+a further five seconds to confirm direct-kill fallback termination;
+normal close reserves up to 90 seconds for credential-owned cleanup (user cleanup
+45 seconds plus cancellation overhead, runner terminate 30 seconds). Controller
+shutdown does not wait on abandoned runspace threads. Workflow setup shares the
+remaining six minutes. Exhausting any bound is a failure, not a skipped phase.
+
+Public driver output is only fixed `@@ci` words/codes and integers, plus the
+fixed Linux-name token `board`. Strictly parsed unexpected phase pairs are
+reported as `result=unexpected/<status>/<CODE>` before failure; worker failures
+use numeric exits (101-115 for fixed worker tokens, 124 for timeout/cancel,
+125 for an unclassified failure). Raw product `@@board` lines, host lists,
+usernames, paths and Hebrew text are never forwarded. A2 disables diagnostics
+instead of extending Job A's runner-home redactor to another home. No raw log,
+artifact or second-account summary is published. Test coverage exercises the
+injected orchestration/controller, generated PowerShell boundaries, workflow
+pins and archive privacy scanner; actual secondary logon, ACL inheritance,
+import and cross-session forwarding still require a real public Windows run.

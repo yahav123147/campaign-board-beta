@@ -1,0 +1,397 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { EventEmitter } from 'node:events';
+import { spawnSync } from 'node:child_process';
+import { afterEach, expect, it, vi } from 'vitest';
+import { createRequire } from 'node:module';
+import { runInstallation, selectMode, productCommand, WSL_CONF, BOARD_MARKER } from '../../scripts/ci-windows-install.mjs';
+import { a2Scripts, createController, createA2Actions, createA2Runner, closeA2, requestLine, runA2, A2_STEPS } from '../../scripts/ci-windows-install-a2.mjs';
+const yaml = createRequire(import.meta.url)('js-yaml');
+const env = { GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted', GITHUB_REPOSITORY: 'fixture-owner/fixture-project', GITHUB_SHA: 'a'.repeat(40) };
+const roots: string[] = [];
+afterEach(async () => { vi.useRealTimers(); await Promise.all(roots.splice(0).map(root => fs.rm(root, { recursive: true, force: true }))); });
+const temp = async () => { const root = await fs.mkdtemp(path.join(os.tmpdir(), 'a2-install-')); roots.push(root); return root; };
+const publicLine = /^@@ci (?:step=[a-z0-9-]+ result=(?:unexpected\/)?(?:[a-z-]+|[A-Z0-9_]+)(?:\/[A-Z0-9_]+)? seconds=\d+|a2-[a-z-]+=(?:[a-z0-9_-]+|\d+))$/;
+function harness(overrides: Record<string, string[]> = {}) {
+  const events: string[] = [], output: string[] = [];
+  let doctors = 0;
+  const pairs: Record<string, string> = { bootstrap: 'ok/BOOT_OK', network: 'ok/NET_CLEAN', 'enable-wsl': 'skip/WSL_PRESENT', distro: 'ok/DISTRO_OK', ca: 'skip/NET_CLEAN', source: 'ok/SOURCE_SAVED', 'linux-name': 'ok/LINUX_NAME_SAVED', provision: 'ok/WSLCONF_UPDATED', 'net-probe': 'ok/NET_OK', clone: 'ok/CLONE_OK', node: 'ok/NODE_OK', python: 'ok/PYTHON_OK', 'claude-install': 'ok/CLAUDE_INSTALLED', 'claude-status': 'need-user/CLAUDE_LOGIN', deps: 'ok/DEPS_OK', browser: 'ok/BROWSER_OK', configure: 'ok/CONFIGURE_OK', shortcut: 'ok/SHORTCUT_CREATED' };
+  const options = { mode: 'a2', platform: 'win32', env, clock: { now: () => 0, sleep: async () => {} },
+    runner: async (spec: { step: string }) => {
+      events.push(spec.step);
+      const [status, code] = (overrides[spec.step]?.shift() ?? (spec.step === 'doctor' ? doctors++ ? 'ok/DOCTOR_OK' : 'fail/DOCTOR_FAIL' : pairs[spec.step])).split('/');
+      return { stdout: `private Hebrew path\n@@board step=${spec.step} status=${status} code=${code}\n`, exitCode: ({ ok: 0, skip: 0, 'need-user': 10, fail: 20, running: 30 } as Record<string, number>)[status] };
+    }, actions: async (step: string) => { events.push(step); if (step === 'linux-user') return 'board'; if (step === 'release') return { curlPrefix: 'C:/temp/fake-curl.mjs' }; },
+    emit: (line: string) => output.push(line), record: async () => {}, diagnose: vi.fn(),
+  };
+  return { options, events, output };
+}
+it('selects only the supported modes', () => {
+  expect(selectMode([])).toBe('a'); expect(selectMode(['--a2'])).toBe('a2');
+  expect(selectMode(['--cleanup'])).toBe('cleanup'); expect(selectMode(['--build-zip'])).toBe('build-zip');
+  for (const argv of [['a2'], ['--a2', '--cleanup'], ['--a2', 'extra']]) expect(() => selectMode(argv)).toThrow();
+});
+it.each(['darwin', 'linux', 'win32'])('refuses unsupported A2 execution before any writes or spawn: %s', async platform => {
+  const spawnProcess = vi.fn(); const output: string[] = [];
+  expect(await runA2({ platform, env: platform === 'win32' ? { ...env, RUNNER_ENVIRONMENT: 'self-hosted' } : env, spawnProcess, emit: (line: string) => output.push(line) })).toBe(2);
+  expect(spawnProcess).not.toHaveBeenCalled(); expect(output).toEqual(['@@ci a2-refused=1']);
+});
+it('reuses Job A phases with import before enable, native Desktop, login and HTTP, without preview', async () => {
+  const h = harness(); expect(await runInstallation(h.options)).toBe(0);
+  expect(h.events).toEqual(['preflight', 'release', 'bootstrap', 'network', 'a2-import', 'enable-wsl', 'record-distro', 'distro', 'ca', 'source', 'seed-wslconf', 'linux-name', 'linux-user', 'provision', 'linux-user', 'check-wslconf', 'net-probe', 'clone', 'node', 'python', 'claude-install', 'claude-status', 'deps', 'browser', 'answers', 'configure', 'doctor-baseline', 'doctor', 'doctor-report', 'native-desktop', 'shortcut', 'check-shortcut', 'launch-gate', 'stand-in-login', 'doctor-baseline', 'doctor', 'doctor-report', 'launch-board', 'stop-board', 'cleanup']);
+  for (const line of h.output) expect(line).toMatch(publicLine);
+  expect(h.output).toContain('@@ci a2-preview=skipped');
+});
+it.each(['ok/WSL_ENABLED', 'running/UAC_STARTED', 'need-user/ADMIN_REQUIRED'])('requires skip/WSL_PRESENT after import, rejects %s without runner evidence probes', async pair => {
+  const h = harness({ 'enable-wsl': [pair] }); expect(await runInstallation(h.options)).toBe(1);
+  expect(h.events).not.toContain('distro'); expect(h.events).not.toContain('wsl-install-evidence');
+  expect(h.options.diagnose).not.toHaveBeenCalled(); expect(h.events.at(-1)).toBe('cleanup');
+  expect(h.output).toContain(`@@ci step=enable-wsl result=unexpected/${pair} seconds=0`);
+  for (const line of h.output) expect(line).toMatch(publicLine);
+});
+it('bounds first-run retries and requires final DISTRO_OK', async () => {
+  const h = harness({ distro: ['need-user/DISTRO_FIRST_RUN', 'ok/DISTRO_OK'] });
+  expect(await runInstallation(h.options)).toBe(0); expect(h.events.filter(x => x === 'distro')).toHaveLength(2);
+  const fail = harness({ distro: Array(4).fill('need-user/DISTRO_FIRST_RUN') });
+  expect(await runInstallation(fail.options)).toBe(1); expect(fail.events.filter(x => x === 'distro')).toHaveLength(4);
+});
+it('constrains the controller protocol to fixed steps and numeric ASCII identifiers', () => {
+  for (const step of A2_STEPS) expect(requestLine(1, step, 1000)).toMatch(/^1 [a-z-]+ 1000\n$/);
+  for (const step of ['password', '../bootstrap', 'bootstrap\nshutdown', '\u05d3\u05e0\u05d4']) expect(() => requestLine(1, step, 1000)).toThrow();
+  for (const id of [0, -1, 1.5, Infinity]) expect(() => requestLine(id, 'bootstrap', 1000)).toThrow();
+  for (const bound of [0, -1, Infinity, 3600001]) expect(() => requestLine(1, 'bootstrap', bound)).toThrow();
+});
+it('keeps credentials inside one controller, uses only Start-Process, and preserves exact Job A product text', () => {
+  const scripts = a2Scripts({ repository: env.GITHUB_REPOSITORY, commit: env.GITHUB_SHA, node: 'C:/node/node.exe' });
+  const all = Object.values(scripts).join('\n'); const controller = scripts['controller.ps1'];
+  expect(all).not.toMatch(/[^\x00-\x7f]|[\u2013\u2014]/);
+  expect(controller).toContain('RandomNumberGenerator'); expect(controller).toContain('New-Object Security.SecureString');
+  expect(controller).toContain('-Password $credential.Password'); expect(controller).toContain('-Credential $credential -LoadUserProfile');
+  expect(controller).toContain("Get-LocalGroup -SID 'S-1-5-32-545'");
+  expect(controller).toContain('[char]1491, [char]1504, [char]1492, [char]32, [char]1499, [char]1492, [char]1503');
+  expect(all).not.toMatch(/ScheduledTask|GetNetworkCredential|ConvertFrom-SecureString|Export-Clixml|Start-Transcript|--unregister/);
+  expect(all).toContain("@('--install', '-d', 'Ubuntu-24.04', '--no-launch', '--web-download')");
+  expect(all).toContain("@('--import', 'Ubuntu-24.04', $destination");
+  expect(all).toContain("@('-d', 'Ubuntu-24.04', '-u', 'root', '--', '/usr/bin/true')");
+  expect(all).not.toContain('CAMPAIGN_BOARD_WINDOWS_NAME');
+  for (const [kind, step, args] of [['bootstrap', 'bootstrap', []], ['board', 'source', [env.GITHUB_REPOSITORY, env.GITHUB_SHA]], ['phase', 'node', ['a2_linux_name']]] as const) {
+    expect(scripts['worker.ps1']).toContain(productCommand(kind, step, [...args]).args.at(-1)!.replaceAll("'", "''"));
+  }
+  expect(scripts['worker.ps1']).toContain('[Environment]::GetFolderPath');
+  expect(scripts['worker.ps1']).toContain('Invoke-WebRequest');
+  expect(scripts['worker.ps1']).toContain('MaximumRedirection 0');
+});
+it('sends only fixed requests to one long-lived process with no credentials in spawn arguments, environment or files', async () => {
+  const directory = await temp(); const calls: unknown[] = [];
+  const child = Object.assign(new EventEmitter(), { pid: 321, kill: vi.fn() });
+  const bridge = await createController({ directory, env, spawnProcess: (exe: string, args: string[], options: unknown) => { calls.push({ exe, args, options }); return child; } });
+  const pending = bridge.request('network', 1000);
+  let request = '';
+  for (let i = 0; i < 100 && !request; i++) { request = await fs.readFile(path.join(directory, 'request.txt'), 'utf8').catch(() => ''); if (!request) await new Promise(r => setTimeout(r, 5)); }
+  expect(request).toBe('1 network 1000\n');
+  await fs.writeFile(path.join(directory, 'shared', '1.stdout'), '@@board step=network status=ok code=NET_CLEAN\n');
+  await fs.writeFile(path.join(directory, 'shared', '1.stderr'), 'private diagnostic');
+  await fs.writeFile(path.join(directory, '1.result'), '0\n');
+  expect(await pending).toMatchObject({ exitCode: 0, timedOut: false });
+  expect(calls).toHaveLength(1); expect(JSON.stringify(calls)).not.toMatch(/password|credential|secure/i);
+  child.emit('exit', 0); await bridge.close();
+});
+it('pins the dispatch-only public workflow and excludes raw evidence publication', async () => {
+  const source = await fs.readFile('.github/workflows/windows-install-a2.yml', 'utf8'); const doc = yaml.load(source);
+  const existing = yaml.load(await fs.readFile('.github/workflows/windows-install.yml', 'utf8'));
+  expect(doc.on).toEqual({ workflow_dispatch: null }); expect(doc.permissions).toEqual({ contents: 'read' });
+  const job = doc.jobs['windows-install-a2']; expect(Object.keys(doc.jobs)).toHaveLength(1);
+  expect(job.if).toBe('github.event.repository.private == false'); expect(job['runs-on']).toBe('windows-2025'); expect(job['timeout-minutes']).toBe(60);
+  expect(job.steps.filter((step: { uses?: string }) => step.uses)).toEqual(existing.jobs['windows-install'].steps.filter((step: { uses?: string }) => step.uses));
+  expect(job.steps.at(-1).run).toBe('node scripts/ci-windows-install.mjs --a2');
+  expect(source).not.toMatch(/upload-artifact|secrets\.|Get-Content|GITHUB_STEP_SUMMARY/);
+});
+
+function actionHarness(values: Record<string, string> = {}) {
+  const steps: string[] = [], output: string[] = [];
+  const bridge = { request: vi.fn(async (step: string, ms: number) => {
+    expect(ms).toBeGreaterThan(0); steps.push(step);
+    return { stdout: values[step] ?? '', exitCode: 0, timedOut: false, truncated: false };
+  }) };
+  let time = 0;
+  const clock = { now: () => time, sleep: async (ms: number) => { time += ms; } };
+  const request = vi.fn(async () => { time += 1000; throw new Error('private session URL'); });
+  const actions = createA2Actions({ bridge, directory: '/unused', root: '/unused', env, capture: vi.fn(),
+    emit: (line: string) => output.push(line), request, clock });
+  return { actions, steps, output, bridge, request };
+}
+it('does not send arbitrary action names or unsafe derived names to the controller or public log', async () => {
+  const h = actionHarness({ 'linux-user': '\u05d3\u05e0\u05d4 password@example.invalid' });
+  await expect(h.actions('linux-user', {})).rejects.toThrow();
+  expect(h.output).toEqual(['@@ci a2-linux-name-length=28']);
+  await expect(h.actions('injected-command', {})).rejects.toThrow(); expect(h.steps).toEqual(['linux-user']);
+});
+it('uses account requests for state, doctor, wsl.conf and the native Desktop checks', async () => {
+  const values: Record<string, string> = { 'linux-user': 'board', 'seed-original': Buffer.from('[boot]\nsystemd=true\n').toString('base64'), 'doctor-log': '' };
+  values['check-wslconf'] = Buffer.from('[boot]\nsystemd=true\n' + WSL_CONF + '[user]\ndefault=board\n').toString('base64');
+  const h = actionHarness(values); const context = { name: 'board', standInLogin: false };
+  for (const step of ['seed-wslconf', 'linux-user', 'check-wslconf', 'answers', 'native-desktop', 'check-shortcut', 'doctor-baseline']) await h.actions(step, context);
+  values['doctor-log'] = JSON.stringify({ checks: [{ id: 'claude-oauth', status: 'fail' }] }) + '\n';
+  await h.actions('doctor-report', context);
+  await h.actions('doctor-baseline', context);
+  values['doctor-log'] += JSON.stringify({ checks: [{ id: 'claude-oauth', status: 'pass' }, { id: 'claude-max-subscription', status: 'pass' }] }) + '\n';
+  await h.actions('doctor-report', { ...context, standInLogin: true });
+  expect(h.steps).toEqual(['seed-original', 'seed-wslconf', 'linux-user', 'check-wslconf', 'answers', 'native-desktop', 'check-shortcut', 'doctor-log', 'doctor-log', 'doctor-log', 'doctor-log']);
+  for (const line of h.output) expect(line).toMatch(publicLine);
+});
+it.each(['stale', 'multiple', 'other-failure'])('rejects a %s doctor report', async kind => {
+  const values = { 'doctor-log': '' }; const h = actionHarness(values);
+  await h.actions('doctor-baseline', { name: 'board' });
+  const report = JSON.stringify({ checks: [{ id: kind === 'other-failure' ? 'node' : 'claude-oauth', status: 'fail' }] }) + '\n';
+  values['doctor-log'] = kind === 'stale' ? '' : kind === 'multiple' ? report + report : report;
+  await expect(h.actions('doctor-report', { name: 'board' })).rejects.toThrow();
+});
+it('confirms the user session before probing and separately reports runner failure', async () => {
+  const h = actionHarness({ 'linux-user': 'board', 'fetch-board': '4312' });
+  await h.actions('linux-user', {}); await h.actions('launch-board', { name: 'board' });
+  expect(h.steps).toContain('fetch-board'); expect(h.request).toHaveBeenCalled();
+  expect(h.steps.at(-1)).toBe('launch-status');
+  expect(h.output).toContain('@@ci a2-fetch-user=1'); expect(h.output).toContain('@@ci a2-fetch-runner=0'); expect(h.output).toContain('@@ci a2-board-port=4312');
+});
+it.each([4310, 4312])('counts runner responses only on the user board port %s and keeps checking the launcher', async boardPort => {
+  const calls: string[] = [], output: string[] = [];
+  const request = vi.fn(async () => {
+    expect(calls).toContain('fetch-board');
+    return { status: 200, text: async () => BOARD_MARKER + '--font-heebo /_next/' };
+  });
+  const actions = createA2Actions({ bridge: { request: async (step: string) => { calls.push(step); return { stdout: step === 'linux-user' ? 'board' : step === 'fetch-board' ? String(boardPort) : '', exitCode: 0 }; } },
+    emit: (line: string) => output.push(line), request, clock: { now: () => 0, sleep: async () => {} } });
+  await actions('linux-user', {}); await actions('launch-board', { name: 'board' });
+  expect(request).toHaveBeenCalledTimes(11); expect(calls).toContain('fetch-board');
+  expect(calls.filter(step => step === 'launch-status').length).toBeGreaterThanOrEqual(3);
+  expect(output).toContain('@@ci a2-fetch-user=1'); expect(output).toContain(`@@ci a2-fetch-runner=${Number(boardPort === 4310)}`);
+});
+it('does not turn an exited launcher into an HTTP fallback success', async () => {
+  const h = actionHarness({ 'linux-user': 'board', 'fetch-board': '4310' });
+  await h.actions('linux-user', {});
+  h.bridge.request.mockImplementation(async step => ({ stdout: '', exitCode: step === 'launch-status' ? 125 : 0, timedOut: false, truncated: false }));
+  await expect(h.actions('launch-board', { name: 'board' })).rejects.toThrow();
+  expect(h.output).not.toContain('@@ci a2-fetch-runner=1');
+  await expect(h.actions('stop-board', {})).rejects.toThrow('CI_LAUNCH_EXITED');
+});
+it('bounds an unacknowledged request and controller shutdown, with no further requests accepted', async () => {
+  const directory = await temp(); let time = 0;
+  const child = Object.assign(new EventEmitter(), { pid: 444, kill: vi.fn() });
+  const calls: { exe: string; args: string[] }[] = [];
+  const bridge = await createController({ directory, env, clock: { now: () => time, sleep: async (ms: number) => { time += ms; } },
+    spawnProcess: (exe: string, args: string[]) => {
+      calls.push({ exe, args });
+      if (exe === 'powershell.exe') return child;
+      const killer = Object.assign(new EventEmitter(), { kill: vi.fn() });
+      queueMicrotask(() => { child.emit('exit', 1); killer.emit('exit', 0); }); return killer;
+    } });
+  await expect(bridge.request('identity', 100)).rejects.toThrow('CI_A2_TIMEOUT');
+  await expect(bridge.request('network', 100)).rejects.toThrow('CI_A2_CONTROLLER');
+  expect(await bridge.close()).toEqual({ user: -1, runner: -1, complete: false });
+  expect(calls.at(-1)).toEqual({ exe: 'taskkill.exe', args: ['/PID', '444', '/T', '/F'] });
+  expect(await fs.readFile(path.join(directory, 'stop'), 'utf8')).toBe('1');
+  expect(time).toBeLessThan(111000);
+});
+it.each(['throw', 'error'])('handles controller spawn %s without exposing exception text', async failure => {
+  const directory = await temp();
+  const child = Object.assign(new EventEmitter(), { kill: vi.fn() });
+  const pending = createController({ directory, env, spawnProcess: () => {
+    if (failure === 'throw') throw new Error('private');
+    queueMicrotask(() => child.emit('error', new Error('private'))); return child;
+  } });
+  if (failure === 'throw') await expect(pending).rejects.toThrow('private');
+  else {
+    const bridge = await pending;
+    await expect(bridge.request('identity', 1000)).rejects.toThrow('CI_A2_CONTROLLER');
+    await bridge.close();
+  }
+});
+it('retains bounded cleanup, PID cancellation, registration ownership and protected script ACLs', () => {
+  const { 'controller.ps1': controller, 'worker.ps1': worker } = a2Scripts({ repository: env.GITHUB_REPOSITORY, commit: env.GITHUB_SHA, node: 'C:/node/node.exe' });
+  expect(controller).toContain('$ps.BeginStop($null, $null)');
+  expect(controller).toContain('Stop-A2Worker ((Join-Path $shared $Id)'); expect(worker).toContain("'.pid.cancel'");
+  expect(controller).toContain('$acl.SetAccessRuleProtection($true, $false)');
+  expect(controller).toContain("'ReadAndExecute'"); expect(controller).toContain("'Modify'");
+  expect(controller).toContain('if ($runnerOwned)'); expect(controller).toContain("if (Runner-Registered) { throw 'DISTRO_PREEXISTING' }");
+  expect(worker).toContain("if (Registered) { throw 'DISTRO_PREEXISTING' }");
+  expect(worker).toContain("if ([IO.File]::Exists((Join-Path $shared 'user-owned')))");
+  expect(controller).toContain("Run-User 'cleanup' '99999' 45000"); expect(controller).toContain('[Environment]::Exit(0)');
+  expect(worker).toContain('$p.StartTime.ToUniversalTime().Ticks -ne $record.ticks');
+  expect(controller.indexOf("[IO.File]::Move($temporary")).toBeGreaterThan(controller.indexOf("@('--export'"));
+  expect(controller).toContain("$step -eq 'import' -and !$exported");
+});
+
+it.each([[], ['--a2'], ['--a2', '--cleanup']].map(argv => ({ argv })))('the real CLI refuses unsupported execution without an import deadlock: $argv', ({ argv }) => {
+  const result = spawnSync(process.execPath, ['scripts/ci-windows-install.mjs', ...argv], {
+    env: { ...process.env, RUNNER_ENVIRONMENT: 'self-hosted' }, encoding: 'utf8', timeout: 5000,
+  });
+  expect(result.status).toBe(2); expect(result.stderr).toBe('');
+  if (argv.includes('--a2')) expect(result.stdout).toBe('@@ci a2-refused=1\n');
+});
+
+it.each(['pending', 'resolved', 'rejected', 'explicit-exit'])('keeps the CLI exit red until main settles: %s', kind => {
+  const body = kind === 'pending' ? '() => new Promise(() => {})'
+    : kind === 'resolved' ? 'async () => 0'
+    : kind === 'rejected' ? 'async () => { throw Error("private"); }'
+    : '() => { process.exit(0); }';
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e',
+    `import { startMain } from './scripts/ci-windows-install.mjs'; startMain(${body});`],
+  { encoding: 'utf8', timeout: 5000 });
+  expect(result.status).toBe(kind === 'resolved' ? 0 : kind === 'rejected' ? 1 : 13);
+  expect(result.stderr).not.toContain('private');
+});
+it('preserves Job A invalid-argument and refusal messages', () => {
+  for (const hosted of [true, false]) {
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', `
+      import { main } from './scripts/ci-windows-install.mjs';
+      Object.defineProperty(process, 'platform', { value: 'win32' });
+      process.exitCode = await main(['--invalid']);
+    `], { encoding: 'utf8', timeout: 5000, env: { ...process.env, ...env, RUNNER_ENVIRONMENT: hosted ? 'github-hosted' : 'self-hosted' } });
+    expect(result.status).toBe(2);
+    expect(result.stdout).not.toContain('a2-refused');
+    if (hosted) expect(result.stdout).toBe('Job A: invalid arguments.\n');
+    else expect(result.stdout).toContain('github-hosted');
+  }
+});
+it.each(['runnername', 'board2'])('rejects valid but unexpected derived Linux name %s', async name => {
+  const h = actionHarness({ 'linux-user': name });
+  await expect(h.actions('linux-user', {})).rejects.toThrow('CI_A2_LINUX_NAME');
+  expect(h.output.join('\n')).not.toContain(`a2-linux-name=${name}`);
+});
+it('ignores unused import progress truncation but rejects truncated evidence', async () => {
+  const h = actionHarness();
+  h.bridge.request.mockImplementation(async () => ({ stdout: 'progress', exitCode: 0, truncated: true, timedOut: false }));
+  await h.actions('a2-import', {});
+  expect(h.steps).toEqual([]);
+  expect(h.bridge.request.mock.calls.map(call => call[0])).toEqual(['runner-install', 'runner-export', 'import']);
+  await expect(h.actions('linux-user', {})).rejects.toThrow();
+  h.bridge.request.mockImplementation(async () => ({ stdout: '', exitCode: 104, truncated: true, timedOut: false }));
+  await expect(h.actions('a2-import', {})).rejects.toThrow();
+  expect(h.output).toContain('@@ci a2-worker-exit=104');
+});
+it('does not probe the runner before the user has confirmed the board', async () => {
+  const h = actionHarness({ 'linux-user': 'board', 'fetch-board': 'invalid' });
+  await h.actions('linux-user', {});
+  await expect(h.actions('launch-board', { name: 'board' })).rejects.toThrow();
+  expect(h.request).not.toHaveBeenCalled();
+  expect(h.output).toContain('@@ci a2-fetch-user=0');
+});
+it.each([
+  { user: 0, runner: 0, complete: true, expected: 0 },
+  { user: 0, runner: 0, complete: false, expected: 1 },
+  { user: -1, runner: -1, complete: false, expected: 1 },
+  { user: 124, runner: 0, complete: true, expected: 1 },
+  { user: 0, runner: 1, complete: true, expected: 1 },
+])('decides A2 success after shutdown: %j', async ({ expected, ...result }) => {
+  const output: string[] = [];
+  const bridge = { close: async () => result };
+  expect(await closeA2(bridge, 0, (line: string) => output.push(line))).toBe(expected);
+  expect(await closeA2(bridge, 1, () => {})).toBe(1);
+  expect(output).toContain(`@@ci a2-user-cleanup=${result.user}`);
+  expect(output).toContain(`@@ci a2-runner-cleanup=${result.runner}`);
+});
+it('makes a shutdown exception red without exposing raw text', async () => {
+  const output: string[] = [];
+  expect(await closeA2({ close: async () => { throw Error('private'); } }, 0, (line: string) => output.push(line))).toBe(1);
+  expect(output).toEqual(['@@ci a2-cleanup=failed']);
+});
+
+it.each(['nonzero', 'error', 'hung', 'zero-without-controller-exit', 'throw'])('uses and confirms direct-kill fallback when taskkill is %s', async failure => {
+  const directory = await temp(); let time = 0;
+  const child = Object.assign(new EventEmitter(), { pid: 444, kill: vi.fn(() => { child.emit('exit', 1); }), unref: vi.fn() });
+  const killer = Object.assign(new EventEmitter(), { kill: vi.fn(), unref: vi.fn() });
+  const bridge = await createController({ directory, env, clock: { now: () => time, sleep: async (ms: number) => { time += ms; } },
+    spawnProcess: (exe: string) => {
+      if (exe === 'powershell.exe') return child;
+      if (failure === 'throw') throw Error('private');
+      queueMicrotask(() => {
+        if (failure === 'error') killer.emit('error', Error('private'));
+        if (failure === 'nonzero') killer.emit('exit', 1);
+        if (failure === 'zero-without-controller-exit') killer.emit('exit', 0);
+      });
+      return killer;
+    } });
+  // Even a cleanup file cannot make a forced shutdown green.
+  await fs.writeFile(path.join(directory, 'cleanup.result'), '0 0\n');
+  expect(await bridge.close()).toEqual({ user: 0, runner: 0, complete: false });
+  expect(child.kill).toHaveBeenCalledOnce();
+  expect(child.unref).not.toHaveBeenCalled();
+  expect(time).toBeLessThanOrEqual(100000);
+  if (failure === 'hung') expect(killer.kill).toHaveBeenCalledOnce();
+});
+it('fails bounded shutdown if neither taskkill nor direct kill terminates the controller', async () => {
+  const directory = await temp(); let time = 0;
+  const child = Object.assign(new EventEmitter(), { pid: 444, kill: vi.fn(), unref: vi.fn() });
+  const bridge = await createController({ directory, env, clock: { now: () => time, sleep: async (ms: number) => { time += ms; } },
+    spawnProcess: (exe: string) => {
+      if (exe === 'powershell.exe') return child;
+      const killer = Object.assign(new EventEmitter(), { kill: vi.fn() });
+      queueMicrotask(() => killer.emit('exit', 1)); return killer;
+    } });
+  await expect(bridge.close()).rejects.toThrow('CI_A2_CONTROLLER_TERMINATION');
+  expect(child.kill).toHaveBeenCalledOnce(); expect(child.unref).toHaveBeenCalledOnce();
+  expect(time).toBeLessThanOrEqual(100000);
+});
+it.each(['0 0\n', '', 'private', '0 0\nextra'])('requires valid completion evidence after natural controller exit: %j', async result => {
+  const directory = await temp();
+  const child = Object.assign(new EventEmitter(), { pid: 444, kill: vi.fn() });
+  const bridge = await createController({ directory, env, spawnProcess: () => child });
+  if (result) await fs.writeFile(path.join(directory, 'cleanup.result'), result);
+  child.emit('exit', 0);
+  expect((await bridge.close()).complete).toBe(result === '0 0\n');
+  expect(child.kill).not.toHaveBeenCalled();
+});
+it('guards PID-file kills and preserves worker fixture details in generated scripts', () => {
+  const scripts = a2Scripts({ repository: env.GITHUB_REPOSITORY, commit: env.GITHUB_SHA, node: 'C:/node/node.exe' });
+  const common = scripts['common.ps1'].split('function Stop-A2Worker')[1];
+  const kill = common.indexOf('Stop-Tree $workerId');
+  for (const guard of ["$process.Name -ine 'powershell.exe'", '$process.CreationDate.ToUniversalTime() -lt $Started', '$owner.Sid -cne $OwnerSid']) {
+    expect(common.indexOf(guard)).toBeGreaterThan(0); expect(common.indexOf(guard)).toBeLessThan(kill);
+  }
+  expect(common).toContain("$result = 'skipped'"); expect(common).toContain("$PidFile + '.stop'");
+  expect(scripts['controller.ps1']).not.toMatch(/\bStop-Worker\b|\$args\s*=/);
+  expect(scripts['controller.ps1']).toContain('$workerArgs');
+  const worker = scripts['worker.ps1'];
+  expect(worker.indexOf('try {')).toBeLessThan(worker.indexOf("if ([IO.File]::Exists($log + '.pid.cancel'))"));
+  expect(worker).toContain("finally { Remove-Item -LiteralPath ($log + '.pid')");
+  const desktop = worker.split('function Desktop {')[1].split('function Shortcut')[0];
+  expect(desktop.indexOf('CreateDirectory')).toBeLessThan(desktop.indexOf("GetFolderPath('Desktop')"));
+  expect(worker).toMatch(/'answers' \{[^\n]+\+ \[char\]10\), \$utf8/);
+});
+
+it('reports a bootstrap PROFILE worker failure before the protocol failure', async () => {
+  const h = harness();
+  const bridge = { request: vi.fn(async () => ({ stdout: '', stderr: 'private profile path', exitCode: 102, timedOut: false, truncated: false })) };
+  const runner = createA2Runner({ bridge, emit: h.options.emit });
+  expect(await runInstallation({ ...h.options, runner })).toBe(1);
+  expect(bridge.request).toHaveBeenCalledWith('bootstrap', expect.any(Number));
+  const diagnostic = '@@ci a2-worker-exit step=bootstrap code=102';
+  const failure = '@@ci step=bootstrap result=PROTOCOL_ERROR seconds=0';
+  expect(h.output).toContain(diagnostic);
+  expect(h.output).toContain(failure);
+  expect(h.output.indexOf(diagnostic)).toBeLessThan(h.output.indexOf(failure));
+  expect(h.output.join('\n')).not.toContain('private');
+});
+it.each([0, 10, 20, 30])('does not label product exit %s as a worker failure', async exitCode => {
+  const h = harness();
+  const runner = createA2Runner({ bridge: { request: async () => ({ stdout: '', exitCode }) }, emit: h.options.emit });
+  await runInstallation({ ...h.options, runner });
+  expect(h.output.join('\n')).not.toContain('a2-worker-exit');
+});
+it('maps shortcut validation failures to distinct worker codes', () => {
+  const worker = a2Scripts({ repository: env.GITHUB_REPOSITORY, commit: env.GITHUB_SHA, node: 'C:/node/node.exe' })['worker.ps1'];
+  for (const [token, code] of [['CI_SHORTCUT_PATH', 116], ['CI_SHORTCUT_TARGET', 117]]) {
+    expect(worker).toContain(`throw '${token}'`);
+    expect(worker).toContain(`${token} = ${code}`);
+  }
+  expect(worker).toContain('$code = $codes[$_.Exception.Message]');
+  expect(worker).toContain('if ($null -ne $code) { exit $code }');
+});
+it('guards each Stop-A2Worker file operation so cleanup IO failures cannot escape', () => {
+  const common = a2Scripts({ repository: env.GITHUB_REPOSITORY, commit: env.GITHUB_SHA, node: 'C:/node/node.exe' })['common.ps1'].split('function Stop-A2Worker')[1];
+  expect(common).toContain("try { [IO.File]::WriteAllText($PidFile + '.cancel', '') } catch {}");
+  expect(common).toContain("try { [IO.File]::WriteAllText($PidFile + '.stop', $result) } catch {}");
+  expect(common).toContain('try { Remove-Item -LiteralPath $PidFile -Force -ErrorAction Stop } catch {}');
+  expect(common).toContain("} catch { $result = 'skipped' }");
+});
