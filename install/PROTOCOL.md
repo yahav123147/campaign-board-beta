@@ -2025,3 +2025,92 @@ before reading state; the validated `CAMPAIGN_BOARD_POWERSHELL_PATH` production
 override is retained. Linux fixtures use the existing tool/environment hooks and
 `CAMPAIGN_BOARD_BROWSER` to record URL opening, with
 `CAMPAIGN_BOARD_HTTP_SECONDS` to shorten the HTTP bound.
+
+## Windows release tool
+
+X is a commit in the public client repository containing the approved packaged
+client snapshot. It is not a private source commit. The release ZIP is built
+from X's own Git objects, honoring committed export-ignore attributes, checking
+archive names, mode bits and every exported byte against Git blobs, and running
+the existing privacy scanner on every packaged file. Release Git commands discard
+inherited GIT_* variables, disable system/global configuration and attributes,
+filesystem hooks, reference-transaction hooks, fsmonitor, the untracked cache,
+replacement objects, grafts, lazy fetching, commit signing and signature display.
+Repository configuration (including include/includeIf files) defining any hook,
+extensions.partialClone or a true remote.*.promisor is refused before object reads;
+non-empty Git info/grafts is also refused. Hook inspection excludes only the tool's
+own command-line hook-disable override and repeats before each Git write.
+ZIP building also refuses non-empty Git info/attributes and evaluates committed
+export-ignore paths from the repository root. Parents are read from raw commit
+headers. Release preparation uses no working-tree
+Git operations, archive filters or index writes. Its stored entries and fixed
+timestamps make the same X produce identical ZIP bytes across macOS, Ubuntu
+and Windows. The first
+line of MANIFEST.sha256 is `# commit X` with X expanded to its full lowercase SHA.
+
+From the client checkout whose HEAD is X, run
+`node scripts/release-windows.mjs prepare --repo <owner>/<repo> --tag win-vN.N.N`.
+The repository argument names the public release repository used for both the
+ZIP URL and the installer's clone. The Windows guide must be present with each
+RELEASE_ placeholder exactly once. The tool writes
+`dist/release/<tag>/board.zip` and `board.zip.sha256`, fills only the three guide
+pins, validates the embedded bootstrap, and creates Y with parent X. Y changes
+only INSTALL-WITH-CLAUDE-WINDOWS.md, preserving its 100644 mode. The tool creates
+ref `release/<tag>` at Y and refuses an existing ref. HEAD, the index and source
+files stay untouched, including any local changes. Existing different output
+files are refused. It prints X, Y, TAG, URL, ZIP, ZIP_SHA256 and REF as machine
+lines, with REF equal to `release/<tag>`. It never tags,
+pushes or accesses the network. On branches without the Windows guide, prepare
+and check fail clearly instead of synthesizing buyer instructions.
+
+`node scripts/release-windows.mjs check [Y] [--zip <file>]` defaults to HEAD.
+It verifies the single parent X, exactly one raw tree diff record for the guide
+with unchanged 100644 mode, exact substitutions and both X and Y bootstraps,
+then rebuilds from X without checking it out and compares the SHA-256. The
+optional ZIP must match too. Temporary files are always removed. Successful
+output includes RELEASE_CHECK=ok, X, Y, TAG and ZIP_SHA256. Usage errors exit 2;
+validation failures exit 1 with a named reason on stderr.
+
+The windows-release-check workflow runs only on manual dispatch (private
+repository rule), with read-only contents permission. It is dispatched on the
+public beta branch release/<tag> whose head is Y. Its Ubuntu job checks
+GITHUB_SHA and records X, Y and ZIP_SHA256 in the summary. The dispatch ref
+must equal `release/` plus the printed TAG, else the job fails. These values
+are read from the environment.
+No push triggers it. Before the ceremony,
+make X and Y available on the public beta release branch so that this job can
+confirm Y without sign-in. The beta repository can differ from the release
+repository in the guide URL; the download verifier takes its name explicitly.
+
+Ceremony order (plan v6 section 7.1), after both reviewers approve the recorded
+commit, the credential-rights proof passes and the deploy keys are checked:
+
+1. Push Y and the immutable Windows lane tag using Touch ID on the owner's
+   MacBook. The release tool itself does not perform this step.
+2. The owner signs in to the release-owner account in Safari, creates a draft
+   release, and uploads board.zip.
+3. The owner downloads that same ZIP from the draft page in Safari into
+   ~/Downloads. Safari's Open safe files after downloading must be off.
+4. Run `scripts/release-verify-download.sh <client checkout> <Y> <X> <ci owner/repo>`
+   on the MacBook. Y and X must be full lowercase 40-character commit hashes.
+   X is the approved snapshot commit recorded by the coordinator. The verifier
+   requires Y's embedded X and sole parent to equal that argument, and exactly
+   one raw tree diff record changing the guide with unchanged 100644 mode.
+   It requires a regular, non-symlink ~/Downloads/board.zip and rejects any
+   other ~/Downloads/board* entry or a ~/Downloads/campaign-council entry,
+   whether a file or folder. It queries the unauthenticated public check-runs
+   API with `check_name=windows-release-check&filter=all&per_page=100`.
+   At least one run is required; every returned run must be for Y, from the
+   github-actions app, completed and successful. Pending, failed, cancelled,
+   other-app or incomplete paginated results fail with the generic verdict.
+   It then compares the downloaded file's SHA-256 and prints exactly one Hebrew
+   verdict. Only CAMPAIGN_BOARD_TEST=1 enables CAMPAIGN_BOARD_RELEASE_DOWNLOADS,
+   CAMPAIGN_BOARD_RELEASE_API_FILE and CAMPAIGN_BOARD_RELEASE_API_RECORD fixture
+   hooks; ordinary runs use ~/Downloads and the public API.
+5. Only after the successful Hebrew line and the owner's explicit yes does the
+   owner press Publish release in Safari. On mismatch, do not publish and
+   delete the draft. Sign out of Safari when the ceremony is complete.
+
+The verifier checks the downloaded copy; it cannot download a private draft
+asset. No release-owner token is used or stored by these tools. Rehearse the
+Safari download and missing-file handling before the live ceremony.

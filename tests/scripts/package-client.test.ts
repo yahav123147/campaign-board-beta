@@ -1127,3 +1127,24 @@ it('rejects a case collision introduced by archive-only skill relocation', async
   await commitFixture(root);
   await expect(packageClient({ root })).rejects.toThrow(/collision/);
 });
+
+it('ships the Windows release tools and workflow through the privacy scanner', async () => {
+  const root = await createRepository();
+  const files = [
+    'scripts/release-windows.mjs',
+    'scripts/release-git.mjs',
+    'scripts/release-verify-download.sh',
+    'scripts/package-client.mjs',
+    'scripts/client-zip.mjs',
+    '.github/workflows/windows-release-check.yml',
+    'tests/scripts/release-windows.test.ts',
+    'tests/scripts/release-fixture.ts',
+    'tests/install/release-verify-download.test.ts',
+  ];
+  for (const file of files) await write(root, file, await fs.readFile(file));
+  await execFileAsync('git', ['add', '.'], { cwd: root });
+  await execFileAsync('git', ['-c', 'user.name=Package Test', '-c', 'user.email=package-test@localhost', 'commit', '-qm', 'release tools'], { cwd: root });
+  const result = await packageClient({ root });
+  const { stdout } = await execFileAsync('tar', ['-tzf', result.archive]);
+  for (const file of files) expect(stdout.split('\n')).toContain('campaign-council/' + file);
+}, packageTestTimeout);

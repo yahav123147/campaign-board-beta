@@ -4,6 +4,7 @@ import crypto from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
+import os from "node:os";
 import { execFile, spawn } from "node:child_process";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
@@ -915,8 +916,8 @@ export function transformClientTar(tar, entries) {
   return Buffer.concat(chunks);
 }
 
-async function writeVerifiedZip(root, entries, records, rawTree, destination, commit, isolated) {
-  const files = new Map(entries.filter(entry => !entry.path.endsWith("/"))
+async function writeVerifiedZip(root, entries, records, rawTree, destination, commit, isolated, visitBlob) {
+  const files = entries && new Map(entries.filter(entry => !entry.path.endsWith("/"))
     .map(entry => [relativeArchivePath(entry.path), entry.bytes]));
   const objects = new Map(records.map(({ name, oid }) => [name, oid]));
   // Request and consume one object at a time. There is no aggregate stdout
@@ -952,6 +953,7 @@ async function writeVerifiedZip(root, entries, records, rawTree, destination, co
     }
     return data;
   }
+  let releaseBytes = 0;
   async function readBlob(name) {
     const oid = objects.get(name);
     await new Promise((resolve, reject) => {
@@ -968,12 +970,17 @@ async function writeVerifiedZip(root, entries, records, rawTree, destination, co
     if (header.length === 128 || match?.[1] !== oid || !Number.isSafeInteger(size)) {
       throw new Error("Could not read Git blob batch.");
     }
+    if (!files) {
+      releaseBytes += size;
+      if (releaseBytes > MAX_CLIENT_TAR_BYTES) throw new Error("Release archive too large.");
+    }
     return { size, async read() {
       const data = await readExactly(size);
       if ((await readExactly(1))[0] !== 10) throw new Error("Invalid Git blob batch terminator.");
-      if (!files.get(name).equals(data)) {
+      if (files && !files.get(name).equals(data)) {
         throw new Error(`Archive bytes differ from Git blob: ${name}`);
       }
+      if (visitBlob) await visitBlob(name, data);
       return data;
     } };
   }
@@ -991,6 +998,59 @@ async function writeVerifiedZip(root, entries, records, rawTree, destination, co
     child.stdin.destroy();
     child.stdout.destroy();
     await completed;
+  }
+}
+
+// Public snapshots already contain the mapped client layout. Export their own
+// objects without the private-source transforms used by packageClient.
+export async function buildReleaseZip({ root, commit, destination }) {
+  if (!/^[0-9a-f]{40}$/.test(commit)) throw new Error("Invalid release commit.");
+  const { assertReleaseGitRepository } = await import("./release-git.mjs");
+  const temporary = await fs.mkdtemp(path.join(os.tmpdir(), "board-release-zip-"));
+  try {
+    const base = isolatedGit("/dev/null");
+    const isolated = { env: { ...base.env, GIT_NO_LAZY_FETCH: "1", GIT_GRAFT_FILE: "/dev/null" }, args: [...base.args,
+      "-c", `attr.tree=${commit}`, "-c", "core.fsmonitor=false",
+      "-c", `core.hooksPath=${temporary}`, "-c", "core.untrackedCache=false",
+      "-c", "hook.reference-transaction.enabled=false", "-c", "log.showSignature=false", "-c", "commit.gpgsign=false",
+    ] };
+    delete isolated.env.DEVELOPER_DIR;
+    delete isolated.env.TOOLCHAINS;
+    // Exclude only our injected hook setting while inspecting repository config.
+    const configArgs = isolated.args.filter((arg, index, args) => arg !== "hook.reference-transaction.enabled=false"
+      && !(arg === "-c" && args[index + 1] === "hook.reference-transaction.enabled=false"));
+    const run = (args, options = {}) => execFileAsync(gitExecutable, [...(args[0] === "config" ? configArgs : isolated.args), ...args], {
+      cwd: root, env: isolated.env, encoding: "utf8", maxBuffer: MAX_GIT_OUTPUT_BYTES, ...options,
+    });
+    await assertReleaseGitRepository(root, run);
+    // check-attr interprets stdin paths relative to cwd, even with attr.tree.
+    root = (await run(["rev-parse", "--show-toplevel"])).stdout.trim();
+    const attributes = (await run(["rev-parse", "--git-path", "info/attributes"])).stdout.trim();
+    try {
+      if ((await fs.lstat(path.resolve(root, attributes))).size !== 0) throw new Error("Non-empty Git info/attributes.");
+    } catch (error) { if (error?.code !== "ENOENT") throw error; }
+    const rawTree = new TextDecoder("utf-8", { fatal: true }).decode(
+      (await run(["ls-tree", "--full-tree", "-r", "-z", commit], { encoding: "buffer" })).stdout);
+    validateGitTree(rawTree);
+    const records = await exportedGitRecords(root, rawTree, isolated);
+    validateArchiveEntries(records.map(({ name }) => ARCHIVE_PREFIX + name));
+    normalizedPaths(records.map(({ name }) => name));
+    const contents = path.join(temporary, "contents");
+    await fs.mkdir(contents, { mode: 0o700 });
+    const zip = path.join(temporary, "board.zip");
+    // Consume raw blobs only. No archive, index, worktree or filter driver is used.
+    await writeVerifiedZip(root, null, records, rawTree, zip, commit, isolated, async (name, bytes) => {
+      const target = path.join(contents, name);
+      await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
+      await fs.writeFile(target, bytes, { flag: "wx", mode: 0o600 });
+    });
+    try { await validateClientArchiveContents(contents); }
+    catch { throw new Error("Release ZIP privacy validation failed."); }
+    // Exclusive publication: the caller decides whether an existing output is identical.
+    await fs.copyFile(zip, destination, fs.constants.COPYFILE_EXCL);
+    return { zip: destination, sha256: await sha256(zip) };
+  } finally {
+    await fs.rm(temporary, { recursive: true, force: true });
   }
 }
 
