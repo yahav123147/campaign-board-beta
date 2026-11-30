@@ -66,6 +66,15 @@ process.stdin.on('end', () => {
  if (action === 'user' && (process.env.CONFLICT_NAMES || '').split(',').includes(args.at(-1))) { console.log('@@board step=root-user status=' + (process.env.CONFLICT_CODE === 'USER_NOT_OURS' ? 'skip' : 'fail') + ' code=' + (process.env.CONFLICT_CODE || 'USER_CONFLICT')); process.exit(process.env.CONFLICT_CODE === 'USER_NOT_OURS' ? 0 : 20); }
  if (process.env.BAD_OUTPUT) { process.stdout.write(process.env.BAD_OUTPUT); process.exit(Number(process.env.RESULT_EXIT || 0)); }
  if (action === 'user' && process.env.USER_RESULT) { console.log('@@board step=root-user ' + process.env.USER_RESULT); process.exit(0); }
+ if (step === 'claude-status') {
+   const countFile = 'auth-count'; const count = fs.existsSync(countFile) ? Number(fs.readFileSync(countFile)) : 0;
+   fs.writeFileSync(countFile, String(count + 1));
+   const sequence = (process.env.AUTH_SEQUENCE || 'CLAUDE_READY').split(',');
+   const code = sequence[Math.min(count, sequence.length - 1)];
+   const status = code === 'STEP_BUSY' ? 'running' : ['CLAUDE_LOGIN','CLAUDE_CLI_MISSING'].includes(code) ? 'need-user' : ['CLAUDE_READY','CLAUDE_TIER_UNKNOWN'].includes(code) ? 'ok' : 'fail';
+   console.log('@@board step=claude-status status=' + status + ' code=' + code);
+   process.exit(status === 'running' ? 30 : status === 'need-user' ? 10 : status === 'ok' ? 0 : 20);
+ }
  const codes = {packages:'PACKAGES_INSTALLED',user:'USER_CREATED',wslconf:'WSLCONF_UPDATED',answers:'RECEIVE_OK'};
  const failed = process.env.FAIL_ACTION === action;
  if (command === '/usr/bin/env') console.log('@@board step=' + step + ' status=start code=ROOT_STARTED');
@@ -87,6 +96,131 @@ async function calls(f: WindowsFixture): Promise<{ args: string[]; bytes: string
 const rootArgs = ["-d", "Ubuntu-24.04", "-u", "root", "--exec"];
 const userArgs = ["-d", "Ubuntu-24.04", "-u", "board", "--cd", "/home/board", "--exec"];
 for (const shell of powershells.length ? powershells : ["unavailable"]) describe.skipIf(!powershells.length)(`Windows phase bodies (${shell})`, { timeout: 120000 }, () => {
+  it("maps claude-status and records the exact detached login invocation", async () => {
+    const f = await windowsFixture(), record = path.join(f.dir, "login-start.json");
+    result(await phase(shell, f, ["claude-status"]), "CLAUDE_READY", 0);
+    result(await phase(shell, f, ["claude-login"], { AUTH_SEQUENCE: "CLAUDE_LOGIN", CAMPAIGN_BOARD_LOGIN_START_RECORD: record, WSLENV: "UNSAFE", WSL_UTF8: "0" }), "CLAUDE_LOGIN_WINDOW", 10);
+    const launch = JSON.parse((await fs.readFile(record, "utf8")).replace(/^\uFEFF/, ""));
+    expect(launch.File).toBe(process.execPath);
+    expect(launch.Arguments).toEqual(["fake.cjs", "-d", "Ubuntu-24.04", "-u", "board", "--cd", "/home/board", "--exec", "/usr/bin/bash", "--norc", "-p", "/home/board/campaign-board/install/wsl/login-window.sh"]);
+    expect(launch.Environment).toEqual({ WSL_UTF8: "1", WSLENV: "" });
+  });
+  it.skipIf(process.platform !== "win32")("launches one visible system WSL console in production and restores the environment", async () => {
+    const f = await windowsFixture(), harness = path.join(f.dir, "production-launch.ps1");
+    await fs.writeFile(harness, `$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 2
+. (Join-Path $env:PHASE_LIB 'native.ps1')
+. (Join-Path $env:PHASE_LIB 'phases.ps1')
+function Resolve-PhaseName { return @{ Name = 'board'; Result = $null } }
+function Confirm-PhaseOwner { return (New-PhaseResult 'ok' 'USER_OURS') }
+function Resolve-WslHome { return @{ Success = $true; Home = '/home/board' } }
+function Invoke-PhaseLinuxStep { return (New-PhaseResult 'need-user' 'CLAUDE_LOGIN') }
+$script:starts = @()
+function Start-Process {
+    param($FilePath, $ArgumentList, [switch]$PassThru, $ErrorAction)
+    $script:starts += @{ File = $FilePath; Arguments = $ArgumentList; Utf8 = $env:WSL_UTF8; WslEnv = [string]$env:WSLENV }
+    return (New-Object IO.MemoryStream)
+}
+$env:CAMPAIGN_BOARD_TEST = '0'
+$env:SystemRoot = $env:UNTRUSTED_ROOT
+$env:WSL_UTF8 = 'previous'; $env:WSLENV = 'previous-env'
+$result = Invoke-PhaseClaudeLogin
+@{ Result = $result; Starts = @($script:starts); SystemDirectory = [Environment]::SystemDirectory; Utf8 = $env:WSL_UTF8; WslEnv = $env:WSLENV } | ConvertTo-Json -Depth 6 -Compress
+`);
+    const value = await run(shell, ["-NoProfile", "-NonInteractive", "-File", harness], f.dir,
+      { ...f.env, PHASE_LIB: path.join(f.release, "install/windows/lib"), UNTRUSTED_ROOT: f.dir });
+    expect(value.stderr).toBe(""); expect(value.code).toBe(0);
+    const record = JSON.parse(value.stdout);
+    expect(record.Result.Code).toBe("CLAUDE_LOGIN_WINDOW"); expect(record.Starts).toHaveLength(1);
+    expect(record.Starts[0]).toEqual({ File: path.join(record.SystemDirectory, "wsl.exe"),
+      Arguments: ['-d', 'Ubuntu-24.04', '-u', 'board', '--cd', '/home/board', '--exec', '/usr/bin/bash', '--norc', '-p', '/home/board/campaign-board/install/wsl/login-window.sh'].map(arg => `"${arg}"`).join(' '), Utf8: '1', WslEnv: '' });
+    expect(record.Utf8).toBe('previous'); expect(record.WslEnv).toBe('previous-env');
+  });
+  it.each([["CLAUDE_READY", 0], ["CLAUDE_TIER_UNKNOWN", 0], ["CLAUDE_TIER", 20], ["CLAUDE_CLI_MISSING", 10], ["STEP_BUSY", 10]])("does not open a login window for %s", async (code, exit) => {
+    const f = await windowsFixture(), record = path.join(f.dir, "login-start.json");
+    result(await phase(shell, f, ["claude-login"], { AUTH_SEQUENCE: code, CAMPAIGN_BOARD_LOGIN_START_RECORD: record }), String(code), Number(exit));
+    await expect(fs.stat(record)).rejects.toThrow();
+  });
+  it("reports an actual process start failure without leaking errors", async () => {
+    const f = await windowsFixture(), harness = path.join(f.dir, "start-failure.ps1");
+    await fs.writeFile(harness, `$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 2
+. (Join-Path $env:PHASE_LIB 'native.ps1')
+. (Join-Path $env:PHASE_LIB 'entry.ps1')
+. (Join-Path $env:PHASE_LIB 'phases.ps1')
+function Start-Process { throw 'PRIVATE_START_FAILURE' }
+Invoke-PhaseClaudeLogin | ConvertTo-Json -Compress
+`);
+    const value = await run(shell, ["-NoProfile", "-NonInteractive", "-File", harness], f.dir,
+      { ...f.env, PHASE_LIB: path.join(f.release, "install/windows/lib"), AUTH_SEQUENCE: "CLAUDE_LOGIN" });
+    expect(value.stderr).toBe(""); expect(value.code).toBe(0);
+    expect(JSON.parse(value.stdout)).toMatchObject({ Status: "fail", Code: "LOGIN_WINDOW_FAILED", ExitCode: 20 });
+    expect(value.stdout).not.toContain("PRIVATE_START_FAILURE");
+  });
+  it("uses strict shortening-only polling overrides and shares the native deadline", async () => {
+    const f = await windowsFixture(), harness = path.join(f.dir, "poll-options.ps1");
+    await fs.writeFile(harness, `$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 2
+. (Join-Path $env:PHASE_LIB 'phases.ps1')
+function Invoke-PhaseLinuxStep {
+    $script:polls++
+    $script:budget = Get-PhaseTimeout 900000
+    if ($script:polls -eq 1) { return (New-PhaseResult 'need-user' 'CLAUDE_LOGIN') }
+    return (New-PhaseResult 'ok' 'CLAUDE_READY')
+}
+function Start-Sleep { param($Milliseconds); $script:interval = $Milliseconds }
+$output = @()
+foreach ($case in @(@('1','2','2000'), @('1','99999999','99999999'), @('1','-1','1x'), @('1','1.5','0'), @('0','2','2000'))) {
+    $env:CAMPAIGN_BOARD_TEST = $case[0]
+    $env:CAMPAIGN_BOARD_LOGIN_INTERVAL_MS = $case[1]
+    $env:CAMPAIGN_BOARD_LOGIN_DEADLINE_MS = $case[2]
+    $script:polls = 0
+    $result = Invoke-PhaseLoginWait
+    $output += @{ Code = $result.Code; Interval = $script:interval; Budget = $script:budget }
+}
+$output | ConvertTo-Json -Compress
+`);
+    const value = await run(shell, ["-NoProfile", "-NonInteractive", "-File", harness], f.dir,
+      { ...f.env, PHASE_LIB: path.join(f.release, "install/windows/lib") });
+    expect(value.stderr).toBe(""); expect(value.code).toBe(0);
+    const values = JSON.parse(value.stdout);
+    expect(values.map((v: { Interval: number }) => v.Interval)).toEqual([2, 10000, 10000, 10000, 10000]);
+    for (const [index, item] of values.entries()) {
+      expect(item.Code).toBe("CLAUDE_READY");
+      expect(item.Budget).toBeGreaterThan(index === 0 ? 1000 : 590000);
+      expect(item.Budget).toBeLessThanOrEqual(index === 0 ? 2000 : 600000);
+    }
+  });
+  it.each(["CLAUDE_LOGIN,CLAUDE_LOGIN,CLAUDE_READY", "STEP_BUSY,CLAUDE_LOGIN,CLAUDE_READY"])("polls through %s", async sequence => {
+    const f = await windowsFixture();
+    result(await phase(shell, f, ["login-wait"], { AUTH_SEQUENCE: sequence, CAMPAIGN_BOARD_LOGIN_INTERVAL_MS: "1", CAMPAIGN_BOARD_LOGIN_DEADLINE_MS: "30000" }), "CLAUDE_READY", 0);
+    expect((await calls(f)).filter(c => c.args.at(-1) === "claude-status")).toHaveLength(3);
+  });
+  it.each(['CLAUDE_READY', 'CLAUDE_TIER_UNKNOWN', 'CLAUDE_LOGIN', 'CLAUDE_TIER'])("classifies late %s before reporting deadline expiry", async code => {
+    const f = await windowsFixture(), harness = path.join(f.dir, "late-result.ps1");
+    await fs.writeFile(harness, `$ErrorActionPreference = 'Stop'
+. (Join-Path $env:PHASE_LIB 'phases.ps1')
+function Invoke-PhaseLinuxStep {
+    Start-Sleep -Milliseconds 100
+    return (New-PhaseResult '${['CLAUDE_READY', 'CLAUDE_TIER_UNKNOWN'].includes(code) ? 'ok' : code === 'CLAUDE_LOGIN' ? 'need-user' : 'fail'}' '${code}')
+}
+Invoke-PhaseLoginWait | ConvertTo-Json -Depth 20 -Compress
+`);
+    const value = await run(shell, ["-NoProfile", "-NonInteractive", "-File", harness], f.dir,
+      { ...f.env, PHASE_LIB: path.join(f.release, "install/windows/lib"), CAMPAIGN_BOARD_LOGIN_DEADLINE_MS: '50' });
+    expect(value.stderr).toBe(''); expect(value.code).toBe(0);
+    expect(JSON.parse(value.stdout)).toMatchObject(['CLAUDE_READY', 'CLAUDE_TIER_UNKNOWN'].includes(code)
+      ? { Code: code, ExitCode: 0 } : { Code: 'CLAUDE_LOGIN_TIMEOUT', ExitCode: 10 });
+  });
+  it("times out at the shortened deadline", async () => {
+    const f = await windowsFixture();
+    result(await phase(shell, f, ["login-wait"], { AUTH_SEQUENCE: "CLAUDE_LOGIN", CAMPAIGN_BOARD_LOGIN_INTERVAL_MS: "1", CAMPAIGN_BOARD_LOGIN_DEADLINE_MS: "1000" }), "CLAUDE_LOGIN_TIMEOUT", 10);
+  });
+  it.each(["CLAUDE_TIER", "CLAUDE_CLI_MISSING", "STEP_NO_RESULT"])("returns %s without another poll", async code => {
+    const f = await windowsFixture();
+    result(await phase(shell, f, ["login-wait"], { AUTH_SEQUENCE: code, CAMPAIGN_BOARD_LOGIN_INTERVAL_MS: "1" }), code, code === "CLAUDE_CLI_MISSING" ? 10 : 20);
+    expect((await calls(f)).filter(c => c.args.at(-1) === "claude-status")).toHaveLength(1);
+  });
   it.each(["provision", "clone", "node"])("authenticates the manifest before %s", async step => {
     const f = await windowsFixture();
     const pointer = path.join(f.state, "current.json");
@@ -271,7 +405,7 @@ function Invoke-Wsl {
     & $script:actualWsl @PSBoundParameters
 }
 $results = @(Invoke-PhaseProvision)
-foreach ($step in @('node', 'python', 'claude-install', 'deps', 'browser', 'configure', 'doctor')) {
+foreach ($step in @('node', 'python', 'claude-install', 'deps', 'browser', 'configure', 'doctor', 'claude-status')) {
     $results += Invoke-PhaseLinuxStep $step
 }
 @{ Results = $results; Budgets = $script:budgets } | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $env:RESULT -Encoding UTF8
@@ -281,7 +415,7 @@ foreach ($step in @('node', 'python', 'claude-install', 'deps', 'browser', 'conf
       { ...f.env, PHASE_LIB: path.join(f.release, "install/windows/lib"), RESULT: output });
     expect(value).toMatchObject({ code: 0, stdout: "", stderr: "" });
     const record = JSON.parse((await fs.readFile(output, "utf8")).replace(/^\uFEFF/, ""));
-    expect(record.Results).toHaveLength(8);
+    expect(record.Results).toHaveLength(9);
     for (const item of record.Results) {
       expect(Object.keys(item).sort()).toEqual(["Code", "ExitCode", "LastLine", "Status"]);
       expect(item.Status).toBe("ok"); expect(item.ExitCode).toBe(0);
@@ -290,7 +424,7 @@ foreach ($step in @('node', 'python', 'claude-install', 'deps', 'browser', 'conf
     const actions = record.Budgets.filter((b: { Arguments: string[] }) => b.Arguments[0] === "/usr/bin/env" && !b.Arguments.includes("owner"));
     expect(actions.map((b: { TimeoutMs: number }) => b.TimeoutMs)).toEqual([1800000, 300000, 300000]);
     const steps = record.Budgets.filter((b: { Arguments: string[] }) => b.Arguments.includes("run"));
-    expect(steps.map((b: { TimeoutMs: number }) => b.TimeoutMs)).toEqual([900000, 900000, 1200000, 1800000, 1800000, 1800000, 300000]);
+    expect(steps.map((b: { TimeoutMs: number }) => b.TimeoutMs)).toEqual([900000, 900000, 1200000, 1800000, 1800000, 1800000, 300000, 120000]);
   });
   it("accepts preceding notices and skip results but rejects exit disagreement", async () => {
     const f = await windowsFixture();
@@ -562,4 +696,25 @@ visit(root)
     expect(library).not.toMatch(/Write-Host|Write-Output|\[Console\]|--terminate/);
     expect(library).toMatch(/^[\x00-\x7f]*$/);
   });
+});
+
+it("keeps login launch and polling hooks test-only, uses the system directory and never selects identity fields", async () => {
+  const phases = await fs.readFile("install/windows/lib/phases.ps1", "utf8");
+  const native = await fs.readFile("install/windows/lib/native.ps1", "utf8");
+  const window = native.match(/^function Start-WslWindow\b[^]*?^}/m)?.[0];
+  expect(window).toBeDefined();
+  expect(phases).toContain("Start-WslWindow -User $account.Name -Home $resolved.Home");
+  expect(phases).not.toMatch(/wsl\.exe/i);
+  const login = phases.slice(phases.indexOf("function Invoke-PhaseClaudeLogin")) + window;
+  expect(login).toContain("[Environment]::SystemDirectory");
+  expect(login).not.toMatch(/SystemRoot|Get-Command|where.exe/);
+  expect(login).toContain("ConvertTo-WindowsArgument");
+  expect(window).toContain("Test-NativeArguments $arguments");
+  expect(login).toContain("Test-WslUser"); expect(login).toContain("Test-WslHome");
+  for (const hook of ["CAMPAIGN_BOARD_LOGIN_INTERVAL_MS", "CAMPAIGN_BOARD_LOGIN_DEADLINE_MS", "CAMPAIGN_BOARD_LOGIN_START_RECORD", "CAMPAIGN_BOARD_WSL_EXE"]) {
+    expect(login).toMatch(new RegExp("if \\(\\$env:CAMPAIGN_BOARD_TEST -ceq '1'[^\\n]*" + hook));
+  }
+  for (const file of ["install/windows/lib/phases.ps1", "install/wsl/login-window.sh", "install/steps/claude-status.sh", "install/lib/linux-auth.py"]) {
+    expect(await fs.readFile(file, "utf8")).not.toMatch(/email|orgId|orgName|accountUuid/);
+  }
 });

@@ -107,7 +107,7 @@ describe("standalone check generator", () => {
     for (const match of clone.matchAll(/["']((?:CLONE_[A-Z_]+|RUN_AS_ROOT))["']/g)) used.add(match[1]);
     // Every terminal Linux code needs a direct Windows catalog entry too.
     const linuxSources = (await Promise.all(["install/linux/run.sh", "install/lib/tools.sh", "install/mac/finish.sh",
-      ...["node", "python", "claude-install", "deps", "browser", "configure"].map(step => `install/steps/${step}.sh`)]
+      ...["node", "python", "claude-install", "claude-status", "deps", "browser", "configure"].map(step => `install/steps/${step}.sh`)]
       .map(file => fs.readFile(file, "utf8")))).join("\n");
     for (const match of linuxSources.matchAll(/(?:cb_code=|code=|cb_line (?:"\$cb_step"|doctor|configure) (?:fail|ok|running) )([A-Z][A-Z0-9_]+)/g)) {
       if (!match[1].startsWith("LAUNCHER_")) used.add(match[1]);
@@ -117,7 +117,7 @@ describe("standalone check generator", () => {
     for (const match of native.matchAll(/\$result\.Code = '(NATIVE_UNAVAILABLE)'/g)) used.add(match[1]);
     const tools = await fs.readFile("install/lib/tools.sh", "utf8");
     for (const match of tools.matchAll(/cb_key=(install\.[a-z_]+\.[a-z_]+)/g)) used.add(match[1]);
-    const macSteps = (await Promise.all(["install/steps/platform.sh", "install/steps/clt.sh", "install/mac/claude.sh", "install/mac/finish.sh", "install/mac/launcher.template.sh", "install/lib/update.sh"]
+    const macSteps = (await Promise.all(["install/steps/platform.sh", "install/steps/clt.sh", "install/mac/claude.sh", "install/mac/finish.sh", "install/mac/launcher.template.sh", "install/lib/update.sh", "install/wsl/login-window.sh"]
       .map(file => fs.readFile(file, "utf8")))).join("\n");
     for (const match of macSteps.matchAll(/cb_mac_result\s+(?:"[^"]*"|[a-z-]+)\s+(?:ok|skip|fail|need-user)\s+([A-Z][A-Z0-9_]+)/g)) used.add(`install.mac.${match[1]}`);
     for (const match of macSteps.matchAll(/cb_mac_message\s+([A-Z][A-Z0-9_]+)|cb_claude_code=([A-Z][A-Z0-9_]+)/g)) used.add(`install.mac.${match[1] ?? match[2]}`);
@@ -131,6 +131,9 @@ describe("standalone check generator", () => {
     for (const match of windowsEntry.matchAll(/'([A-Z][A-Z0-9_]+)'/g)) {
       if (Object.hasOwn(messages, match[1])) used.add(match[1]);
     }
+    const linuxAuth = await fs.readFile("install/lib/linux-auth.py", "utf8");
+    for (const match of linuxAuth.matchAll(/"(CLAUDE_[A-Z_]+)"/g)) used.add(match[1]);
+    for (const match of linuxSources.matchAll(/cb_mac_result claude-status need-user ([A-Z_]+)/g)) used.add(match[1]);
     // Windows display overrides share the protocol code and are selected by the native catalog helper.
     expect(native).toContain("Properties['install.win.' + $Key]");
     for (const key of Object.keys(messages).filter(key => key.startsWith("install.win."))) {

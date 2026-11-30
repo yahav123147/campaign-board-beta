@@ -9,7 +9,7 @@ $result = New-PhaseResult 'fail' 'USAGE'
 if ($env:CAMPAIGN_BOARD_TEST -ceq '1' -and $args.Count -in @(1, 2)) {
     $name = if ($args.Count -eq 2) { [string]$args[1] } else { '' }
     $requested = [string]$args[0]
-    if ($requested -cin @('network', 'ca', 'net-probe', 'linux-name', 'root-script', 'provision', 'clone', 'node', 'python', 'claude-install', 'deps', 'browser', 'configure', 'doctor')) {
+    if ($requested -cin @('network', 'ca', 'net-probe', 'linux-name', 'root-script', 'provision', 'clone', 'node', 'python', 'claude-install', 'deps', 'browser', 'configure', 'doctor', 'claude-status', 'claude-login', 'login-wait')) {
         $phase = $requested
         switch -CaseSensitive ($phase) {
             'network' { if ($args.Count -eq 1) { $result = Invoke-PhaseNetwork } }
@@ -18,6 +18,8 @@ if ($env:CAMPAIGN_BOARD_TEST -ceq '1' -and $args.Count -in @(1, 2)) {
             'linux-name' { if ($args.Count -eq 1) { $result = Get-PhaseLinuxName } }
             'root-script' { if ($args.Count -eq 1) { $result = Install-PhaseRootScript } }
             'provision' { $result = Invoke-PhaseProvision $name }
+            'claude-login' { $result = Invoke-PhaseClaudeLogin $name }
+            'login-wait' { $result = Invoke-PhaseLoginWait $name }
             'clone' { $result = Invoke-PhaseClone $name }
             default { $result = Invoke-PhaseLinuxStep $phase $name }
         }

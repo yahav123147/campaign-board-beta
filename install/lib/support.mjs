@@ -97,7 +97,7 @@ async function main([state, root, home, sysctl, sw, df, uvVersion]) {
   put('release_commit', install?.releaseCommit, /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
   const completed = new Set();
   if (Array.isArray(install?.completedSteps)) for (const entry of install.completedSteps.slice(0, 500)) {
-    if (typeof entry?.step !== 'string' || !step.test(entry.step) || completed.has(entry.step)) continue;
+    if (entry?.step === 'claude-status' || typeof entry?.step !== 'string' || !step.test(entry.step) || completed.has(entry.step)) continue;
     completed.add(entry.step);
     put(`completed.${entry.step}`, entry.completedAt, /^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]Z$/);
   }

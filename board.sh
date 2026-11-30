@@ -31,7 +31,7 @@ fi
 cb_usage() {
     if [ "$(cb_tools_uname -s)" = Linux ]; then
         printf '%s\n' 'Usage: board.sh run <step> | help' \
-            'Steps: node python claude-install deps browser configure doctor'
+            'Steps: node python claude-install claude-status deps browser configure doctor'
         return
     fi
     printf '%s\n' 'Usage: board.sh {start|wait|status} <step> | claude-find | claude-login | claude-status | doctor | launcher | first-start | answers-ready [--replace] | stop [--force] | support-bundle [--reveal] | uninstall [--yes] | help' \
@@ -71,7 +71,7 @@ case "$cb_command" in
         exit 0 ;;
     run)
         [ "$#" -eq 2 ] && [ "$(cb_tools_uname -s)" = Linux ] || { cb_usage >&2; exit 2; }
-        case "$cb_step" in node|python|claude-install|deps|browser|configure|doctor) ;; *) cb_usage >&2; exit 2 ;; esac ;;
+        case "$cb_step" in node|python|claude-install|claude-status|deps|browser|configure|doctor) ;; *) cb_usage >&2; exit 2 ;; esac ;;
     start|wait|status)
         [ "$#" -eq 2 ] || { cb_usage >&2; exit 2; }
         case "$cb_step" in selftest|platform|clt|node|python|claude-install|deps|browser|configure|update) ;; *) cb_usage >&2; exit 2 ;; esac ;;

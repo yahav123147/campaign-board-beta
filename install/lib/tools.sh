@@ -483,6 +483,11 @@ cb_tools_marker() (
 # Offline structural check for configure, launcher and doctor. Never executes.
 cb_tools_linux_claude() {
     [ "$#" -eq 2 ] && [ -x "$1" ] || return 2
+    if [ "${CAMPAIGN_BOARD_TEST-}" = 1 ] && [ "${CAMPAIGN_BOARD_CLAUDE_CHECK+x}" = x ]; then
+        cb_tools_path "$CAMPAIGN_BOARD_CLAUDE_CHECK" || return 2
+        "$CAMPAIGN_BOARD_CLAUDE_CHECK" "$1" "$2"
+        return $?
+    fi
     /usr/bin/python3 -I "$cb_board_root/install/lib/linux-claude.py" check "$1" "$2"
 }
 

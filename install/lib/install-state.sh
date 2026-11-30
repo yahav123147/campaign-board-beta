@@ -69,6 +69,8 @@ cb_install_attempt_identity() {
 }
 
 cb_install_record() {
+    # Authentication is a probe, never installation completion.
+    [ "${1-}" != claude-status ] || return 0
     [ "$#" -eq 1 ] && cb_valid_step "$1" || return 2
     local cb_root cb_commit
     cb_root=$(cb_home) || return 2
@@ -121,6 +123,7 @@ cb_install_record() {
 }
 
 cb_install_record_stored() {
+    [ "${1-}" != claude-status ] || return 0
     local cb_current cb_s_attempt cb_s_status cb_s_exit cb_s_start cb_s_end cb_s_last cb_record_attempt
     cb_current=$(cb_get_current "$1") || return 0
     cb__load_status "$1" || return 0

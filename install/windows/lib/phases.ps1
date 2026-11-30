@@ -11,7 +11,15 @@ function New-PhaseResult {
 function Get-PhaseTimeout {
     param([int]$Milliseconds)
     if ($env:CAMPAIGN_BOARD_TEST -ceq '1' -and $env:CAMPAIGN_BOARD_PHASE_TIMEOUT_MS -cmatch '\A[1-9][0-9]{0,7}\z') {
-        return [Math]::Min($Milliseconds, [int]$env:CAMPAIGN_BOARD_PHASE_TIMEOUT_MS)
+        $Milliseconds = [Math]::Min($Milliseconds, [int]$env:CAMPAIGN_BOARD_PHASE_TIMEOUT_MS)
+    }
+    # The polling body supplies a dynamically scoped budget. Every nested
+    # owner/home/status native call must share its remaining wall-clock time.
+    $budget = Get-Variable -Name phaseLoginBudget -ValueOnly -ErrorAction SilentlyContinue
+    if ($null -ne $budget) {
+        $remaining = $budget.Deadline - $budget.Clock.ElapsedMilliseconds
+        if ($remaining -le 0) { throw 'CLAUDE_LOGIN_TIMEOUT' }
+        $Milliseconds = [int][Math]::Min($Milliseconds, $remaining)
     }
     return $Milliseconds
 }
@@ -285,8 +293,8 @@ function Invoke-PhaseClone {
 
 function Invoke-PhaseLinuxStep {
     param([string]$Step, [string]$Name = '')
-    $timeouts = @{ node = 900000; python = 900000; 'claude-install' = 1200000; deps = 1800000; browser = 1800000; configure = 1800000; doctor = 300000 }
-    if ($Step -cnotin @('node', 'python', 'claude-install', 'deps', 'browser', 'configure', 'doctor')) { return (New-PhaseResult 'fail' 'USAGE') }
+    $timeouts = @{ node = 900000; python = 900000; 'claude-install' = 1200000; deps = 1800000; browser = 1800000; configure = 1800000; doctor = 300000; 'claude-status' = 120000 }
+    if ($Step -cnotin @('node', 'python', 'claude-install', 'deps', 'browser', 'configure', 'doctor', 'claude-status')) { return (New-PhaseResult 'fail' 'USAGE') }
     try {
         $account = Resolve-PhaseName $Name
         if ($account.Result) { return $account.Result }
@@ -305,4 +313,47 @@ function Invoke-PhaseLinuxStep {
         $native = Invoke-Wsl -User $account.Name -Home $resolved.Home -Arguments @('/usr/bin/bash', '--norc', ($resolved.Home.TrimEnd('/') + '/campaign-board/board.sh'), 'run', $Step) -TimeoutMs (Get-PhaseTimeout $timeouts[$Step])
         return (Convert-PhaseResult $native $Step)
     } catch { return (New-PhaseResult 'fail' 'ENTRY_STATE') }
+}
+
+function Invoke-PhaseClaudeLogin {
+    param([string]$Name = '')
+    try {
+        $account = Resolve-PhaseName $Name
+        if ($account.Result) { return $account.Result }
+        $ownership = Confirm-PhaseOwner $account.Name
+        if ($ownership.ExitCode -ne 0) { return $ownership }
+        $resolved = Resolve-WslHome -User $account.Name -TimeoutMs (Get-PhaseTimeout 120000)
+        if (!$resolved.Success) { return (New-PhaseResult 'fail' 'HOME_INVALID') }
+        Test-WslUser $account.Name
+        if (!(Test-WslHome $resolved.Home)) { return (New-PhaseResult 'fail' 'HOME_INVALID') }
+        $status = Invoke-PhaseLinuxStep 'claude-status' $account.Name
+        if ($status.Status -cne 'need-user' -or $status.Code -cne 'CLAUDE_LOGIN') { return $status }
+    } catch { return (New-PhaseResult 'fail' 'ENTRY_STATE') }
+    try {
+        Start-WslWindow -User $account.Name -Home $resolved.Home
+        return (New-PhaseResult 'need-user' 'CLAUDE_LOGIN_WINDOW')
+    } catch { return (New-PhaseResult 'fail' 'LOGIN_WINDOW_FAILED') }
+}
+
+function Invoke-PhaseLoginWait {
+    param([string]$Name = '')
+    $interval = 10000; $deadline = 600000
+    if ($env:CAMPAIGN_BOARD_TEST -ceq '1' -and $env:CAMPAIGN_BOARD_LOGIN_INTERVAL_MS -cmatch '\A[1-9][0-9]{0,7}\z') {
+        $interval = [Math]::Min($interval, [int]$env:CAMPAIGN_BOARD_LOGIN_INTERVAL_MS)
+    }
+    if ($env:CAMPAIGN_BOARD_TEST -ceq '1' -and $env:CAMPAIGN_BOARD_LOGIN_DEADLINE_MS -cmatch '\A[1-9][0-9]{0,7}\z') {
+        $deadline = [Math]::Min($deadline, [int]$env:CAMPAIGN_BOARD_LOGIN_DEADLINE_MS)
+    }
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $phaseLoginBudget = @{ Clock = $clock; Deadline = $deadline }
+    while ($clock.ElapsedMilliseconds -lt $deadline) {
+        $result = Invoke-PhaseLinuxStep 'claude-status' $Name
+        if ($result.ExitCode -eq 0) { return $result }
+        if ($clock.ElapsedMilliseconds -ge $deadline) { break }
+        if ($result.Status -cne 'need-user' -or $result.Code -cnotin @('CLAUDE_LOGIN', 'STEP_BUSY')) { return $result }
+        $remaining = $deadline - $clock.ElapsedMilliseconds
+        if ($remaining -le 0) { break }
+        Start-Sleep -Milliseconds ([int][Math]::Min($interval, $remaining))
+    }
+    return (New-PhaseResult 'need-user' 'CLAUDE_LOGIN_TIMEOUT')
 }

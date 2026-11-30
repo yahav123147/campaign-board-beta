@@ -36,6 +36,7 @@ const installerFiles = [
   "install/steps/selftest.sh", "install/steps/platform.sh", "install/steps/clt.sh", "install/steps/node.sh",
   "install/steps/python.sh", "install/steps/claude-install.sh", "install/steps/deps.sh", "install/steps/browser.sh",
   "install/tools.lock.json",
+  "install/wsl/login-window.sh", "install/steps/claude-status.sh", "install/lib/linux-auth.py",
 ];
 
 async function write(root: string, relative: string, contents: string | Buffer) {
@@ -530,8 +531,8 @@ it("golden-hash fixture is portable across native platforms", async () => {
   const tarHash = digest(gunzipSync(await fs.readFile(result.archive)));
   // Archive cleanup removes the installer ignore source and strips its comments.
   expect({ zipHash, tarHash }).toEqual({
-    zipHash: "3b40da621ef50e401743d23276a84ebed337992f0e5272403165fb4cd46a7359",
-    tarHash: "71aa9ae43e0661503c62bc0681ad5ba2ee0fafcf5953c09d92c3e43698d9eecd",
+    zipHash: "2ccbce153f271f23656d17f9f7205b669714d79fe18e3cba8e326f1d5c420d0a",
+    tarHash: "f9d183a8adb3724aca357f89338115630ab8b629b19272666f8abfbaf70450e4",
   });
   expect(await fs.readFile(result.checksum.replace(/\.sha256$/, '.info'), 'utf8'))
     .toBe(`# tar ${tarHash}\n# zlib ${process.versions.zlib}\n`);

@@ -593,7 +593,9 @@ Each completed entry contains `step` and `completedAt` (UTC). A kernel lock
 serializes updates; a same-directory temporary file is atomically renamed.
 Entries are unique per step and retained for the same root and release. No
 answers, environment values or doctor output enter the marker. Successful
-foreground results are recorded before publication. Workers reconcile their
+foreground results are recorded before publication, except `claude-status`: it
+is a probe on every platform and is never recorded. Existing old entries stay
+in the marker, but `support.mjs` hides them. Workers reconcile their
 stored successful result after terminal publication. Before executing a step,
 the worker saves its root and release in a mode 600 atomic
 `phases/<step>.<attempt>.identity.json` file under the step lock and prunes
@@ -609,7 +611,7 @@ complete a step. An I/O failure is surfaced as `PROTOCOL_ERROR` by board.sh.
 ## Linux foreground core
 
 `board.sh run <step>` is available only on Linux. Its fixed step list is `node`,
-`python`, `claude-install`, `deps`, `browser`, `configure`, and `doctor`.
+`python`, `claude-install`, `claude-status`, `deps`, `browser`, `configure`, and `doctor`.
 Darwin and invalid arguments return usage/2. On Linux, commands other than
 `run` and `help` also return usage/2. Root returns `RUN_AS_ROOT`/20 before any library loads or argument validation
 on both platforms. For `run <step>`, the result names the requested step.
@@ -625,7 +627,9 @@ commands print their catalog notices and exactly one validated result line
 as the last non-empty line,
 with exit 0, 10, or 20. Tool output stays in private step logs. Doctor appends
 its JSON summary to `logs/doctor.log`. Successful steps record installation
-completion under the same lock.
+completion under the same lock. The `claude-status` probe is explicitly excluded
+from completion recording and completion summaries; it leaves every other
+step's installation state unchanged.
 
 The saved account `env` is loaded before each Linux step. Account database
 paths determine the home, and Linux CA variables use
@@ -986,9 +990,10 @@ unchanged, with the one new foreground `source` command described below.
 
 `install/windows/phase-test.ps1 <phase> [name]` refuses without
 `CAMPAIGN_BOARD_TEST=1`. Supported phases are `linux-name`, `root-script`,
-`provision`, `clone`, and the seven Linux steps below. The optional name must
+`provision`, `clone`, `network`, `ca`, `net-probe`, `claude-login`,
+`login-wait`, and the eight Linux steps below. The optional name must
 match the validated saved account and is accepted only by provision, clone,
-and Linux steps. The driver emits the catalog message and exactly one
+the login bodies, and Linux steps. The driver emits the catalog message and exactly one
 `@@board step=<phase> status=<status> code=<CODE>` line, then exits with the
 body's exit code. It does not echo the child's raw output or its action step.
 
@@ -1148,6 +1153,7 @@ getent, then calls `Invoke-Wsl -User <name> -Home <home>` with these arguments:
 | claude-install | 20 minutes |
 | deps, browser, configure | 30 minutes |
 | doctor | 5 minutes |
+| claude-status | 2 minutes |
 
 Before configure, an existing Windows `answers.json` is read as bytes and sent
 only on stdin via `Send-WslInput -Kind answers` (two minutes). Its `receive`
@@ -1804,3 +1810,88 @@ reachability and Windows trust membership; fingerprint, key id and Mozilla
 membership are still derived by the library. Bash curl/getent/id hook paths
 also require that test gate; hooks outside test mode are refused. Production
 uses fixed absolute commands. Test hooks never bypass an actual root UID.
+
+
+## Windows Claude login
+
+The three bodies are reachable through the test-only `phase-test.ps1` driver.
+The worker package remains gated. `Invoke-PhaseLinuxStep claude-status` has a
+120-second native timeout and maps the Linux terminal line to a phase result.
+The probe refuses root, loads the saved account environment, and requires the
+absolute saved `CAMPAIGN_COUNCIL_CLAUDE_BIN` to pass the same offline
+`linux-claude.py check` used by configure and doctor. A missing or invalid
+path returns `need-user/CLAUDE_CLI_MISSING` (10).
+
+The probe runs `auth status --json` with stdin closed and a hard 20-second
+bound. Isolated `/usr/bin/python3 -I` captures stdout only in memory and
+suppresses stderr. It selects only boolean `loggedIn` and string
+`subscriptionType`/`planTier`. Tier normalization matches the Mac probe:
+trim and lowercase; use planTier only when subscriptionType is empty, mapping
+a planTier beginning with `max` to `max`. All other fields are discarded.
+Identity is never printed, logged, or persisted. Unparseable JSON, a failed
+command, timeout, or a false/non-boolean login flag returns
+`need-user/CLAUDE_LOGIN` (10). The shipped call fixes the probe bound at 20
+seconds. Every exit kills the original process group, even if its leader has
+exited. On timeout it closes stdout without reading again and bounds the wait
+for the leader to one additional second; escaped descendants cannot keep the
+probe waiting for EOF.
+The tier required by `rules.json` returns `ok/CLAUDE_READY`; an absent tier
+returns `ok/CLAUDE_TIER_UNKNOWN`; another tier returns `fail/CLAUDE_TIER` (20).
+Probe success never records installation completion or changes another step.
+
+`Invoke-PhaseClaudeLogin` resolves the saved name, confirms ownership, resolves
+and validates the home, and runs the status body once. Only
+`need-user/CLAUDE_LOGIN` opens a window; every other result returns immediately.
+`Start-WslWindow` in `native.ps1` validates the launch arguments and starts
+one visible console without waiting, using `wsl.exe` from
+`[Environment]::SystemDirectory` and `ConvertTo-WindowsArgument` quoting:
+
+```text
+wsl.exe -d Ubuntu-24.04 -u <name> --cd <home> --exec /usr/bin/bash --norc -p <home>/campaign-board/install/wsl/login-window.sh
+```
+
+`--exec` skips the account's login shell. Bash `-p` ignores inherited
+`BASH_ENV`, `ENV`, `SHELLOPTS` and exported functions; the script also keeps
+`unset BASH_ENV ENV`.
+The child inherits `WSL_UTF8=1` and an empty `WSLENV`; the parent's previous
+values are restored immediately after process creation. Start success returns
+`need-user/CLAUDE_LOGIN_WINDOW` (10), and failure returns
+`fail/LOGIN_WINDOW_FAILED` (20). The Linux window script refuses root, loads
+the account environment and CA variables, structurally checks the saved CLI,
+and runs its `auth login` in the foreground with the terminal attached.
+Catalog messages explain browser sign-in and returning to the conversation.
+After login exits, and on every early failure after the root check, the
+window waits for Enter for up to 600 seconds. Root refusal stays immediate.
+
+No BROWSER helper is built or configured. First perform the manual 30-minute
+check on real Windows 11 using the real launch path: invoke the `claude-login`
+phase, or run the exact `wsl.exe --exec` command above with `WSL_UTF8=1` and
+an empty `WSLENV`. Verify the CLI's own browser opener with no BROWSER helper.
+A bare interactive `claude auth login` is not a valid check: the window runs
+with `--norc -p`, an empty `WSLENV`, and PATH reset to
+`/usr/bin:/bin:/usr/sbin:/sbin` before loading the saved environment, without
+`/mnt/c` Windows folders. In that same console, verify that both Hebrew lines
+are readable. If the console reverses Hebrew, make the window lines minimal
+and carry the explanation in the chat message `CLAUDE_LOGIN_WINDOW`.
+Only a failed real-machine browser check permits a helper. The single marked
+comment in `login-window.sh` is the future insertion point. This check cannot
+be replaced by host fixtures.
+
+`Invoke-PhaseLoginWait` is the future worker phase body. It polls the status
+body every 10 seconds for at most 10 minutes, continuing only on
+`need-user/CLAUDE_LOGIN` and `need-user/STEP_BUSY`. Every other result returns
+immediately. The remaining deadline bounds nested owner, home and status
+native calls as well as sleeps. Native timeout cleanup may take additional
+time. A successful result (ExitCode 0) is returned even when it arrives after
+the deadline. For every other late result, expiry returns
+`need-user/CLAUDE_LOGIN_TIMEOUT` (10).
+
+Only with `CAMPAIGN_BOARD_TEST=1`, strict positive decimal overrides
+`CAMPAIGN_BOARD_LOGIN_INTERVAL_MS` and `CAMPAIGN_BOARD_LOGIN_DEADLINE_MS`
+can shorten their respective defaults. The existing WSL executable/prefix
+hooks apply to the window launch. A test-only
+`CAMPAIGN_BOARD_LOGIN_START_RECORD` records the exact file, argument list and
+environment instead of opening a console. The test-only absolute
+`CAMPAIGN_BOARD_CLAUDE_CHECK` replaces only the offline structural check so
+macOS fixtures can run a shell stand-in for the Linux ELF; production ignores
+it. The real structural checker and its production rules are unchanged.

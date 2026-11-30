@@ -13,7 +13,7 @@ cb_linux_body() {
 cb_linux_run() (
     [ "${CAMPAIGN_BOARD_TEST-}" = 1 ] || unset CAMPAIGN_BOARD_STATE_DIR
     [ "$#" -eq 1 ] || return 2
-    case "$1" in node|python|claude-install|deps|browser|configure|doctor) ;; *) return 2 ;; esac
+    case "$1" in node|python|claude-install|claude-status|deps|browser|configure|doctor) ;; *) return 2 ;; esac
     umask 077
     # Never inherit a caller's worker notice context or reserved descriptors.
     unset CB_NOTE_STEP CB_NOTE_ATTEMPT
@@ -50,7 +50,7 @@ cb_linux_run() (
         "0:@@board step=$cb_step status=ok "*|"0:@@board step=$cb_step status=skip "*|"10:@@board step=$cb_step status=need-user "*|"20:@@board step=$cb_step status=fail "*) ;;
         *) cb_line "$cb_step" fail STEP_RESULT_MISMATCH; return 20 ;;
     esac
-    if [ "$cb_rc" -eq 0 ]; then cb_install_record "$cb_step" || return 2; fi
+    if [ "$cb_rc" -eq 0 ] && [ "$cb_step" != claude-status ]; then cb_install_record "$cb_step" || return 2; fi
     printf '%s\n' "$cb_output"
     return "$cb_rc"
 )

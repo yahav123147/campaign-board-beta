@@ -774,7 +774,7 @@ describe("Windows installer static contracts", () => {
       for (const line of source.split("\n").filter(line => /\bConvertTo-Json\b/i.test(line))) expect(line, file).toMatch(/-Depth\s+20\b/i);
       if (!["bootstrap.ps1", "board.ps1"].includes(path.basename(file))) expect(source, file).not.toMatch(/\[Console\]::|\$OutputEncoding/i);
       // Function bodies are delimited by an unindented closing brace.
-      const outsideWsl = source.replace(/^function (?:Invoke-Wsl|Invoke-Native|Invoke-NativeWslCommand)\b[^]*?^}/gm, "");
+      const outsideWsl = source.replace(/^function (?:Invoke-Wsl|Invoke-Native|Invoke-NativeWslCommand|Start-WslWindow)\b[^]*?^}/gm, "");
       expect(outsideWsl, file).not.toMatch(/wsl\.exe/i);
     }
   });
