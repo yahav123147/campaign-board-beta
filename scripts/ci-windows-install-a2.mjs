@@ -93,17 +93,33 @@ if ([IO.File]::Exists($log + '.pid.cancel')) { exit 124 }
 $account = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'account.json') -Raw | ConvertFrom-Json
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 if ($identity.User.Value -cne $account.sid) { throw 'IDENTITY' }
-$profile = [Environment]::GetFolderPath('UserProfile')
-$local = [Environment]::GetFolderPath('LocalApplicationData')
+# Resolve profile values from the loaded account, not secondary-logon's
+# inherited runner environment. Do this before any product or compiler runs.
+$profileKey = Get-Item -LiteralPath ('HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\' + $identity.User.Value)
+$profile = [Environment]::ExpandEnvironmentVariables($profileKey.GetValue('ProfileImagePath', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames))
 $username = -join @([char]1491, [char]1504, [char]1492, [char]32, [char]1499, [char]1492, [char]1503)
-if ([Environment]::UserName -cne $username -or !$profile -or !$local -or !$profile.Contains($username) -or !$local.StartsWith($profile + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'PROFILE' }
-if (![IO.Directory]::Exists($profile) -or ![IO.Directory]::Exists($local)) { throw 'PROFILE' }
-# Secondary logon can inherit the runner's environment. Resolve this account's
-# shell folders and remove test hooks before starting any product process.
-$env:USERPROFILE = $profile; $env:LOCALAPPDATA = $local; $env:USERNAME = $username
-$env:APPDATA = [Environment]::GetFolderPath('ApplicationData')
-$env:TEMP = Join-Path $local 'Temp'; $env:TMP = $env:TEMP
-[void][IO.Directory]::CreateDirectory($env:TEMP)
+if ([Environment]::UserName -cne $username -or !$profile -or !$profile.Contains($username) -or $profile -cnotmatch '\A[A-Za-z]:\\') { throw 'PROFILE' }
+$profile = [IO.Path]::GetFullPath($profile).TrimEnd([char]92)
+$env:USERPROFILE = $profile; $env:USERNAME = $username
+$env:HOMEDRIVE = [IO.Path]::GetPathRoot($profile).TrimEnd([char]92)
+$env:HOMEPATH = $profile.Substring($env:HOMEDRIVE.Length)
+$shellFolders = Get-Item -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders'
+$local = [Environment]::ExpandEnvironmentVariables($shellFolders.GetValue('Local AppData', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames))
+$appData = [Environment]::ExpandEnvironmentVariables($shellFolders.GetValue('AppData', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames))
+function Under-Profile([string]$Value) {
+    return ($Value -and $Value -notmatch '%' -and [IO.Path]::IsPathRooted($Value) -and [IO.Path]::GetFullPath($Value).StartsWith($profile + '\', [StringComparison]::OrdinalIgnoreCase))
+}
+if (!(Under-Profile $local) -or !(Under-Profile $appData) -or ![IO.Directory]::Exists($profile) -or ![IO.Directory]::Exists($local)) { throw 'PROFILE' }
+$env:LOCALAPPDATA = $local; $env:APPDATA = $appData
+$userEnvironment = Get-Item -LiteralPath 'HKCU:\Environment'
+foreach ($name in @('TEMP', 'TMP')) {
+    $raw = $userEnvironment.GetValue($name, (Join-Path $local 'Temp'), [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    $value = [Environment]::ExpandEnvironmentVariables($raw)
+    if (!(Under-Profile $value)) { throw 'PROFILE' }
+    [Environment]::SetEnvironmentVariable($name, $value, 'Process')
+    [void][IO.Directory]::CreateDirectory($value)
+}
+$tempUser = [int]((Under-Profile $env:TEMP) -and (Under-Profile $env:TMP))
 foreach ($entry in @(Get-ChildItem Env:)) {
     if ($entry.Name -match '^CAMPAIGN_BOARD_|^(WSL_UTF8|WSLENV)$') { Remove-Item -LiteralPath ('Env:' + $entry.Name) }
 }
@@ -158,7 +174,7 @@ function Fetch([int]$Port) {
 switch -CaseSensitive ($Step) {
 __PRODUCTS__
 __EVIDENCE__
-    'identity' { if (Registered) { throw 'DISTRO_PREEXISTING' }; [Console]::Write('1') }
+    'identity' { if (Registered) { throw 'DISTRO_PREEXISTING' }; [Console]::Write(('1 ' + $tempUser)) }
     'stage-bootstrap' {
         [void][IO.Directory]::CreateDirectory($state)
         [IO.File]::Copy((Join-Path $PSScriptRoot 'bootstrap.ps1'), (Join-Path $state 'bootstrap.ps1'), $false)
@@ -577,9 +593,13 @@ export function createA2Actions({ bridge, directory, root, env, capture, emit, r
         }
         return;
       }
-      case 'preflight':
-        ensure((await checked('identity', 3 * MINUTE)).trim() === '1');
+      case 'preflight': {
+        const identity = (await checked('identity', 3 * MINUTE)).trim();
+        ensure(full(/^1 [01]$/, identity));
+        emit(`@@ci a2-env temp-user=${identity.at(-1)}`);
+        ensure(identity === '1 1');
         emit('@@ci a2-identity=ok'); return;
+      }
       case 'release': {
         // The same bounded builder as Job A, producing the same client archive.
         const result = await capture({ step: 'release-build', executable: process.execPath,

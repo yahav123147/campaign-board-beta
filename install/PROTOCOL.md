@@ -1766,8 +1766,20 @@ membership and Windows trusted-root membership. `filter.pem` contains exactly
 one PEM certificate, with LF endings and 64-character base64 lines. Both files
 use a temporary file whose inherited ACLs are disabled and access is granted
 only to the current Windows user before any data is written. Existing destination
-files receive the same protected ACL before atomic replacement. A clean
-record removes the previous PEM. Failed observations do not replace a record.
+files receive the same protected ACL before atomic replacement. Private-file
+protection refuses reparse points and directories before reading security.
+It reads only the Owner section, then builds a fresh FileSecurity with a
+protected DACL containing only the current user's FullControl allow rule.
+An existing destination must already be owned by the current SID; another
+owner is refused without changing the ACL or bytes. Only the empty temporary
+file just opened with CreateNew is passed with `-NewFile`; its owner is set
+only if different (an elevated token can default to Administrators).
+The DACL is persisted through .NET FileInfo.SetAccessControl on PowerShell 5.1
+or FileSystemAclExtensions.SetAccessControl on PowerShell 7. An unchanged owner
+is never marked modified and no SACL is read or written, so protecting an
+existing standard-user-owned file does not request unnecessary owner/audit
+privileges. All ACL failures remain closed. A clean record removes the previous
+PEM. Failed observations do not replace a record.
 
 After `distro`, before package installation or any Linux download, call
 `Invoke-PhaseCa`. It re-observes every Windows endpoint, including when the saved
@@ -2371,8 +2383,18 @@ commands or acknowledge requests. No caller-supplied command text is evaluated.
 Every product command and per-user check starts through
 `Start-Process -Credential -LoadUserProfile`. Each worker checks its SID, actual
 Windows username, Hebrew profile path including the space, and LOCALAPPDATA under
-that profile. It resolves USERPROFILE, LOCALAPPDATA, APPDATA and temporary folders
-for that user, removes inherited installer hooks, and applies exactly Job A's
+that profile. Before any product or compiler runs, it resolves USERPROFILE from
+HKLM ProfileList using the verified SID, derives HOMEDRIVE/HOMEPATH, reads
+LOCALAPPDATA/APPDATA from the loaded HKCU User Shell Folders key, and reads
+TEMP/TMP from HKCU Environment (falling back to that user's LocalAppData/Temp
+only when absent). Registry values are read without automatic expansion, then
+expanded after the corresponding profile variables have been corrected. Both
+temporary paths must resolve under the user's own profile and are created there;
+unresolved or external paths fail the fixture. The worker returns a numeric
+identity/environment result; Node validates it and prints only
+`@@ci a2-env temp-user=<0|1>`, requiring 1. The controller still uses
+`-LoadUserProfile`; no product inherits the controller's profile variables.
+The worker removes inherited installer hooks and applies exactly Job A's
 product hook allowlist: CI_RUNNER, TEST only for bootstrap/phase-test, and the two
 fake-curl settings only for bootstrap. No Windows-name override is used. WSL_UTF8
 and WSLENV are set only for the driver's raw WSL probes, never product commands.
@@ -2384,7 +2406,9 @@ The sequence and accepted results are:
 
 1. Check identity and absence of Ubuntu-24.04 for both runner and account; build
    and stage the pinned release under the account; bootstrap `ok/BOOT_OK`;
-   production network `ok/NET_CLEAN`.
+   production network `ok/NET_CLEAN` twice. The second call must return the same
+   accepted pair and exercises replacement of the existing private record;
+   any failure stops before import and retains the normal failure evidence.
 2. Runner install `wsl --install -d Ubuntu-24.04 --no-launch --web-download`,
    runner export to an atomically published archive, then account import
    `wsl --import Ubuntu-24.04 <its LOCALAPPDATA destination> <archive> --version 2`
@@ -2507,8 +2531,25 @@ Together these distinguish standard users, filtered admins and elevated admins;
 `elevated` is not a general TokenElevation query for arbitrary non-admin tokens.
 The owner of a fresh temporary file directly in the state root is classified
 relative to the executing identity as user, admins or other. Facts require no
-Add-Type and print before compilation; `AddTypeNetworkProbe` separately reports
-the product Initialize-NetworkProbe compilation result, including failures.
+Add-Type and print before compilation. Independent `AddTypeTrivial`,
+`AddTypeNetworkProbe` and `AddTypeNative` steps then compile a trivial C# type
+and call the product Initialize-NetworkProbe and Initialize-NativeJob functions.
+These run for every failed phase, under both user and runner identities, before
+phase-specific mutation checks. Each call has its own catch and a child-scope
+Add-Type wrapper calling the qualified cmdlet with the original source/defaults,
+`-ErrorVariable` and suppressed error output. One failed compilation does not
+prevent the others. The wrapper is discarded after each call; no product source
+or installed function is changed.
+
+Each compilation also emits compiler numbers and TEMP facts. CodeDOM ErrorNumber
+fields and compiler diagnostic numbers extracted locally from error text are
+allowlisted by `^CS[0-9]{4}$`, deduplicated, capped at five, and joined with commas;
+`none` means no allowed number was captured, not compilation success. TEMP facts
+report whether a unique file could be created and written in GetTempPath, whether
+that resolved path is ASCII, and whether it is under the executing account's
+profile. Scratch files are deleted in finally. The runner keeps its own compiler
+TEMP, even while LOCALAPPDATA is redirected to the protected evidence snapshot.
+Paths, source and compiler messages are never printed.
 
 For network the probe checks Get-PhaseReleaseData, Get-NetworkHosts,
 Initialize-NetworkProbe, Get-NetworkObservation and Get-NetworkDecision. Separate
@@ -2538,6 +2579,7 @@ Only these public evidence forms are permitted (runner adds ` runner=1`):
 ```text
 @@ci a2-evidence step=<phase> fn=<fixed-name> ok=<0|1> type=<type-or-none> hresult=<int> line=<int> file=<native|entry|phases|network|board|evidence|other>[ fqid=<id>][ runner=1]
 @@ci a2-evidence admin=<0|1> elevated=<0|1> default-owner=<user|admins|other>[ runner=1]
+@@ci a2-compiler step=<phase> fn=<AddTypeTrivial|AddTypeNetworkProbe|AddTypeNative> cs=<none|CSdddd[,CSdddd...]> temp-writable=<0|1> temp-ascii=<0|1> temp-under-profile=<0|1>[ runner=1]
 @@ci a2-evidence truncated=1
 ```
 
@@ -2554,7 +2596,7 @@ failure-dependent skips use `ok=0 type=none hresult=0 line=0 file=other`; they a
 probes. Token facts are omitted if unavailable and TokenFacts records the error.
 Node independently validates whole lines, fixed function names, phase and runner
 identity before reconstructing output. Each run accepts at most 60 capture lines
-(including token facts), discards additional accepted lines and emits exactly one
+(including token and compiler facts), discards additional accepted lines and emits exactly one
 `@@ci a2-evidence truncated=1` marker when that cap is exceeded. Invalid lines do
 not consume this budget. EvidenceProcess reports bounded process
 completion, not success of every probe. Raw captures remain private.

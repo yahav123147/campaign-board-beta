@@ -33,7 +33,7 @@ export async function stageEvidenceSnapshot(directory, workspace, commit) {
 export const EVIDENCE_FUNCTIONS = Object.freeze([
   'Environment', 'CurrentRelease', 'LoadNative', 'LoadEntry', 'LoadPhases', 'LoadNetwork',
   'GetEntryRoot', 'ReadEntryJson', 'ValidatePointer',
-  'TokenFacts', 'GetPhaseReleaseData', 'GetNetworkHosts', 'AddTypeNetworkProbe',
+  'TokenFacts', 'GetPhaseReleaseData', 'GetNetworkHosts', 'AddTypeTrivial', 'AddTypeNetworkProbe', 'AddTypeNative',
   'GetNetworkObservation', 'GetNetworkDecision', 'GetEntryOptionalField', 'GetBoardMessage', 'GetBoardErrorMessage', 'CreateScratch', 'CreatePrivateFile',
   'SetNetworkPrivateFile', 'WriteAllBytes', 'Move', 'CreateReplacement', 'SetReplacementPrivateFile',
   'WriteReplacementBytes', 'SetDestinationPrivateFile', 'Replace', 'WriteNetworkPrivateBytesFirst',
@@ -53,6 +53,11 @@ export function evidenceLines(stdout, phase, runner = false) {
   };
   for (const line of String(stdout ?? '').split(/\r?\n/)) {
     if (/[\r\n]/.test(line)) continue;
+    const compiler = /^@@ci a2-compiler step=([a-z-]+) fn=(AddTypeTrivial|AddTypeNetworkProbe|AddTypeNative) cs=(none|CS[0-9]{4}(?:,CS[0-9]{4}){0,4}) temp-writable=([01]) temp-ascii=([01]) temp-under-profile=([01])( runner=1)?$/.exec(line);
+    if (compiler && compiler[1] === phase && (compiler[7] ?? '') === suffix) {
+      accept(`@@ci a2-compiler step=${phase} fn=${compiler[2]} cs=${compiler[3]} temp-writable=${compiler[4]} temp-ascii=${compiler[5]} temp-under-profile=${compiler[6]}${suffix}`);
+      continue;
+    }
     const facts = /^@@ci a2-evidence admin=([01]) elevated=([01]) default-owner=(user|admins|other)( runner=1)?$/.exec(line);
     if (facts && (facts[4] ?? '') === suffix) {
       accept(`@@ci a2-evidence admin=${facts[1]} elevated=${facts[2]} default-owner=${facts[3]}${suffix}`);
@@ -106,6 +111,50 @@ function Test-Evidence([string]$Name, [scriptblock]$Body, [bool]$Ready = $true) 
     if (!$Ready) { Write-Evidence $Name $false; return $false }
     try { $null = & $Body; Write-Evidence $Name $true; return $true }
     catch { Write-Evidence $Name $false $_; return $false }
+}
+# Collect structured CodeDOM error numbers on 5.1 and diagnostic numbers on 7.
+# Error text is inspected locally only; it is never copied into a public record.
+function Get-CompilerNumbers($Records) {
+    $numbers = @()
+    foreach ($record in $Records) {
+        $candidates = @($record.TargetObject.ErrorNumber)
+        foreach ($errorItem in @($record.Exception.Errors)) { $candidates += $errorItem.ErrorNumber }
+        foreach ($text in @($record.Exception.Message, $record.ErrorDetails.Message)) {
+            foreach ($match in [regex]::Matches([string]$text, '\b(?:error|warning)\s+(CS[0-9]{4})\s*:')) { $candidates += $match.Groups[1].Value }
+        }
+        foreach ($candidate in $candidates) {
+            if ($candidate -cmatch '\ACS[0-9]{4}\z' -and $candidate -cnotin $numbers -and $numbers.Count -lt 5) { $numbers += $candidate }
+        }
+    }
+    if (!$numbers.Count) { return 'none' }
+    return ($numbers -join ',')
+}
+function Test-CompilerEvidence([string]$Name, [scriptblock]$Body, [bool]$Ready = $true) {
+    $compilerRecords = New-Object 'Collections.Generic.List[object]'
+    # This child-scope wrapper preserves the product's exact C# source and
+    # compiler defaults. The qualified cmdlet prevents recursive interception.
+    function Add-Type {
+        [CmdletBinding()]
+        param([string]$TypeDefinition)
+        $compileErrors = @()
+        try { Microsoft.PowerShell.Utility\Add-Type -TypeDefinition $TypeDefinition -ErrorAction Stop -ErrorVariable +compileErrors 2>$null 3>$null }
+        finally { foreach ($record in $compileErrors) { $compilerRecords.Add($record) } }
+    }
+    $ok = Test-Evidence $Name $Body $Ready
+    $writable = 0; $ascii = 0; $underProfile = 0; $tempFile = $null
+    try {
+        $tempPath = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+        $ascii = [int]($tempPath -cmatch '\A[\x00-\x7f]+\z')
+        $profilePath = [IO.Path]::GetFullPath([Environment]::GetFolderPath('UserProfile')).TrimEnd([char]92, [char]47)
+        $underProfile = [int]($tempPath.StartsWith($profilePath + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase))
+        $tempFile = Join-Path $tempPath ('.a2-compiler-' + [Guid]::NewGuid().ToString('N') + '.tmp')
+        $stream = [IO.File]::Open($tempFile, 'CreateNew', 'Write', 'None')
+        try { $stream.WriteByte(1) } finally { $stream.Dispose() }
+        $writable = 1
+    } catch {} finally { if ($tempFile) { try { [IO.File]::Delete($tempFile) } catch {} } }
+    $cs = Get-CompilerNumbers $compilerRecords
+    [Console]::WriteLine(('@@ci a2-compiler step=' + $Phase + ' fn=' + $Name + ' cs=' + $cs + ' temp-writable=' + $writable + ' temp-ascii=' + $ascii + ' temp-under-profile=' + $underProfile + $suffix))
+    return $ok
 }
 $ready = Test-Evidence 'Environment' {
     if ($Runner) {
@@ -162,6 +211,10 @@ $null = Test-Evidence 'TokenFacts' {
         [Console]::WriteLine(('@@ci a2-evidence admin=' + [int]$admin + ' elevated=' + [int]$elevated + ' default-owner=' + $kind + $suffix))
     } finally { $identity.Dispose(); if ([IO.File]::Exists($ownerFile)) { [IO.File]::Delete($ownerFile) } }
 } $rootReady
+# Independent compilations also run for failures outside the network phase.
+$null = Test-CompilerEvidence 'AddTypeTrivial' { Add-Type -TypeDefinition 'public static class A2CompilerTrivial { public static int Value = 1; }' }
+$probeReady = Test-CompilerEvidence 'AddTypeNetworkProbe' { Initialize-NetworkProbe } $loaded
+$null = Test-CompilerEvidence 'AddTypeNative' { Initialize-NativeJob } $loaded
 $dataReady = Test-Evidence 'GetPhaseReleaseData' {
     $script:releaseData = Get-PhaseReleaseData @('install/endpoints.txt', 'install/mozilla-roots.txt')
 } $loaded
@@ -171,8 +224,6 @@ if ($Phase -cne 'network') {
     exit 0
 }
 $null = Test-Evidence 'GetNetworkHosts' { $null = Get-NetworkHosts $releaseData.Files['install/endpoints.txt'].Bytes } $dataReady
-# This separate step owns Add-Type; TokenFacts has already printed without compilation.
-$probeReady = Test-Evidence 'AddTypeNetworkProbe' { Initialize-NetworkProbe } $loaded
 $observed = Test-Evidence 'GetNetworkObservation' { $script:observation = @(Get-NetworkObservation $releaseData) } ($dataReady -and $probeReady)
 $decided = Test-Evidence 'GetNetworkDecision' { $script:decision = Get-NetworkDecision $observation } $observed
 $hostsReady = Test-Evidence 'GetEntryOptionalField' { $script:completionHosts = [string](Get-EntryOptionalField $decision 'Hosts') } $decided
@@ -191,11 +242,11 @@ $scratchReady = Test-Evidence 'CreateScratch' {
 } $rootReady
 try {
     $created = Test-Evidence 'CreatePrivateFile' { $stream = [IO.File]::Open($first, 'CreateNew', 'Write', 'None'); $stream.Dispose() } $scratchReady
-    $null = Test-Evidence 'SetNetworkPrivateFile' { Set-NetworkPrivateFile $first } $created
+    $null = Test-Evidence 'SetNetworkPrivateFile' { Set-NetworkPrivateFile $first -NewFile } $created
     $written = Test-Evidence 'WriteAllBytes' { [IO.File]::WriteAllBytes($first, [byte[]]@(1, 2, 3)) } $created
     $moved = Test-Evidence 'Move' { [IO.File]::Move($first, $target) } $written
     $createdSecond = Test-Evidence 'CreateReplacement' { $stream = [IO.File]::Open($second, 'CreateNew', 'Write', 'None'); $stream.Dispose() } $scratchReady
-    $null = Test-Evidence 'SetReplacementPrivateFile' { Set-NetworkPrivateFile $second } $createdSecond
+    $null = Test-Evidence 'SetReplacementPrivateFile' { Set-NetworkPrivateFile $second -NewFile } $createdSecond
     $writtenSecond = Test-Evidence 'WriteReplacementBytes' { [IO.File]::WriteAllBytes($second, [byte[]]@(4, 5, 6)) } $createdSecond
     $null = Test-Evidence 'SetDestinationPrivateFile' { Set-NetworkPrivateFile $target } $moved
     $null = Test-Evidence 'Replace' { [IO.File]::Replace($second, $target, [NullString]::Value) } ($moved -and $writtenSecond)

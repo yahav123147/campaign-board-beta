@@ -4,6 +4,7 @@ import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { spawnSync } from 'node:child_process';
 import { afterEach, expect, it, vi } from 'vitest';
+import { powershells } from '../install/shells';
 import { evidenceLines, stageEvidenceSnapshot } from '../../scripts/ci-windows-a2-evidence.mjs';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
@@ -41,7 +42,7 @@ it.each(['darwin', 'linux', 'win32'])('refuses unsupported A2 execution before a
 });
 it('reuses Job A phases with import before enable, native Desktop, login and HTTP, without preview', async () => {
   const h = harness(); expect(await runInstallation(h.options)).toBe(0);
-  expect(h.events).toEqual(['preflight', 'release', 'bootstrap', 'network', 'a2-import', 'enable-wsl', 'record-distro', 'distro', 'ca', 'source', 'seed-wslconf', 'linux-name', 'linux-user', 'provision', 'linux-user', 'check-wslconf', 'net-probe', 'clone', 'node', 'python', 'claude-install', 'claude-status', 'deps', 'browser', 'answers', 'configure', 'doctor-baseline', 'doctor', 'doctor-report', 'native-desktop', 'shortcut', 'check-shortcut', 'launch-gate', 'stand-in-login', 'doctor-baseline', 'doctor', 'doctor-report', 'launch-board', 'stop-board', 'cleanup']);
+  expect(h.events).toEqual(['preflight', 'release', 'bootstrap', 'network', 'network', 'a2-import', 'enable-wsl', 'record-distro', 'distro', 'ca', 'source', 'seed-wslconf', 'linux-name', 'linux-user', 'provision', 'linux-user', 'check-wslconf', 'net-probe', 'clone', 'node', 'python', 'claude-install', 'claude-status', 'deps', 'browser', 'answers', 'configure', 'doctor-baseline', 'doctor', 'doctor-report', 'native-desktop', 'shortcut', 'check-shortcut', 'launch-gate', 'stand-in-login', 'doctor-baseline', 'doctor', 'doctor-report', 'launch-board', 'stop-board', 'cleanup']);
   for (const line of h.output) expect(line).toMatch(publicLine);
   expect(h.output).toContain('@@ci a2-preview=skipped');
 });
@@ -494,7 +495,8 @@ it('generates fixed ASCII evidence scripts with current-release libraries, safe 
   expect(evidence).toContain('. (Join-Path $library $item[1])');
   expect(evidence).toContain("$candidate -cmatch '\\A[A-Za-z0-9_.]{1,120}\\z'");
   expect(evidence).toContain("$Record.FullyQualifiedErrorId -cmatch '\\A[A-Za-z0-9_.,]{1,120}\\z'");
-  expect(evidence).not.toMatch(/\.Message|\.ScriptStackTrace|\.PositionMessage|Write-Host/);
+  expect(evidence).not.toMatch(/\.ScriptStackTrace|\.PositionMessage|Write-Host/);
+  expect(evidence.slice(evidence.indexOf('function Write-Evidence'), evidence.indexOf('function Test-Evidence'))).not.toContain('.Message');
   expect(evidence).toContain('$Record.Exception.GetBaseException()');
   expect(evidence).toContain('catch { Write-Evidence $Name $false $_; return $false }');
   expect(evidence).toContain("'a2-evidence-test-' + [Guid]::NewGuid()");
@@ -505,7 +507,7 @@ it('generates fixed ASCII evidence scripts with current-release libraries, safe 
   expect(evidence).not.toContain('$identity.Groups');
   expect(evidence).not.toContain('Open-EntryLock');
   expect(evidence).not.toContain("Join-Path $stateRoot 'phases'");
-  expect(evidence.indexOf("Test-Evidence 'TokenFacts'")).toBeLessThan(evidence.indexOf("Test-Evidence 'AddTypeNetworkProbe'"));
+  expect(evidence.indexOf("Test-Evidence 'TokenFacts'")).toBeLessThan(evidence.indexOf("Test-CompilerEvidence 'AddTypeNetworkProbe'"));
   expect(evidence).not.toContain('GetTokenInformation');
   expect(evidence).toContain('[IO.Path]::GetFileName($Record.InvocationInfo.ScriptName)');
   expect(evidence).toContain("Write-Evidence 'SkippedMutating' $true");
@@ -513,7 +515,7 @@ it('generates fixed ASCII evidence scripts with current-release libraries, safe 
   expect(runnerEnvironment).toContain("$env:LOCALAPPDATA = Join-Path $PSScriptRoot 'runner-evidence'");
   expect(runnerEnvironment).not.toMatch(/account.json|USERPROFILE|TEMP =|Get-Content/);
   expect(evidence).toContain(`if ($Runner) { $current = [pscustomobject]@{ commit = '${env.GITHUB_SHA}' } }`);
-  for (const fn of ['GetNetworkHosts', 'AddTypeNetworkProbe', 'GetEntryOptionalField', 'GetBoardMessage', 'GetBoardErrorMessage', 'WriteNetworkPrivateBytesStateRoot', 'GetNetworkObservation', 'GetNetworkDecision', 'SetNetworkPrivateFile', 'WriteAllBytes', 'Replace', 'Move', 'WriteNetworkPrivateBytesFirst', 'WriteNetworkPrivateBytesSecond', 'SaveNetworkRecord']) {
+  for (const fn of ['GetNetworkHosts', 'GetEntryOptionalField', 'GetBoardMessage', 'GetBoardErrorMessage', 'WriteNetworkPrivateBytesStateRoot', 'GetNetworkObservation', 'GetNetworkDecision', 'SetNetworkPrivateFile', 'WriteAllBytes', 'Replace', 'Move', 'WriteNetworkPrivateBytesFirst', 'WriteNetworkPrivateBytesSecond', 'SaveNetworkRecord']) {
     expect(evidence).toContain(`Test-Evidence '${fn}'`);
   }
   const controller = scripts['controller.ps1'];
@@ -569,3 +571,128 @@ it('stages only pinned committed code and state, ignoring modified checkout file
   await expect(stageEvidenceSnapshot(await temp(), workspace, '0'.repeat(40))).rejects.toThrow('CI_A2_EVIDENCE_PIN');
   await expect(stageEvidenceSnapshot(await temp(), '', commit)).rejects.toThrow('CI_A2_EVIDENCE_PIN');
 });
+
+
+it.each(['fail/ENTRY_STATE', 'ok/NET_INSPECTED', 'need-user/NET_BLOCKED'])('requires the second network result to match the accepted first result: %s', async pair => {
+  const h = harness({ network: ['ok/NET_CLEAN', pair] });
+  expect(await runInstallation(h.options)).toBe(1);
+  expect(h.events.filter(step => step === 'network')).toHaveLength(2);
+  expect(h.events).not.toContain('a2-import');
+  expect(h.events.at(-1)).toBe('cleanup');
+  expect(h.events.includes('a2-evidence')).toBe(pair === 'fail/ENTRY_STATE');
+  expect(h.output).toContain(`@@ci step=network result=unexpected/${pair} seconds=0`);
+  for (const line of h.output) expect(line).toMatch(publicLine);
+});
+it('resolves all profile variables from the loaded account before products and evidence', () => {
+  const worker = a2Scripts({ repository: env.GITHUB_REPOSITORY, commit: env.GITHUB_SHA, node: 'C:/node/node.exe' })['worker.ps1'];
+  const setup = worker.slice(worker.indexOf('$profileKey ='), worker.indexOf('foreach ($entry'));
+  expect(setup).toContain("ProfileList\\' + $identity.User.Value");
+  expect(setup).toContain("HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders");
+  expect(setup).toContain("HKCU:\\Environment");
+  expect(setup).toContain('RegistryValueOptions]::DoNotExpandEnvironmentNames');
+  for (const name of ['USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'LOCALAPPDATA', 'APPDATA']) expect(setup).toContain(`$env:${name} =`);
+  expect(setup).toContain("foreach ($name in @('TEMP', 'TMP'))");
+  expect(setup).toContain("[Environment]::SetEnvironmentVariable($name, $value, 'Process')");
+  expect(setup).toContain("if (!(Under-Profile $value)) { throw 'PROFILE' }");
+  expect(setup.indexOf('$env:USERPROFILE =')).toBeLessThan(setup.indexOf("GetValue('Local AppData'"));
+  expect(setup.indexOf('$env:LOCALAPPDATA =')).toBeLessThan(setup.indexOf('$userEnvironment.GetValue'));
+  expect(setup).not.toMatch(/\[Console\]|Write-Host|Write-Output/);
+});
+it.each(['1 1', '1 0', '1', '1 C:\\Users\\דנה', '1 1\nprivate', '1 2', '1 1\rprivate'])('publishes only validated environment evidence: %j', async identity => {
+  const h = actionHarness({ identity });
+  if (identity === '1 1') await h.actions('preflight', {});
+  else await expect(h.actions('preflight', {})).rejects.toThrow();
+  expect(h.output).toEqual(identity === '1 1' ? ['@@ci a2-env temp-user=1', '@@ci a2-identity=ok']
+    : identity === '1 0' ? ['@@ci a2-env temp-user=0'] : []);
+});
+const compilerLine = /^@@ci a2-compiler step=[a-z-]+ fn=(?:AddTypeTrivial|AddTypeNetworkProbe|AddTypeNative) cs=(?:none|CS[0-9]{4}(?:,CS[0-9]{4}){0,4}) temp-writable=[01] temp-ascii=[01] temp-under-profile=[01](?: runner=1)?$/;
+it.each([false, true])('filters compiler evidence strictly without paths, Hebrew or messages (runner=%s)', runner => {
+  const suffix = runner ? ' runner=1' : '';
+  const safe = '@@ci a2-compiler step=network fn=AddTypeNetworkProbe cs=CS0016,CS1002 temp-writable=0 temp-ascii=0 temp-under-profile=1' + suffix;
+  const invalid = [
+    safe.replace('CS0016,CS1002', 'CS0016,C:\\Users\\דנה'),
+    safe.replace('CS0016,CS1002', 'CS0016,CS1002,CS0003,CS0004,CS0005,CS0006'),
+    ...['CS12', 'CS12345', 'cs0016', 'CS００１６', '', 'CS0016,', 'private'].map(cs => safe.replace('CS0016,CS1002', cs)),
+    safe.replace('fn=AddTypeNetworkProbe', 'fn=Unknown'), safe.replace('step=network', 'step=node'),
+    safe.replace('temp-ascii=0', 'temp-ascii=2'), safe.replace('temp-writable=0', 'temp-writable=-1'),
+    safe + ' message=secret', safe + '\rprivate', safe + ' path=C:/private', '\x1b' + safe,
+    runner ? safe.replace(' runner=1', '') : safe + ' runner=1',
+  ];
+  const accepted = ['AddTypeTrivial', 'AddTypeNetworkProbe', 'AddTypeNative'].map(fn => safe.replace('AddTypeNetworkProbe', fn));
+  accepted.push(safe.replace('CS0016,CS1002', 'none'), safe.replace('CS0016,CS1002', 'CS0001,CS0002,CS0003,CS0004,CS0005'));
+  expect(evidenceLines([...invalid, ...accepted].join('\n'), 'network', runner)).toEqual(accepted);
+  for (const line of accepted) expect(line).toMatch(compilerLine);
+  expect(evidenceLines(Array(61).fill(safe).join('\n'), 'network', runner)).toEqual([...Array(60).fill(safe), '@@ci a2-evidence truncated=1']);
+});
+it('routes compiler evidence for both identities through the public filter', async () => {
+  const h = actionHarness();
+  h.bridge.request.mockImplementation(async step => ({
+    stdout: '@@ci a2-compiler step=network fn=AddTypeNative cs=CS0016 temp-writable=0 temp-ascii=0 temp-under-profile=1' + (step.startsWith('runner-') ? ' runner=1' : '') + '\nC:\\Users\\דנה',
+    exitCode: 0, timedOut: false, truncated: false,
+  }));
+  await h.actions('a2-evidence', { failedPhase: 'network' });
+  expect(h.output.filter(line => line.startsWith('@@ci a2-compiler'))).toHaveLength(2);
+  for (const line of h.output) expect(compilerLine.test(line) || evidenceLine.test(line)).toBe(true);
+  expect(h.output.join('\n')).not.toMatch(/Users|דנה/);
+});
+it('compiles all three types independently with captured errors before phase-specific mutation checks', () => {
+  const evidence = a2Scripts({ repository: env.GITHUB_REPOSITORY, commit: env.GITHUB_SHA, node: 'C:/node/node.exe' })['evidence.ps1'];
+  for (const fn of ['AddTypeTrivial', 'AddTypeNetworkProbe', 'AddTypeNative']) {
+    expect(evidence).toContain(`Test-CompilerEvidence '${fn}'`);
+    expect(evidence.indexOf(`Test-CompilerEvidence '${fn}'`)).toBeLessThan(evidence.indexOf("if ($Phase -cne 'network')"));
+  }
+  expect(evidence).toContain("'AddTypeNative' { Initialize-NativeJob } $loaded");
+  expect(evidence).toContain("'AddTypeNetworkProbe' { Initialize-NetworkProbe } $loaded");
+  expect(evidence).toContain('Microsoft.PowerShell.Utility\\Add-Type -TypeDefinition $TypeDefinition -ErrorAction Stop -ErrorVariable +compileErrors 2>$null');
+  expect(evidence).toContain('$numbers.Count -lt 5');
+  expect(evidence).toContain("$candidate -cmatch '\\ACS[0-9]{4}\\z'");
+  expect(evidence).toContain("[IO.File]::Open($tempFile, 'CreateNew', 'Write', 'None')");
+  expect(evidence).toContain('$stream.WriteByte(1)');
+  expect(evidence).toContain('[IO.File]::Delete($tempFile)');
+});
+for (const shell of powershells.length ? powershells : ['unavailable']) {
+  it.skipIf(!powershells.length)(`parses generated PowerShell and the product ACL helper (${shell})`, async () => {
+    const dir = await temp(), scripts = a2Scripts({ repository: env.GITHUB_REPOSITORY, commit: env.GITHUB_SHA, node: 'C:/node/node.exe' });
+    for (const [name, source] of Object.entries(scripts)) await fs.writeFile(path.join(dir, name), source);
+    await fs.copyFile('install/windows/lib/network.ps1', path.join(dir, 'network.ps1'));
+    const result = spawnSync(shell, ['-NoProfile', '-NonInteractive', '-Command', `
+$ErrorActionPreference = 'Stop'
+foreach ($file in Get-ChildItem -LiteralPath $env:GENERATED -Filter '*.ps1') {
+    $tokens = $null; $errors = $null
+    $null = [Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors)
+    if ($errors.Count) { throw ($file.Name + ': ' + ($errors.ErrorId -join ',')) }
+}
+`], { encoding: 'utf8', timeout: 15000, env: { ...process.env, GENERATED: dir } });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toBe(''); expect(result.stderr).toBe('');
+  });
+  it.skipIf(!powershells.length)(`executes compiler probes and filters CodeDOM diagnostics (${shell})`, async () => {
+    const evidence = a2Scripts({ repository: env.GITHUB_REPOSITORY, commit: env.GITHUB_SHA, node: 'C:/node/node.exe' })['evidence.ps1'];
+    const helpers = evidence.slice(evidence.indexOf('function Write-Evidence'), evidence.indexOf("$ready = Test-Evidence 'Environment'"));
+    const dir = await temp(), script = path.join(dir, 'evidence.ps1');
+    await fs.writeFile(script, `$ErrorActionPreference = 'Stop'\n$Phase = 'network'; $suffix = ''\n${helpers}
+. $env:NATIVE_LIBRARY
+. $env:NETWORK_LIBRARY
+$null = Test-CompilerEvidence 'AddTypeTrivial' { Add-Type -TypeDefinition 'public class A2Valid {}' }
+$null = Test-CompilerEvidence 'AddTypeNetworkProbe' { Initialize-NetworkProbe }
+$null = Test-CompilerEvidence 'AddTypeNative' { Initialize-NativeJob }
+$null = Test-CompilerEvidence 'AddTypeTrivial' { Add-Type -TypeDefinition 'public class A2Invalid { INVALID }' }
+$records = @(foreach ($number in @('CS0016', 'CS0016', 'C:/private', 'CS0002', 'CS0003', 'CS0004', 'CS0005', 'CS0006')) {
+    [pscustomobject]@{ TargetObject = [pscustomobject]@{ ErrorNumber = $number }; Exception = $null; ErrorDetails = $null }
+})
+if ((Get-CompilerNumbers $records) -cne 'CS0016,CS0002,CS0003,CS0004,CS0005') { throw 'NUMBERS' }
+exit 0
+`);
+    const result = spawnSync(shell, ['-NoProfile', '-NonInteractive', '-File', script], { encoding: 'utf8', timeout: 120000,
+      env: { ...process.env, NATIVE_LIBRARY: path.resolve('install/windows/lib/native.ps1'), NETWORK_LIBRARY: path.resolve('install/windows/lib/network.ps1') } });
+    expect(result.status, result.stderr).toBe(0); expect(result.stderr).toBe('');
+    const lines = result.stdout.trim().split(/\r?\n/);
+    expect(evidenceLines(result.stdout, 'network')).toEqual(lines);
+    expect(lines).toHaveLength(8);
+    for (const line of lines) expect(compilerLine.test(line) || evidenceLine.test(line)).toBe(true);
+    expect(lines.filter(line => line.includes(' ok=1 '))).toHaveLength(3);
+    expect(lines.filter(line => line.includes(' ok=0 '))).toHaveLength(1);
+    expect(lines.at(-1)).toMatch(/ cs=CS[0-9]{4}(?:,CS[0-9]{4})* temp-writable=1 /);
+    expect(result.stdout).not.toMatch(/A2Invalid|INVALID|Users|דנה/);
+  }, 120000);
+}

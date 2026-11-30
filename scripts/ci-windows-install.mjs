@@ -521,8 +521,12 @@ export async function runInstallation({ platform, env, runner, actions, clock, e
     await effect('preflight', 'Ubuntu-24.04 absent');
     Object.assign(context, await effect('release'));
     await product('bootstrap', 'bootstrap', [], 17 * MINUTE);
-    await product('board', 'network', [], PHASE_MINUTES.network * MINUTE);
-    if (a2) await effect('a2-import', 'runner export and per-user import');
+    const network = await product('board', 'network', [], PHASE_MINUTES.network * MINUTE);
+    if (a2) {
+      // The second call must replace the existing private network record.
+      await product('board', 'network', [], PHASE_MINUTES.network * MINUTE, [network.pair]);
+      await effect('a2-import', 'runner export and per-user import');
+    }
     const deadline = clock.now() + 30 * MINUTE;
     let enabled = await product('board', 'enable-wsl', [], 10 * MINUTE, a2 ? ['skip/WSL_PRESENT'] : EXPECTED['enable-wsl']);
     // Final ok/skip needs no polling. wait-enable-wsl requires an elevation request.
