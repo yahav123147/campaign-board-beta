@@ -34,6 +34,10 @@ afterEach(async () => {
 });
 
 describe("sanitizeEnv", () => {
+  it("passes the subprocess scrub flag only when supplied by the parent", () => {
+    expect(sanitizeEnv({ NODE_ENV: "test" }).CLAUDE_CODE_SUBPROCESS_ENV_SCRUB).toBeUndefined();
+    expect(sanitizeEnv({ NODE_ENV: "test", CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1" }).CLAUDE_CODE_SUBPROCESS_ENV_SCRUB).toBe("1");
+  });
   it("removes ANTHROPIC_API_KEY from env", () => {
     const input = { ANTHROPIC_API_KEY: "sk-...", PATH: "/usr/bin", HOME: "/home/tester" } as unknown as NodeJS.ProcessEnv;
     const out = sanitizeEnv(input);
@@ -176,6 +180,54 @@ process.stdin.on("end", () => process.stdout.write(JSON.stringify(process.argv.s
       onToken: () => {},
       command: "/does/not/matter",
     })).rejects.toThrow(/2MB/);
+  });
+
+  it.each([undefined, "stream-json"] as const)("keeps raw observer semantics with outputFormat=%s", async (outputFormat) => {
+    const command = await fakeClaude(`
+process.stdin.resume();
+process.stdin.on("end", () => process.stdout.write(JSON.stringify(process.argv.slice(2))));
+`);
+    const chunks: string[] = [];
+    const result = await spawnAgent({ prompt: "p", outputFormat, command, onToken: text => chunks.push(text), timeoutMs: 20_000 });
+    expect(chunks.join("")).toBe(result.fullText);
+    const args = JSON.parse(result.fullText);
+    if (outputFormat) {
+      expect(args.slice(args.indexOf("--output-format"), args.indexOf("--output-format") + 2)).toEqual(["--output-format", "stream-json"]);
+      expect(args).toContain("--verbose");
+    } else {
+      expect(args).not.toContain("--output-format");
+      expect(args).not.toContain("--verbose");
+    }
+    expect(sanitizeEnv({ NODE_ENV: "test", TMPDIR: "/tmp/control" }).TMPDIR).toBe("/tmp/control");
+  });
+
+  it.each(["", "CLI diagnostic"])("excludes raw stream-json tool results from failures with stderr=%s", async (stderr) => {
+    const raw = JSON.stringify({ type: "tool_result", content: "private-tool-result" });
+    const command = await fakeClaude(`
+process.stdin.resume();
+process.stdin.on("end", () => {
+  process.stdout.write(${JSON.stringify(raw)});
+  process.stderr.write(${JSON.stringify(stderr)});
+  process.exitCode = 7;
+});
+`);
+    const error = await spawnAgent({ prompt: "p", outputFormat: "stream-json", command, onToken: () => {}, timeoutMs: 20_000 })
+      .catch((error: Error) => error);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).not.toMatch(/tool_result|private-tool-result/);
+    expect((error as Error).message).toContain("7");
+  });
+
+  it("does not use stream-json stdout as a usage-limit failure reason", async () => {
+    const command = await fakeClaude(`
+process.stdin.resume();
+process.stdin.on("end", () => {
+  process.stdout.write("You've hit your limit · resets 3pm (tool_result private-tool-result)");
+  process.exitCode = 7;
+});
+`);
+    await expect(spawnAgent({ prompt: "p", outputFormat: "stream-json", command, onToken: () => {}, timeoutMs: 20_000 }))
+      .rejects.toThrow("stream-json turn failed (exit 7)");
   });
 
   it("decodes UTF-8 correctly when a character is split across stdout chunks", async () => {

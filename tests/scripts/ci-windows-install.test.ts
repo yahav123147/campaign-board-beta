@@ -1,0 +1,749 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { pathToFileURL } from 'node:url';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  runInstallation, productCommand, parseProtocol, productEnvironment, assertProductEnvironment,
+  stageBootstrap, fakeCurlSource, redactTail, summaryRow, WSL_CONF,
+  verifyWslConf, doctorWithoutLogin, PHASE_MINUTES, BOARD_MARKER,
+  createActions, createCapture, probeBoard, diagnosticFiles,
+  PRODUCT_STATUS_SCRIPT, stageProbeScript,
+} from '../../scripts/ci-windows-install.mjs';
+import { validateClientArchiveContents } from '../../scripts/package-client.mjs';
+import { cleanup, snapshot, temporaryRoots } from './release-fixture';
+const exec = promisify(execFile);
+const repository = ['fixture-owner', 'fixture-project'].join('/');
+const commit = 'a'.repeat(40);
+const env = { GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted', GITHUB_REPOSITORY: repository,
+  GITHUB_SHA: commit, CAMPAIGN_BOARD_CI_RUNNER: '1', CAMPAIGN_BOARD_TEST: '1', CAMPAIGN_BOARD_CURL_EXE: 'bad',
+  campaign_board_state_dir: 'bad', USERPROFILE: 'C:\\Users\\runner' };
+const successful: Record<string, string> = {
+  bootstrap: 'ok/BOOT_OK', 'enable-wsl': 'running/UAC_STARTED', 'wait-enable-wsl': 'ok/WSL_ENABLED',
+  distro: 'ok/DISTRO_OK', ca: 'skip/NET_CLEAN', source: 'ok/SOURCE_SAVED', 'linux-name': 'ok/LINUX_NAME_SAVED',
+  provision: 'ok/WSLCONF_UPDATED', network: 'ok/NET_CLEAN', 'net-probe': 'ok/NET_OK', clone: 'ok/CLONE_OK',
+  node: 'ok/NODE_OK', python: 'ok/PYTHON_OK', 'claude-install': 'ok/CLAUDE_INSTALLED',
+  'claude-status': 'need-user/CLAUDE_LOGIN', deps: 'ok/DEPS_OK', browser: 'ok/BROWSER_OK',
+  configure: 'ok/CONFIGURE_OK', doctor: 'fail/DOCTOR_FAIL', shortcut: 'ok/SHORTCUT_CREATED',
+};
+const native = (step: string, pair: string) => {
+  const [status, code] = pair.split('/');
+  return { stdout: `notice\n@@board step=${step} status=${status} code=${code}\n`, stderr: '',
+    exitCode: ({ ok: 0, skip: 0, 'need-user': 10, fail: 20, running: 30 } as Record<string, number>)[status] };
+};
+function harness(overrides: Record<string, string[] | undefined> = {}) {
+  let time = 0;
+  const calls: any[] = [], events: string[] = [], rows: any[] = [], output: string[] = [];
+  const options = { platform: 'win32', env, clock: { now: () => time, sleep: async (ms: number) => { time += ms; } },
+    runner: async (spec: any) => {
+      calls.push(spec); events.push(spec.step); time += 1000;
+      if (spec.step.startsWith('probe-')) return { stdout: '', stderr: '', exitCode: 0 };
+      return native(spec.step, overrides[spec.step]?.shift() ?? successful[spec.step]);
+    },
+    actions: async (name: string) => {
+      events.push(name);
+      if (name === 'release') return { curlPrefix: 'C:\\temp\\fake-curl.mjs' };
+      if (name === 'linux-user') return 'runner' as string;
+    },
+    emit: (line: string) => output.push(line), record: async (row: any) => { rows.push(row); },
+    diagnose: async () => { events.push('diagnose'); },
+  };
+  return { options, calls, events, rows, output };
+}
+afterEach(cleanup);
+
+describe('Job A core, with no network or Windows processes', () => {
+  it.each([
+    ['linux', env, 'Windows'], ['darwin', env, 'Windows'],
+    ['win32', { ...env, RUNNER_ENVIRONMENT: 'self-hosted' }, 'github-hosted'],
+    ['win32', { ...env, GITHUB_ACTIONS: 'false' }, 'GITHUB_ACTIONS'],
+  ])('refuses unsupported execution %s %j', async (platform, environment, reason) => {
+    const h = harness();
+    expect(await runInstallation({ ...h.options, platform, env: environment })).toBe(2);
+    expect(h.events).toEqual([]); expect(h.output.join('\n')).toContain(reason);
+  });
+
+  it('executes the required chain, configuration and checks in order, then stops the board', async () => {
+    const h = harness(); expect(await runInstallation(h.options)).toBe(0);
+    expect(h.events).toEqual(['preflight', 'release', 'bootstrap', 'network', 'enable-wsl', 'wait-enable-wsl', 'record-distro', 'distro', 'ca', 'source',
+      'seed-wslconf', 'linux-name', 'linux-user', 'provision', 'linux-user', 'check-wslconf', 'net-probe',
+      'clone', 'node', 'python', 'claude-install', 'claude-status', 'deps', 'browser', 'answers', 'configure',
+      'doctor-baseline', 'doctor', 'doctor-report', 'shortcut', 'check-shortcut', 'launch-gate', 'cleanup']);
+    for (const call of h.calls) {
+      expect(call.timeoutMs).toBeGreaterThan(0);
+      if (['network', 'shortcut'].includes(call.step)) expect(call.kind).toBe('board');
+      if (call.step === 'ca') expect(call.kind).toBe('phase');
+      assertProductEnvironment(call.env, call.kind);
+      expect(call.env.CAMPAIGN_BOARD_TEST).toBe(call.kind === 'board' ? undefined : '1');
+    }
+    expect(h.rows.find(row => row.step === 'launch-gate').expected).toBe('launcher stops at the doctor gate (no login in part 1)');
+    expect(h.rows.find(row => row.step === 'doctor').got).toBe('fail/DOCTOR_FAIL');
+    expect(h.output.join('\n')).toContain('@@board step=bootstrap status=ok code=BOOT_OK');
+  });
+
+  it('uses byte-exact documented PowerShell wrappers for every product phase', async () => {
+    const protocol = await fs.readFile('install/PROTOCOL.md', 'utf8');
+    const block = protocol.slice(protocol.indexOf('Use these exact invocations in the PowerShell tool.'))
+      .match(/```powershell\n([\s\S]*?)```/)![1].trim().split('\n');
+    const h = harness(); await runInstallation(h.options);
+    for (const call of h.calls) {
+      const tail = call.step === 'source' ? `source ${repository} ${commit}`
+        : call.step === 'shortcut' ? 'shortcut runner'
+        : ['board', 'bootstrap'].includes(call.kind) || ['linux-name', 'network', 'ca'].includes(call.step)
+          ? call.step : `${call.step} runner`;
+      const expected = call.kind === 'bootstrap' ? block[0]
+        : block[1].replace('enable-wsl', tail).replace('install/windows/board.ps1',
+          call.kind === 'phase' ? 'install/windows/phase-test.ps1' : 'install/windows/board.ps1');
+      expect(call.command).toBe(expected);
+      expect(call.executable).toBe('powershell.exe');
+      expect(call.args).toEqual(['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', expected + '; exit $LASTEXITCODE']);
+    }
+    expect(() => productCommand('board', 'source', [repository + "';bad", commit])).toThrow();
+  });
+
+  it.each(['', '@@board step=node status=ok code=NODE_OK\n@@board step=node status=ok code=NODE_OK',
+    '@@board step=node status=ok code=NODE_OK\ngarbage', '@@board step=node status=ok code=NODE_OK extra=yes',
+    '@@board step=python status=ok code=NODE_OK', ' @@board step=node status=ok code=NODE_OK'])('rejects malformed protocol %j', stdout => {
+    expect(() => parseProtocol({ stdout, exitCode: 0 }, 'node')).toThrow(/PROTOCOL_ERROR/);
+  });
+  it('checks exit status and permits only the documented extra fields', () => {
+    expect(() => parseProtocol(native('node', 'ok/NODE_OK'), 'node')).not.toThrow();
+    expect(() => parseProtocol({ ...native('node', 'ok/NODE_OK'), exitCode: 10 }, 'node')).toThrow();
+    expect(() => parseProtocol({ ...native('node', 'ok/NODE_OK'), timedOut: true }, 'node')).toThrow(/TIMEOUT/);
+    expect(parseProtocol({ stdout: '@@board step=network status=need-user code=NET_BLOCKED hosts=example.test', exitCode: 10 }, 'network').code).toBe('NET_BLOCKED');
+    expect(() => parseProtocol({ stdout: '@@board step=node status=ok code=NODE_OK hosts=example.test', exitCode: 0 }, 'node')).toThrow();
+  });
+  it('polls UAC and retries distro first run at most three times after the first call', async () => {
+    const h = harness({ 'enable-wsl': ['running/UAC_STARTED'], 'wait-enable-wsl': ['running/WSL_INSTALLING', 'running/UAC_WAITING', 'ok/WSL_ENABLED'],
+      distro: Array(4).fill('need-user/DISTRO_FIRST_RUN') });
+    expect(await runInstallation(h.options)).toBe(1);
+    expect(h.calls.filter(c => c.step === 'wait-enable-wsl')).toHaveLength(3);
+    expect(h.calls.filter(c => c.step === 'distro')).toHaveLength(4);
+    expect(h.calls.some(c => c.step === 'source')).toBe(false);
+    expect(h.events.slice(-2)).toEqual(['diagnose', 'cleanup']);
+  });
+  it.each(['ok/WSL_ENABLED', 'skip/WSL_PRESENT'])('does not poll after final enable result %s', async pair => {
+    const h = harness({ 'enable-wsl': [pair], distro: ['need-user/DISTRO_FIRST_RUN', 'ok/DISTRO_OK'] });
+    expect(await runInstallation(h.options)).toBe(0);
+    expect(h.calls.some(call => call.step === 'wait-enable-wsl')).toBe(false);
+    expect(h.calls.filter(call => call.step === 'distro')).toHaveLength(2);
+  });
+  it.each(['CI_DISTRO_PREEXISTING', 'CI_PREFLIGHT_FAILED'])('stops before installation when preflight fails: %s', async code => {
+    const h = harness(); const action = h.options.actions;
+    h.options.actions = async name => { if (name === 'preflight') throw new Error(code); return action(name); };
+    expect(await runInstallation(h.options)).toBe(1);
+    expect(h.calls).toEqual([]);
+    expect(h.rows.at(-1)).toMatchObject({ step: 'preflight', got: code });
+    expect(h.events.at(-1)).toBe('cleanup');
+  });
+  it('keeps cleanup failure diagnostic only', async () => {
+    const h = harness(); const action = h.options.actions;
+    h.options.actions = async name => { if (name === 'cleanup') throw new Error('unavailable'); return action(name); };
+    expect(await runInstallation(h.options)).toBe(0);
+    expect(h.output.join('\n')).toContain('cleanup=failed');
+  });
+  it('bounds WSL waiting to thirty minutes including enable time', async () => {
+    const h = harness({ 'enable-wsl': ['running/UAC_STARTED'], 'wait-enable-wsl': Array(10).fill('running/WSL_INSTALLING') });
+    let now = 0;
+    h.options.clock.now = () => now;
+    const runner = h.options.runner;
+    h.options.runner = async spec => {
+      if (['enable-wsl', 'wait-enable-wsl'].includes(spec.step)) now += Math.min(spec.timeoutMs, 9 * 60000);
+      return runner(spec);
+    };
+    expect(await runInstallation(h.options)).toBe(1);
+    expect(now).toBeLessThanOrEqual(30 * 60000);
+    expect(h.rows.at(-1).got).toContain('TIMEOUT');
+  });
+  it('records restart as its own red finding and stops', async () => {
+    const h = harness({ 'wait-enable-wsl': ['need-user/RESTART_REQUIRED'] });
+    expect(await runInstallation(h.options)).toBe(1);
+    expect(h.output.join('\n')).toContain('runner cannot restart');
+    expect(h.rows.find(row => row.step === 'wait-enable-wsl').got).toBe('need-user/RESTART_REQUIRED');
+    expect(h.calls.some(c => c.step === 'distro')).toBe(false);
+  });
+  it('does not accept a logged-in Claude or a different doctor outcome', async () => {
+    for (const override of [{ 'claude-status': ['ok/CLAUDE_READY'] }, { doctor: ['ok/DOCTOR_OK'] }, { doctor: ['fail/PROTOCOL_ERROR'] }]) {
+      const h = harness(override); expect(await runInstallation(h.options)).toBe(1);
+    }
+    expect(doctorWithoutLogin({ checks: [{ id: 'claude-oauth', status: 'fail' }, { id: 'node', status: 'pass' }] })).toBe(true);
+    expect(doctorWithoutLogin({ checks: [{ id: 'claude-oauth', status: 'fail' }, { id: 'node', status: 'fail' }] })).toBe(false);
+    expect(doctorWithoutLogin({ checks: [] })).toBe(false);
+  });
+  it('removes inherited hooks case-insensitively and asserts every environment', () => {
+    expect(Object.keys(productEnvironment(env, 'board')).filter(k => /^CAMPAIGN_BOARD_/i.test(k))).toEqual(['CAMPAIGN_BOARD_CI_RUNNER']);
+    expect(() => assertProductEnvironment(env, 'phase')).toThrow();
+    expect(() => assertProductEnvironment({ CAMPAIGN_BOARD_TEST: '1' }, 'board')).toThrow();
+    expect(() => assertProductEnvironment({ CAMPAIGN_BOARD_CURL_EXE: 'node' }, 'phase')).toThrow();
+  });
+  it('preserves wsl.conf bytes and uses the documented timeout margins', () => {
+    expect(verifyWslConf('[boot]\nsystemd=true\n' + WSL_CONF + '[user]\ndefault=runner\n', 'runner', '[boot]\nsystemd=true\n')).toBe(true);
+    expect(verifyWslConf(WSL_CONF + '[user]\ndefault=runner\n', 'runner', '[boot]\nsystemd=true\n')).toBe(false);
+    expect(PHASE_MINUTES).toMatchObject({ node: 17, python: 17, 'claude-install': 22, 'claude-status': 4, deps: 32, browser: 32, configure: 34, doctor: 7, clone: 17 });
+  });
+  it('stops and cleans up when an evidence check or launch gate fails', async () => {
+    for (const failed of ['check-wslconf', 'doctor-report', 'check-shortcut', 'launch-gate']) {
+      const h = harness(); const action = h.options.actions;
+      h.options.actions = async name => { if (name === failed) throw new Error('CI_CHECK_FAILED'); return action(name); };
+      expect(await runInstallation(h.options)).toBe(1);
+      expect(h.rows.at(-1).step).toBe(failed); expect(h.events.at(-1)).toBe('cleanup');
+    }
+  });
+});
+
+it('substitutes exactly the three bootstrap pins and nothing else', async () => {
+  const template = await fs.readFile('install/windows/bootstrap.ps1', 'utf8');
+  const pins = { url: `https://github.com/${repository}/releases/download/ci-job-a/board.zip`, sha256: 'b'.repeat(64), commit };
+  const staged = stageBootstrap(template, pins);
+  expect(staged).toBe(template.replace('__BOARD_ZIP_URL__', pins.url).replace('__BOARD_ZIP_SHA256__', pins.sha256).replace('__BOARD_COMMIT__', commit));
+  expect(() => stageBootstrap(template + '__BOARD_COMMIT__', pins)).toThrow();
+  expect(() => stageBootstrap(template.replace('__BOARD_COMMIT__', ''), pins)).toThrow();
+});
+
+it('fake curl copies only the pinned zip to a new relative -o name and refuses other input', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'job-a-test-')); temporaryRoots.push(root);
+  const zip = path.join(root, 'source.zip'), script = path.join(root, 'curl.mjs');
+  const url = `https://github.com/${repository}/releases/download/ci-job-a/board.zip`;
+  await fs.writeFile(zip, 'zip bytes'); await fs.writeFile(script, fakeCurlSource(zip, url));
+  const flags = ['-q', '-fsSL', '--proto', '=https', '--proto-redir', '=https', '--max-filesize', '268435456', '--ssl-revoke-best-effort', '--retry', '3'];
+  await exec(process.execPath, [script, ...flags, '-o', 'board-' + 'a'.repeat(32) + '.zip.part', url], { cwd: root });
+  expect(await fs.readFile(path.join(root, 'board-' + 'a'.repeat(32) + '.zip.part'), 'utf8')).toBe('zip bytes');
+  for (const args of [[...flags, '-o', 'board-' + 'b'.repeat(32) + '.zip.part', url + 'bad'],
+    [...flags, '-o', 'board-' + 'a'.repeat(32) + '.zip.part', url], [...flags, '-o', '../escape.zip', url],
+    [...flags, '-o', path.join(root, 'absolute.zip'), url], [...flags, '-o', 'source.zip', url], ['--version'], [...flags, '-o', 'x', url, 'extra']]) {
+    await expect(exec(process.execPath, [script, ...args], { cwd: root })).rejects.toThrow();
+  }
+  expect(await fs.readFile(zip, 'utf8')).toBe('zip bytes');
+});
+
+it('captures process output privately to files and retains the native exit code', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'job-a-capture-')); temporaryRoots.push(root);
+  const { capture } = createCapture(root, process.env);
+  const result = await capture({ step: 'fixture', executable: process.execPath,
+    args: ['-e', "process.stdout.write('fixture stdout'); process.stderr.write('fixture stderr'); process.exitCode=30"], timeoutMs: 5000 });
+  expect(result.exitCode).toBe(30); expect(result.timedOut).toBe(false);
+  expect(await fs.readFile(result.stdoutFile, 'utf8')).toBe('fixture stdout');
+  expect(await fs.readFile(result.stderrFile, 'utf8')).toBe('fixture stderr');
+});
+
+it('uses clean real-boundary commands for root fixture, desktop verification and cleanup', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'job-a-adapters-')); temporaryRoots.push(root);
+  const original = '[boot]\nsystemd=true\n';
+  const calls: any[] = [];
+  const capture = async (spec: any) => {
+    calls.push(spec);
+    return { exitCode: 0, timedOut: false, truncated: false, stdout: spec.step === 'seed-wslconf-original' ? Buffer.from(original).toString('base64')
+      : spec.step === 'check-wslconf' ? Buffer.from(original + WSL_CONF + '[user]\ndefault=runner\n').toString('base64') : '' };
+  };
+  const actions = createActions({ root: process.cwd(), directory: root, env: { ...env, LOCALAPPDATA: root }, capture, emit: () => {} });
+  await fs.writeFile(path.join(root, 'distro-registered'), 'Ubuntu-24.04\n');
+  for (const action of ['seed-wslconf', 'check-wslconf', 'check-shortcut', 'cleanup']) await actions(action, { name: 'runner' });
+  for (const call of calls) { assertProductEnvironment(call.env, 'board'); expect(call.env.CAMPAIGN_BOARD_TEST).toBeUndefined(); }
+  expect(calls[0].args.at(-1)).toBe('if [ -f /etc/wsl.conf ]; then base64 -w0 /etc/wsl.conf; fi');
+  expect(await fs.readFile(path.join(root, 'wsl-conf-original'), 'utf8')).toBe(original);
+  expect(calls[1].args.at(-1)).toContain('>> /etc/wsl.conf');
+  for (const call of calls) {
+    expect(call.env.WSL_UTF8).toBe(call.executable === 'wsl.exe' ? '1' : undefined);
+    expect(call.env.WSLENV).toBe(call.executable === 'wsl.exe' ? '' : undefined);
+  }
+  const verify = calls.find(call => call.step === 'check-shortcut').args.at(-1);
+  expect(verify).toContain("[Environment]::GetFolderPath('Desktop')");
+  expect(verify).toContain('[BoardInstallShellLinkV1]::Read($record.Path)');
+  expect(verify).toContain("[Environment]::SystemDirectory) 'wsl.exe'");
+  // Windows reports System32 vs system32 differently between the record and the
+  // shell link (real run 46458334850): paths compare case-insensitively, the
+  // arguments stay exact.
+  expect(verify).toContain('$link.TargetPath -ine $record.TargetPath');
+  expect(verify).toContain('$link.WorkingDirectory -ine $record.WorkingDirectory');
+  expect(verify).toContain('$link.Arguments -cne $record.Arguments');
+  expect(calls.at(-1).args).toEqual(['--terminate', 'Ubuntu-24.04']);
+});
+
+it.each(['empty', 'shipped', 'no-newline', 'user-section', 'bad-seed', 'bad-check'])(
+  'validates shipped wsl.conf and captured base64: %s', async outcome => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'job-a-wslconf-')); temporaryRoots.push(root);
+    const original = outcome === 'empty' ? '' : outcome === 'no-newline' ? '[boot]'
+      : outcome === 'user-section' ? '[user]\ndefault=existing\n' : '[boot]\nsystemd=true\n';
+    const calls: string[] = [], output: string[] = [];
+    const actions = createActions({ root: process.cwd(), directory: root, env: { ...env, LOCALAPPDATA: root },
+      emit: (line: string) => { output.push(line); }, capture: async (spec: any) => {
+        calls.push(spec.step);
+        const checking = spec.step === 'check-wslconf';
+        const encoded = Buffer.from(checking ? original + WSL_CONF + '[user]\ndefault=runner\n' : original).toString('base64');
+        return { exitCode: 0, timedOut: false, stdout: ' \r\n' + encoded
+          + ((checking && outcome === 'bad-check') || (!checking && outcome === 'bad-seed') ? '!' : '') + '\r\n' };
+      } });
+    if (['no-newline', 'user-section', 'bad-seed'].includes(outcome)) {
+      await expect(actions('seed-wslconf', {})).rejects.toThrow('CI_WSLCONF_SHIPPED');
+      expect(calls).toEqual(['seed-wslconf-original']);
+    } else {
+      await actions('seed-wslconf', {});
+      expect(output).toContain(`@@ci wslconf-shipped-bytes=${Buffer.byteLength(original)}`);
+      expect(await fs.readFile(path.join(root, 'wsl-conf-original'), 'utf8')).toBe(original);
+      if (outcome === 'bad-check') await expect(actions('check-wslconf', { name: 'runner' })).rejects.toThrow('CI_WSLCONF_CHANGED');
+      else await expect(actions('check-wslconf', { name: 'runner' })).resolves.toBeUndefined();
+    }
+  },
+);
+
+it.each(['doctor-gate', 'server-started', 'early-exit', 'timeout', 'outer-timeout', 'null-exit', 'capture-error', 'missing-catalog'])(
+  'checks launch-gate with private output and cleans up: %s', async outcome => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'job-a-gate-')); temporaryRoots.push(root);
+    const state = path.join(root, 'CampaignBoard');
+    const release = path.join(state, 'releases', commit, 'install');
+    await fs.mkdir(release, { recursive: true });
+    await fs.writeFile(path.join(state, 'current.json'), JSON.stringify({ commit }));
+    const catalog = JSON.parse(await fs.readFile('install/messages-he.json', 'utf8'));
+    const doctorText = catalog['launcher.doctor'];
+    await fs.writeFile(path.join(release, 'messages-he.json'), JSON.stringify({ 'launcher.doctor': doctorText }));
+    await fs.writeFile(path.join(root, 'distro-registered'), 'Ubuntu-24.04\n');
+    if (outcome === 'missing-catalog') await fs.unlink(path.join(release, 'messages-he.json'));
+    const calls: any[] = [], urls: string[] = [], output: string[] = [];
+    const actions = createActions({ root: process.cwd(), directory: root,
+      env: { ...env, LOCALAPPDATA: root }, emit: (line: string) => { output.push(line); },
+      capture: async (spec: any) => {
+        calls.push(spec);
+        if (spec.step === 'launch-gate') {
+          expect(spec.timeoutMs).toBe(360000);
+          expect(spec.args.at(-1)).toMatch(/-PassThru;\s*\$null = \$p.Handle;/);
+          expect(spec.args.at(-1).indexOf('$p.Handle')).toBeLessThan(spec.args.at(-1).indexOf('$p.WaitForExit'));
+          expect(spec.env.WSL_UTF8).toBeUndefined(); expect(spec.env.WSLENV).toBeUndefined();
+          if (outcome === 'capture-error') throw new Error('capture failed');
+          expect(spec.args.at(-1)).toContain('$p.WaitForExit(300000)');
+          expect(spec.args.at(-1)).toContain('-FilePath $link.TargetPath -ArgumentList $link.Arguments -WorkingDirectory $link.WorkingDirectory');
+          await fs.writeFile(path.join(root, 'board.stdout.log'), outcome === 'early-exit' ? 'early failure' : doctorText);
+          return { exitCode: outcome === 'timeout' ? 124 : outcome === 'null-exit' ? null : outcome === 'outer-timeout' ? -1 : 20, timedOut: outcome === 'outer-timeout', truncated: false, stdout: '' };
+        }
+        return { exitCode: 0, timedOut: false, stdout: '' };
+      },
+      request: async (url: any, options: any) => {
+        urls.push(String(url));
+        expect(options.redirect).toBe('manual');
+        expect(options.signal).toBeInstanceOf(AbortSignal);
+        if (outcome === 'server-started' && String(url).endsWith('4319')) return new Response('', { status: 503 });
+        throw new Error('connection refused');
+      },
+    });
+    const h = harness(); const fakeAction = h.options.actions;
+    h.options.actions = async name => {
+      if (['launch-gate', 'cleanup'].includes(name)) { await actions(name, {}); return; }
+      return fakeAction(name);
+    };
+    expect(await runInstallation(h.options)).toBe(outcome === 'doctor-gate' ? 0 : 1);
+    expect(h.rows.at(-1)).toMatchObject({ step: 'launch-gate', got: outcome === 'doctor-gate' ? 'ok'
+      : ['timeout', 'outer-timeout'].includes(outcome) ? 'CI_LAUNCH_TIMEOUT' : 'CI_LAUNCH_UNEXPECTED' });
+    if (['doctor-gate', 'server-started'].includes(outcome)) {
+      expect(urls).toEqual(Array.from({ length: 10 }, (_, i) => `http://127.0.0.1:${4310 + i}`));
+    }
+    expect(output.filter(line => line.startsWith('@@ci launch-gate '))).toHaveLength(1);
+    expect(output.find(line => line.startsWith('@@ci launch-gate '))).toMatch(/^@@ci launch-gate exit=-?\d+ doctor-text=[01] port-answered=[01]$/);
+    if (outcome === 'doctor-gate') expect(output).toContain('@@ci launch-gate exit=20 doctor-text=1 port-answered=0');
+    if (outcome === 'server-started') expect(output).toContain('@@ci launch-gate exit=20 doctor-text=1 port-answered=1');
+    expect(calls.at(-1).args).toEqual(['--terminate', 'Ubuntu-24.04']);
+    expect([...output, ...h.output].join('\n')).not.toContain(doctorText);
+  },
+);
+
+it('passes the real privacy scanner with all new deliverables', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'job-a-privacy-')); temporaryRoots.push(root);
+  for (const file of ['scripts/ci-windows-install.mjs', 'tests/scripts/ci-windows-install.test.ts', '.github/workflows/windows-install.yml', 'install/PROTOCOL.md']) {
+    const target = path.join(root, file); await fs.mkdir(path.dirname(target), { recursive: true });
+    await fs.copyFile(file, target);
+  }
+  await expect(validateClientArchiveContents(root)).resolves.toBeUndefined();
+});
+
+it('renders safe summary rows and masks entire sensitive lines in only the last forty lines', () => {
+  const runner = 'C:\\Users\\runner';
+  const lines = [...Array.from({ length: 45 }, (_, i) => `line ${i}`), 'token abc', 'Authorization: value',
+    'contact test@example.test', 'C:\\Users\\someone\\file', '/home/someone/file', '/' + 'Users' + '/someone/file', runner + '\\file'];
+  const tail = redactTail(lines.join('\n'), runner);
+  expect(tail.split('\n')).toHaveLength(40); expect(tail).not.toContain('line 0\n');
+  expect(tail.match(/\[redacted\]/g)).toHaveLength(6); expect(tail).toContain(runner);
+  expect(summaryRow({ step: 'node', expected: 'ok/NODE_OK', got: 'ok/NODE_OK', seconds: 1.25 })).toBe('| node | ok/NODE_OK | ok/NODE_OK | 1.25 |\n');
+  expect(summaryRow({ step: 'x|\ny', expected: 'a', got: 'b', seconds: 0 })).not.toContain('x|\ny');
+  expect(summaryRow({ step: 'wait-enable-wsl', expected: 'ok', got: 'need-user/RESTART_REQUIRED', seconds: 0 })).toContain('runner cannot restart');
+});
+
+it('probes only the ten loopback ports, requires 200 and board HTML, and bounds retries with a fake clock', async () => {
+  const urls: string[] = [];
+  let time = 0;
+  const clock = { now: () => time, sleep: async (ms: number) => { time += ms; } };
+  const html = BOARD_MARKER + '<body style="font-family: var(--font-heebo)"><script src="/_next/app.js"></script>';
+  const request = async (url: string, options: any) => {
+    urls.push(url); expect(options.redirect).toBe('error'); expect(options.signal).toBeInstanceOf(AbortSignal);
+    return { status: url.endsWith('4319') ? 200 : 503, text: async () => html };
+  };
+  expect(await probeBoard({ request, clock, log: async () => {} })).toBe(4319);
+  expect(urls).toEqual(Array.from({ length: 10 }, (_, i) => `http://127.0.0.1:${4310 + i}`));
+  for (const response of [{ status: 200, text: async () => '<html>different app</html>' }, { status: 503, text: async () => html }]) {
+    time = 0;
+    await expect(probeBoard({ request: async () => response, clock, log: async () => {} })).rejects.toThrow('CI_HTTP_TIMEOUT');
+    expect(time).toBe(180000);
+  }
+});
+
+it('builds the same commit zip as release-windows, including its manifest header', async () => {
+  const { root, X } = await snapshot();
+  // Existing release tests assert the process-wide temporary directory list.
+  // Isolate this extra real build so --maxWorkers=2 cannot race those assertions.
+  const temporary = path.join(root, 'private-temp'); await fs.mkdir(temporary);
+  const { stdout } = await exec(process.execPath, ['--input-type=module', '-e', `
+    import path from 'node:path';
+    const [root, commit, repo, driver, release] = process.argv.slice(1);
+    const { buildCiRelease } = await import(driver);
+    const { prepare } = await import(release);
+    const released = await prepare({ root, repo, tag: 'win-v1.2.3' });
+    const built = await buildCiRelease({ root, commit, destination: path.join(root, 'ci.zip') });
+    process.stdout.write(JSON.stringify({ built, released }));
+  `, root, X, repository, pathToFileURL(path.resolve('scripts/ci-windows-install.mjs')).href,
+  pathToFileURL(path.resolve('scripts/release-windows.mjs')).href], {
+    env: { ...process.env, TMPDIR: temporary, TMP: temporary, TEMP: temporary }, timeout: 25000,
+  });
+  const { built, released } = JSON.parse(stdout);
+  const bytes = await fs.readFile(built.zip);
+  expect(bytes).toEqual(await fs.readFile(released.ZIP)); expect(built.sha256).toBe(released.ZIP_SHA256);
+  expect(bytes.includes(Buffer.from(`# commit ${X}\n`))).toBe(true);
+}, 30000);
+
+it('pins a dispatch-only public Windows workflow and the app marker', async () => {
+  const workflow = await fs.readFile('.github/workflows/windows-install.yml', 'utf8');
+  const existing = await fs.readFile('.github/workflows/check-files.yml', 'utf8');
+  expect(workflow).toMatch(/^name: Windows installation phases \(Job A\)$/m);
+  expect(workflow).toMatch(/on:\n  workflow_dispatch:\n/);
+  expect(workflow).not.toMatch(/^  (push|pull_request|schedule):/m);
+  expect(workflow).toContain('if: github.event.repository.private == false');
+  expect(workflow).toContain('runs-on: windows-2025'); expect(workflow).toContain('timeout-minutes: 60');
+  expect(workflow).toContain('contents: read'); expect(workflow).toContain('persist-credentials: false');
+  expect(workflow).toContain('node-version-file: .nvmrc'); expect(workflow).toContain('package-manager-cache: false');
+  expect(workflow).not.toMatch(/setup-wsl|upload-artifact|secrets\.|fetch-depth:/i);
+  for (const action of ['checkout', 'setup-node']) {
+    const pattern = new RegExp(`actions/${action}@([a-f0-9]{40})`);
+    expect(workflow.match(pattern)?.[1]).toBe(existing.match(pattern)?.[1]);
+  }
+  expect(workflow).toContain('[IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, $text, (New-Object Text.UTF8Encoding $false))');
+  expect(workflow).not.toContain('Out-File');
+  expect(workflow).toContain('shell: powershell'); expect(workflow).toContain('if: always()');
+  expect(workflow).toContain('GITHUB_REPOSITORY: ${{ github.repository }}');
+  expect(workflow).toContain('GITHUB_SHA: ${{ github.sha }}');
+  for (const run of workflow.split(/\n      - /).filter(s => s.includes('run:'))) {
+    expect(run.slice(run.indexOf('run:'))).not.toContain('${{');
+  }
+  expect(workflow).not.toMatch(/https:\/\/github\.com\/[\w.-]+\/[\w.-]+/);
+  expect(await fs.readFile('app/layout.tsx', 'utf8')).toContain(BOARD_MARKER);
+  for (const file of ['scripts/ci-windows-install.mjs', 'tests/scripts/ci-windows-install.test.ts', '.github/workflows/windows-install.yml']) {
+    expect(await fs.readFile(file, 'utf8')).not.toMatch(/[\u2013\u2014]/);
+  }
+});
+
+it.each([
+  String.raw`{"path":"C:\\Users\\someone\\file"}`,
+  String.raw`{"path":"C:\\\\Users\\\\someone\\\\file"}`,
+  String.raw`{"path":"C:\/Users\/someone\/file"}`,
+  'C:%5CUsers%5Cbob', 'C:%5cUsers%2fbob', 'C:%255CUsers%255Cbob',
+  String.raw`C:\Users\runner%2Fbob\file`, String.raw`C:\Users\runner%5Cbob`,
+  'C:%5CUsers%5Crunner%252Fbob%5Cfile', 'C:%252525255CUsers%252525255Cbob', String.raw`C:\Users\runner\a%2Fb`,
+  '{"home":"/root"}', "cannot change directory to '/root': Permission denied", 'cd /root;',
+  'file:///C:/%55sers/bob/file', 'C:%u005CUsers%u005Cbob', 'C:%%35CUsers%%35Cbob', String.raw`C:\Users\runner\..\bob\secret`,
+  'C://' + 'Users' + '//someone//file', '//home//someone//file',
+])('redacts the entire escaped home path line: %s', line => {
+  expect(redactTail(line, 'C:\\Users\\runner')).toBe('[redacted]');
+});
+it('keeps a path inside the runner home itself', () => {
+  expect(redactTail(String.raw`C:\Users\runner\work\x`, 'C:\\Users\\runner')).toBe(String.raw`C:\Users\runner\work\x`);
+});
+it('keeps protocol lines while masking email and isolates diagnostics to the failing step', () => {
+  const board = '@@board step=node status=fail code=NODE_FAILED';
+  expect(redactTail(board + '\ncontact test@example.test', '')).toBe(board + '\n[redacted]');
+  const previous = { step: 'browser', stdoutFile: 'previous.stdout', stderrFile: 'previous.stderr' };
+  expect(diagnosticFiles('answers', undefined, previous)).toEqual([]);
+  expect(diagnosticFiles('linux-user', undefined, previous)).toEqual([]);
+  expect(diagnosticFiles('browser', undefined, previous)).toEqual(['previous.stderr', 'previous.stdout']);
+  expect(diagnosticFiles('launch-gate', previous, previous)).toEqual([]);
+});
+it('reserves WSL encoding overrides for raw driver calls', () => {
+  for (const kind of ['board', 'phase', 'bootstrap']) {
+    const cleaned = productEnvironment({ ...env, wsl_utf8: '1', WsLeNv: 'HOME/u' }, kind);
+    expect(Object.keys(cleaned).filter(key => /^(WSL_UTF8|WSLENV)$/i.test(key))).toEqual([]);
+  }
+});
+it.each(['0', '1', 'unknown'])('guards fresh distro registration and cleanup: %s', async registered => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'job-a-distro-')); temporaryRoots.push(root);
+  const calls: any[] = [], output: string[] = [];
+  const context = {};
+  const actions = createActions({ root: process.cwd(), directory: root, env: { ...env, LOCALAPPDATA: root },
+    emit: (line: string) => { output.push(line); }, capture: async (spec: any) => {
+      calls.push(spec);
+      return { exitCode: 0, stdout: spec.step === 'ubuntu-registered' ? registered : '1', timedOut: false };
+    } });
+  // Neither old intent nor a stale ownership marker authorizes termination.
+  await fs.writeFile(path.join(root, 'launch-requested'), 'Ubuntu-24.04\n');
+  await fs.writeFile(path.join(root, 'distro-registered'), 'Ubuntu-24.04\n');
+  if (registered === '0') {
+    await actions('preflight', context);
+    await actions('record-distro', context);
+    expect(await fs.readFile(path.join(root, 'distro-registered'), 'utf8')).toBe('Ubuntu-24.04\n');
+    await actions('cleanup', context);
+    expect(calls.at(-1).args).toEqual(['--terminate', 'Ubuntu-24.04']);
+  } else {
+    await expect(actions('preflight', context)).rejects.toThrow(registered === '1' ? 'CI_DISTRO_PREEXISTING' : 'CI_PREFLIGHT_FAILED');
+    await expect(actions('record-distro', context)).rejects.toThrow();
+    await actions('cleanup', context);
+    expect(calls.some(call => call.step === 'cleanup')).toBe(false);
+    await expect(fs.access(path.join(root, 'distro-registered'))).rejects.toThrow();
+  }
+});
+it.each(['first-report', 'one-new', 'stale', 'two-new', 'replaced', 'no-baseline'])(
+  'requires exactly one new doctor report from this run: %s', async outcome => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'job-a-doctor-')); temporaryRoots.push(root);
+    const report = JSON.stringify({ checks: [{ id: 'claude-oauth', status: 'fail' }] }) + '\n';
+    const old = JSON.stringify({ run: 'before', checks: [{ id: 'claude-oauth', status: 'fail' }] }) + '\n';
+    const actions = createActions({ root: process.cwd(), directory: root, env: { ...env, LOCALAPPDATA: root },
+      emit: () => {}, capture: async (spec: any) => ({ exitCode: 0, timedOut: false,
+        stdout: outcome === 'first-report' ? (spec.step === 'doctor-baseline' ? '' : report)
+          : spec.step === 'doctor-baseline' || outcome === 'stale' ? old
+          : outcome === 'replaced' ? report : old + report.repeat(outcome === 'two-new' ? 2 : 1) }) });
+    const context = { name: 'runner' };
+    if (outcome !== 'no-baseline') await actions('doctor-baseline', context);
+    if (['first-report', 'one-new'].includes(outcome)) await expect(actions('doctor-report', context)).resolves.toBeUndefined();
+    else await expect(actions('doctor-report', context)).rejects.toThrow('CI_DOCTOR_REPORT_STALE');
+  },
+);
+
+
+it.each(['enable-wsl', 'wait-enable-wsl'])('prints evidence and probes after %s fail or need-user only', async step => {
+  for (const pair of ['fail/WSL_INSTALL_FAILED', 'need-user/RESTART_REQUIRED']) {
+    const h = harness({ [step]: [pair] });
+    const runner = h.options.runner;
+    h.options.runner = async spec => {
+      if (!spec.step.startsWith('probe-')) return runner(spec);
+      h.calls.push(spec); h.events.push(spec.step);
+      return { stdout: '', stderr: '', exitCode: 0, timedOut: false };
+    };
+    expect(await runInstallation(h.options)).toBe(1);
+    expect(h.events.indexOf('wsl-install-evidence')).toBeGreaterThan(h.events.indexOf(step));
+    const probes = h.calls.filter(call => call.step.startsWith('probe-'));
+    expect(probes.map(call => call.args)).toEqual([
+      ['--status'], ['"--status"'],
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', PRODUCT_STATUS_SCRIPT],
+      ['--list', '--online'], ['--install', '-d', 'Ubuntu-24.04', '--no-launch', '--web-download'], ['-l', '-v'],
+    ]);
+    expect(probes.map(call => call.executable)).toEqual(['wsl.exe', 'wsl.exe', 'powershell.exe', 'wsl.exe', 'wsl.exe', 'wsl.exe']);
+    expect(probes.map(call => call.verbatim)).toEqual([false, true, false, false, false, false]);
+    expect(probes.map(call => call.timeoutMs)).toEqual([120000, 120000, 120000, 120000, 900000, 120000]);
+    expect(PRODUCT_STATUS_SCRIPT).not.toContain('"');
+    for (const probe of probes) {
+      expect(probe.env.WSL_UTF8).toBe('1'); expect(probe.env.WSLENV).toBe('');
+      expect(probe.env.CAMPAIGN_BOARD_TEST).toBeUndefined();
+      expect(h.rows.find(row => row.step === probe.step)).toMatchObject({ got: 'exit=0 timedOut=false' });
+      expect(h.output).toContain(`@@ci probe=${probe.step.slice(6)} exit=0 timedOut=false`);
+    }
+    expect(h.events.indexOf('wsl-install-evidence')).toBeLessThan(h.events.indexOf(probes[0].step));
+    expect(h.rows.find(row => row.step === step).got).toBe(pair);
+    expect(h.events.at(-1)).toBe('cleanup');
+  }
+});
+
+it.each([{}, { network: ['fail/NET_FAILED'] }])('does not collect WSL install evidence on success or unrelated failure: %j', async overrides => {
+  const h = harness(overrides); await runInstallation(h.options);
+  expect(h.events).not.toContain('wsl-install-evidence');
+  expect(h.calls.some(call => call.step.startsWith('probe-'))).toBe(false);
+});
+
+it.each([-1, 0, 2147942405, null, 'malformed', 'missing', 'invalid-json'])('filters recorded WSL evidence: %s', async exitCode => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'job-a-evidence-')); temporaryRoots.push(root);
+  const phases = path.join(root, 'CampaignBoard', 'phases'); await fs.mkdir(phases, { recursive: true });
+  const output = [...Array.from({ length: 45 }, (_, i) => `line ${i}`), 'C:\\Users\\someone\\private', env.USERPROFILE + '\\fixture'].join('\r\n').split('').join('\u0000');
+  const record = exitCode === 'malformed' ? { exitCode: '20', state: {}, features: [5], output: {} }
+    : { exitCode, state: 'failed', features: ['Enabled', 'EnablePending'], output };
+  if (exitCode !== 'missing') await fs.writeFile(path.join(phases, 'enable-wsl.json'), exitCode === 'invalid-json' ? '{' : JSON.stringify(record));
+  const lines: string[] = [];
+  const actions = createActions({ root: process.cwd(), directory: root, env: { ...env, LOCALAPPDATA: root },
+    capture: async () => { throw new Error('no process needed'); }, emit: (line: string) => { lines.push(line); } });
+  await actions('wsl-install-evidence', {});
+  if (typeof exitCode === 'string') {
+    expect(lines).toEqual(['@@ci wsl-install exitCode=unknown hex=unknown state=unknown features=unknown', '@@ci wsl-output: unknown']);
+  } else {
+    const hex = exitCode === null ? 'unknown' : '0x' + (exitCode >>> 0).toString(16).padStart(8, '0');
+    expect(lines[0]).toBe(`@@ci wsl-install exitCode=${exitCode} hex=${hex} state=failed features=Enabled,EnablePending`);
+    expect(lines.slice(1)).toHaveLength(40);
+    expect(lines).toContain('@@ci wsl-output: [redacted]');
+    expect(lines).toContain('@@ci wsl-output: ' + env.USERPROFILE + '\\fixture');
+    expect(lines.join('\n')).not.toMatch(/\u0000|\r|someone|line 0\n/);
+  }
+});
+
+it('prints only filtered probe file tails and continues after probe failures and timeouts', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'job-a-probes-')); temporaryRoots.push(root);
+  const file = path.join(root, 'probe.log');
+  await fs.writeFile(file, [...Array.from({ length: 30 }, (_, i) => `probe line ${i}`), 'C:\\Users\\someone\\private'].join('\r\n').split('').join('\u0000'));
+  const h = harness({ 'wait-enable-wsl': ['fail/WSL_INSTALL_FAILED'] });
+  const runner = h.options.runner; let count = 0;
+  h.options.runner = async spec => {
+    if (!spec.step.startsWith('probe-')) return runner(spec);
+    h.calls.push(spec); count++;
+    if (count === 2) throw new Error('private capture exception');
+    return { stdout: 'raw must not print', stderr: '', stdoutFile: file, stderrFile: file, exitCode: -1, timedOut: count === 3 };
+  };
+  expect(await runInstallation(h.options)).toBe(1);
+  expect(count).toBe(6);
+  expect(h.rows.filter(row => row.step.startsWith('probe-'))).toHaveLength(6);
+  expect(h.output.join('\n')).not.toMatch(/someone|private|raw must not print|probe line 0\n/);
+  expect(h.output.join('\n')).toContain('timedOut=true');
+  // Five probes print their 20-line tails; the probe whose capture threw prints '(empty)'.
+  expect(h.output.filter(line => line.startsWith('@@ci probe-output: '))).toHaveLength(101);
+  expect(h.output).toContain('@@ci probe-output: (empty)');
+});
+it('checks the whole physical line before showing only the last progress segment', () => {
+  const home = 'C:\\Users\\runner';
+  for (const separator of ['\r', '\u2028', '\u2029', '\u0085']) {
+    expect(redactTail(`Authorization:${separator}Bearer synthetic-private-value`, home)).toBe('[redacted]');
+    expect(redactTail(`C:\\Users\\${separator}bob\\secret`, home)).toBe('[redacted]');
+    expect(redactTail(`ok${separator}C:\\Users\\bob\\secret`, home)).toBe('[redacted]');
+    expect(redactTail(`progress 10%${separator}progress 100%`, home)).toBe('progress 100%');
+  }
+  for (const line of ['C:\\Users\\\tbob\\secret', 'C:\\Users\\ bob', 'C:\\Users\\"bob"', 'C:\\Users\\', 'C:\\Users\\runner2\\x', '/home/bob',
+    'C:\\Users\\runner\u00e9\\secret', 'C:\\Users\\runner smith\\secret', 'C:\\Users\\runner+private', 'C:\\Users\\runner(2)\\x',
+    'C:\\Users.\\bob\\x', 'C:\\Documents and Settings\\bob', 'C:\\U\u0000sers\\bob', 't\u0000oken=abc', 'C:\\Users\\runner is here',
+    "C:\\Users\\runner'private/secret", String.raw`{"path":"C:\\Users\\runner\u0027private\\secret"}`, String.raw`C:\\Users\\runner\x27private`, String.raw`C:\\Users\\runner\047private`, String.raw`C:\\Users\\runner\u{27}private`, 'C:\\Users\\runner,private', 'C:\\Users\\runner;private', '"C:\\Users\\runner": ok']) {
+    expect(redactTail(line, home)).toBe('[redacted]');
+  }
+  for (const line of ['C:\\Users\\runner', 'C:\\Users\\runner\\x', 'C:/' + 'Users' + '/runner/AppData', 'progress 50% done']) {
+    expect(redactTail(line, home)).toBe(line);
+  }
+  expect(redactTail('step\r\r', home)).toBe('step');
+});
+
+const stageResult = (step: string, Stdout = '', Stderr = '') => ({ step, ExitCode: 0, Code: null,
+  TimedOut: false, StdoutTruncated: false, StderrTruncated: false, Stdout, Stderr });
+it.each(['net-probe', 'clone'])('collects product staging evidence after %s fails and stays red', async step => {
+  const h = harness({ [step]: ['fail/CLONE_STAGE_FAILED'] });
+  const runner = h.options.runner;
+  h.options.runner = async spec => {
+    if (!spec.step.startsWith('probe-stage')) return runner(spec);
+    h.calls.push(spec); h.events.push(spec.step);
+    const records = spec.step === 'probe-stage-account'
+      ? [stageResult('account', 'runner:x:1000:1000::/home/runner:/bin/bash\n')]
+      : ['terminate', 'mktemp-1', 'cd-root', 'stdin-read', 'stdin-owner', 'install', 'cleanup-1', 'mktemp-2', 'cleanup-2'].map(s => stageResult(s,
+        '/home/runner/.campaign-board-stage-Ab123456\nrunner notice\rprogress\tend\n' + 'line\n'.repeat(25), 'Authorization: secret'));
+    return { exitCode: 0, stderr: '', stdout: records.map(r => JSON.stringify(r)).join('\n') };
+  };
+  expect(await runInstallation(h.options)).toBe(1);
+  const probes = h.calls.filter(c => c.step.startsWith('probe-stage'));
+  expect(probes).toHaveLength(2);
+  for (const probe of probes) {
+    expect(probe.executable).toBe('powershell.exe');
+    expect(probe.cwd).toBe(process.cwd());
+    expect(probe.args.slice(0, -1)).toEqual(['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command']);
+    const script = probe.args.at(-1);
+    expect(script).not.toContain('"');
+    expect(script.indexOf('lib/native.ps1')).toBeLessThan(script.indexOf('lib/entry.ps1'));
+    expect(Object.keys(probe.env).some(k => /^CAMPAIGN_BOARD_|^(WSL_UTF8|WSLENV)$/i.test(k))).toBe(false);
+  }
+  expect(probes[0].args.at(-1)).toContain("Invoke-Wsl -User root -Arguments @('/usr/bin/getent', 'passwd', $name)");
+  const script = probes[1].args.at(-1);
+  const ordered = [
+    "Invoke-NativeWslCommand -Arguments @('--terminate','Ubuntu-24.04') -TimeoutMs 60000",
+    "Write-StageResult 'terminate' $r", 'foreach ($attempt', "Write-StageResult ('mktemp-' + $attempt) $r",
+    'foreach ($match in $stages)', 'if ($attempt -eq 1)',
+    "Invoke-Wsl -User root -Home $linuxHome -Arguments @('/usr/bin/pwd')",
+    "Write-StageResult 'cd-root' $r",
+    "Invoke-Wsl -User $name -Home $linuxHome -Arguments @('/usr/bin/sha256sum') -Stdin $probeBytes",
+    "Write-StageResult 'stdin-read' $r",
+    "Invoke-Wsl -User $name -Home $linuxHome -Arguments @('/usr/bin/ls','-lL','/proc/self/fd/0') -Stdin $probeBytes",
+    "Write-StageResult 'stdin-owner' $r", "Write-StageResult 'install' $r",
+  ];
+  for (const [i, fragment] of ordered.entries()) {
+    expect(script).toContain(fragment);
+    if (i) expect(script.indexOf(fragment)).toBeGreaterThan(script.indexOf(ordered[i - 1]));
+  }
+  expect(script).toContain("($stage + '/probe.txt')) -Stdin $probeBytes");
+  for (const step of ['terminate', 'cd-root', 'stdin-read', 'stdin-owner']) {
+    expect(h.output).toContain(`@@ci stage-probe step=${step} exit=0 code=none timedOut=false`);
+  }
+  for (const fragment of ["'/usr/bin/mktemp'", "'/usr/bin/install'", "'/dev/stdin'", "'/usr/bin/rm'", '-Home $linuxHome', '-TimeoutMs 60000', '[Text.Encoding]::UTF8.GetBytes', '[char]10']) expect(script).toContain(fragment);
+  expect(h.rows.filter(r => r.expected === 'diagnostic only')).toHaveLength(10);
+  expect(h.output).toContain('@@ci stage-probe step=mktemp-1 exit=0 code=none timedOut=false');
+  expect(h.output).toContain('@@ci stage-stdout: "<linux-home>/.campaign-board-stage-Ab123456"');
+  expect(h.output).toContain('@@ci stage-stdout: "<linux-name> notice\\rprogress\\tend"');
+  expect(h.output).toContain('@@ci stage-stderr: [redacted]');
+  expect(h.output.filter(l => l.startsWith('@@ci stage-stdout:'))).toHaveLength(181);
+  expect(h.output.join('\n')).not.toContain('/home/runner');
+  expect(h.events.indexOf('probe-stage-account')).toBeGreaterThan(h.events.indexOf(step));
+  expect(h.events.at(-1)).toBe('cleanup');
+});
+it.each([{}, { 'net-probe': ['fail/NET_FAILED'] }, { clone: ['fail/CLONE_FAILED'] }])('does not probe staging on other outcomes %j', async overrides => {
+  const h = harness(overrides); await runInstallation(h.options);
+  expect(h.calls.some(c => c.step.startsWith('probe-stage'))).toBe(false);
+});
+it.each(['{', JSON.stringify({ step: 'account' }), JSON.stringify(stageResult('account', 'runner:x:1:1::relative:/bin/bash\n')),
+  JSON.stringify(stageResult('account', 'other:x:1:1::/home/other:/bin/bash\n')),
+  JSON.stringify(stageResult('account', 'runner:x:1:1::/home/runner\nextra:/bin/bash\n'))])('refuses malformed staging evidence or invalid accounts %s', async stdout => {
+  const h = harness({ 'net-probe': ['fail/CLONE_STAGE_FAILED'] });
+  const runner = h.options.runner;
+  h.options.runner = async spec => {
+    if (!spec.step.startsWith('probe-stage')) return runner(spec);
+    h.calls.push(spec); return { stdout, stderr: '', exitCode: 0 };
+  };
+  expect(await runInstallation(h.options)).toBe(1);
+  expect(h.calls.filter(c => c.step.startsWith('probe-stage'))).toHaveLength(1);
+  expect(h.output).toContain('@@ci stage-probe parse=failed');
+});
+it.each(['bad-name\n', '../bad', 'Upper', 'a'.repeat(33)])('refuses invalid saved staging name %j', async name => {
+  const h = harness({ 'net-probe': ['fail/CLONE_STAGE_FAILED'] });
+  const actions = h.options.actions;
+  h.options.actions = async action => action === 'linux-user' ? name : actions(action);
+  expect(await runInstallation(h.options)).toBe(1);
+  expect(h.calls.some(c => c.step.startsWith('probe-stage'))).toBe(false);
+});
+
+it.each(['relative', '/home/../private', '/home/name\n', '/home/name"', '', '/'])('refuses unsafe stage probe homes %j', home => {
+  expect(() => stageProbeScript('runner', home)).toThrow('CI_LINUX_HOME_INVALID');
+});
+it.each(['malformed', 'timeout', 'throw', 'probe-failure'])('keeps failure and summary evidence when staging has %s', async outcome => {
+  const h = harness({ clone: ['fail/CLONE_STAGE_FAILED'] });
+  const runner = h.options.runner;
+  const actions = h.options.actions;
+  h.options.actions = async action => action === 'linux-user' ? 'token' : actions(action);
+  h.options.runner = async spec => {
+    if (!spec.step.startsWith('probe-stage')) return runner(spec);
+    h.calls.push(spec);
+    if (spec.step === 'probe-stage-account') return { stdout: JSON.stringify(stageResult('account', 'token:x:1:1::/home/token:/bin/bash\n')), stderr: '', exitCode: 0 };
+    if (outcome === 'throw') throw new Error('private exception');
+    return { stdout: outcome === 'malformed' ? '{' : JSON.stringify({ ...stageResult('mktemp-1', '/home/token token\rnotice\n'), ExitCode: null, Code: 'NATIVE_TIMEOUT', TimedOut: true }),
+      stderr: '', exitCode: 0, timedOut: outcome === 'timeout' };
+  };
+  expect(await runInstallation(h.options)).toBe(1);
+  expect(h.output).toContain('@@ci stage-stdout: "<linux-name>:x:1:1::<linux-home>:/bin/bash"');
+  if (outcome === 'probe-failure') {
+    expect(h.output).toContain('@@ci stage-probe step=mktemp-1 exit=null code=NATIVE_TIMEOUT timedOut=true');
+    expect(h.output).toContain('@@ci stage-stdout: "<linux-home> <linux-name>\\rnotice"');
+  } else {
+    expect(h.output).toContain(outcome === 'malformed' ? '@@ci stage-probe parse=failed line=1' : '@@ci stage-probe parse=failed');
+    expect(h.rows.at(-1)).toMatchObject({ expected: 'diagnostic only', got: 'parse=failed' });
+  }
+  expect(h.output.join('\n')).not.toMatch(/private exception|\/home\/token/);
+});
+
+it.each(['invalid-line', 'late-throw', 'null-without-timeout'])('preserves valid staging records with %s', async outcome => {
+  const h = harness({ clone: ['fail/CLONE_STAGE_FAILED'] });
+  const runner = h.options.runner;
+  h.options.runner = async spec => {
+    if (!spec.step.startsWith('probe-stage')) return runner(spec);
+    if (spec.step === 'probe-stage-account') return { stdout: JSON.stringify(stageResult('account', 'runner:x:1:1::/home/runner:/bin/bash\n')), stderr: '', exitCode: 0 };
+    const lines = [JSON.stringify(stageResult('terminate')), JSON.stringify(stageResult('mktemp-1'))];
+    if (outcome === 'invalid-line') lines.splice(1, 0, 'private malformed content');
+    if (outcome === 'null-without-timeout') lines.splice(1, 0, JSON.stringify({ ...stageResult('stdin-read'), ExitCode: null }));
+    // PowerShell writes two records, then throws: stdout survives the nonzero exit.
+    return { stdout: lines.join('\r\n') + '\r\n', stderr: 'private exception', exitCode: outcome === 'late-throw' ? 1 : 0 };
+  };
+  expect(await runInstallation(h.options)).toBe(1);
+  for (const step of ['terminate', 'mktemp-1']) {
+    expect(h.output).toContain(`@@ci stage-probe step=${step} exit=0 code=none timedOut=false`);
+    expect(h.rows.some(r => r.step === `probe-stage-${step}`)).toBe(true);
+  }
+  expect(h.output).toContain(outcome === 'late-throw' ? '@@ci stage-probe script-exit=1' : '@@ci stage-probe parse=failed line=2');
+  expect(h.output.join('\n')).not.toContain('private');
+});

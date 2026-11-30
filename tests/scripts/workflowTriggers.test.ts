@@ -64,7 +64,17 @@ function parsedViolation(source: string): string | undefined {
   return undefined;
 }
 
-function workflowViolation(source: string): string | undefined {
+function workflowViolation(source: string, filename = ""): string | undefined {
+  if (filename === "token-log-cleanup.yml") {
+    try {
+      const doc = yaml.load(source) as Record<string, any>;
+      if (JSON.stringify(doc.on) !== JSON.stringify({ workflow_run: { workflows: ["WSL2 acceptance (criterion 5, real agents)"], types: ["completed"] } })) return "unexpected cleanup trigger";
+      const jobs = Object.values(doc.jobs) as Record<string, any>[];
+      if (jobs.length !== 1 || jobs[0].if !== "github.event.repository.private == true") return "cleanup must be private only";
+      if (JSON.stringify(doc.permissions) !== JSON.stringify({ actions: "write" })) return "cleanup permissions";
+      return undefined;
+    } catch { return "invalid cleanup YAML"; }
+  }
   return manualOnlyViolation(source) ?? parsedViolation(source);
 }
 
@@ -77,8 +87,8 @@ describe("private repository workflow triggers", () => {
     expect(workflowFiles.length).toBeGreaterThan(0);
   });
 
-  it.each(workflowFiles)("%s runs only on manual dispatch", (name) => {
-    expect(workflowViolation(fs.readFileSync(path.join(workflowsDir, name), "utf8"))).toBeUndefined();
+  it.each(workflowFiles)("%s stays manual-only except the private token log cleanup", (name) => {
+    expect(workflowViolation(fs.readFileSync(path.join(workflowsDir, name), "utf8"), name)).toBeUndefined();
   });
 
   it("accepts manual dispatch with inputs and comments", () => {
@@ -116,4 +126,58 @@ describe("private repository workflow triggers", () => {
   ])("refuses %s", (_label, source) => {
     expect(workflowViolation(source)).toBeTypeOf("string");
   });
+});
+
+
+it("limits the workflow_run exception to the named private cleanup file", () => {
+  const source = fs.readFileSync(path.join(workflowsDir, "token-log-cleanup.yml"), "utf8");
+  expect(workflowViolation(source, "other.yml")).toBeTypeOf("string");
+  expect(workflowViolation(source.replace("[completed]", "[requested]"), "token-log-cleanup.yml")).toBeTypeOf("string");
+  expect(workflowViolation(source.replace("private == true", "private == false"), "token-log-cleanup.yml")).toBeTypeOf("string");
+});
+
+it("guards token lifetime before WSL and exports scrub in every token step", () => {
+  const source = fs.readFileSync(path.join(workflowsDir, "wsl2-acceptance.yml"), "utf8");
+  const doc = yaml.load(source) as Record<string, any>;
+  expect(doc.concurrency).toEqual({ group: "token-jobs", "cancel-in-progress": false });
+  const job = doc.jobs["wsl2-acceptance"];
+  expect(job.if).toBe("github.event.repository.private == true");
+  const steps = job.steps as Record<string, any>[];
+  expect(steps.some(step => step.uses?.includes("upload-artifact"))).toBe(false);
+  const cli = steps.find(step => step.run?.includes("npm install -g @anthropic-ai/claude-code"))!;
+  expect(cli.run).toContain('@anthropic-ai/claude-code@"$COUNCIL_ACCEPTANCE_CLAUDE_VERSION"');
+  for (const step of steps) {
+    expect(step.run ?? "").not.toMatch(/\$(?:\{CLAUDE_CODE_OAUTH_TOKEN\}|CLAUDE_CODE_OAUTH_TOKEN)/);
+    expect(step.run ?? "").not.toContain('$TESTER_KEEP');
+  }
+  const guard = steps.findIndex(step => step.run?.includes("ci-token-life.mjs"));
+  expect(guard).toBeGreaterThanOrEqual(0);
+  expect(guard).toBeLessThan(steps.findIndex(step => step.uses?.startsWith("Vampire/setup-wsl")));
+  expect(steps[guard].run).toContain(`ci-token-life.mjs ${job["timeout-minutes"]}`);
+  expect(steps[guard].env.COUNCIL_ACCEPTANCE_TOKEN_EXPIRES_AT).toBe("${{ vars.COUNCIL_ACCEPTANCE_TOKEN_EXPIRES_AT }}");
+  const tokenSteps = steps.filter(step => step.env?.CLAUDE_CODE_OAUTH_TOKEN);
+  expect(tokenSteps[0].run).toContain("node scripts/ci-token-env-check.mjs");
+  for (const step of tokenSteps) expect(step.run).toContain("export CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1");
+  expect(doc.on.workflow_dispatch.inputs.flow).toMatchObject({ type: "choice", options: ["direct"], default: "direct" });
+  const flow = steps.find(step => step.run?.includes("node scripts/ci-wsl2-acceptance.mjs"))!;
+  expect(flow.env.COUNCIL_ACCEPTANCE_FLOW).toBe("${{ inputs.flow || 'direct' }}");
+  expect(flow.run).toContain('--flow "$COUNCIL_ACCEPTANCE_FLOW"');
+  expect(flow.run).not.toContain("${{");
+  const smoke = steps.find(step => step.run?.includes("node scripts/ci-agent-sandbox-smoke.mjs"))!;
+  expect(smoke.run).not.toMatch(/tail -30|tee/);
+  expect(smoke.run.match(/CI_EVIDENCE_DIR=/g)).toHaveLength(2);
+});
+
+it("deletes only triggering run logs with bounded retries and no response output", () => {
+  const doc = yaml.load(fs.readFileSync(path.join(workflowsDir, "token-log-cleanup.yml"), "utf8")) as Record<string, any>;
+  const job = Object.values(doc.jobs)[0] as Record<string, any>;
+  expect(job["runs-on"]).toBe("ubuntu-24.04");
+  expect(job["timeout-minutes"]).toBe(5);
+  const step = job.steps[0];
+  expect(step.env).toEqual({ REPO: "${{ github.repository }}", RUN_ID: "${{ github.event.workflow_run.id }}", GH_TOKEN: "${{ github.token }}" });
+  expect(step.run).toContain('gh api -X DELETE "repos/$REPO/actions/runs/$RUN_ID/logs"');
+  expect(step.run).toContain(">/dev/null 2>&1");
+  expect(step.run).toContain("30 60 120");
+  expect(step.run).toContain("::warning::token run logs were not deleted; delete them by hand");
+  expect(step.run).toContain("sleep");
 });

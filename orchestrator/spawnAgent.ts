@@ -33,6 +33,7 @@ const SAFE_ENV_VARS = [
   "XDG_CONFIG_HOME",
   "CLAUDE_CONFIG_DIR",
   "CLAUDE_CODE_OAUTH_TOKEN",
+  "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB",
   "SSL_CERT_FILE",
   "SSL_CERT_DIR",
   "NODE_EXTRA_CA_CERTS",
@@ -53,6 +54,12 @@ export function sanitizeEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 export interface SpawnAgentOptions {
   prompt: string;
   onToken: (token: string) => void;
+  /** Optional observer of all stderr, before the retained diagnostic limit. */
+  onStderr?: (text: string) => void;
+  /** Explicit parent environment, still filtered by sanitizeEnv. */
+  env?: NodeJS.ProcessEnv;
+  /** Opt-in raw CLI events. Output may hold raw tool results and must never be logged. */
+  outputFormat?: "stream-json";
   cwd?: string;
   signal?: AbortSignal;
   timeoutMs?: number;
@@ -138,13 +145,14 @@ export async function spawnAgent(opts: SpawnAgentOptions): Promise<SpawnAgentRes
   }
   assertAgentToolPlatform(opts.tools);
   const start = Date.now();
-  const env = sanitizeEnv(process.env);
+  const env = sanitizeEnv(opts.env ?? process.env);
   const timeoutMs = resolvedAgentTimeoutMs(opts.timeoutMs);
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > MAX_TIMEOUT_MS) {
     throw new Error(`Claude timeout must be an integer between 1 and ${MAX_TIMEOUT_MS}ms`);
   }
 
   const args = ["-p", "--input-format", "text", "--no-session-persistence"];
+  if (opts.outputFormat === "stream-json") args.push("--output-format", "stream-json", "--verbose");
   const model = (opts.model ?? process.env.CAMPAIGN_COUNCIL_AGENT_MODEL ?? "").trim();
   if (model) {
     if (!/^[A-Za-z0-9._-]{1,64}$/.test(model)) throw new Error("Invalid Claude model id for the agent turn");
@@ -184,6 +192,7 @@ export async function spawnAgent(opts: SpawnAgentOptions): Promise<SpawnAgentRes
     let fullText = "";
     const stdoutDecoder = new StringDecoder("utf8");
     let stderr = "";
+    const stderrDecoder = new StringDecoder("utf8");
     let stdoutBytes = 0;
     let stderrBytes = 0;
     let failure: Error | undefined;
@@ -220,21 +229,34 @@ export async function spawnAgent(opts: SpawnAgentOptions): Promise<SpawnAgentRes
     };
 
     proc.stdout!.on("data", (chunk: Buffer) => {
+      // The opt-in event observer sees all raw output, even the chunk that
+      // exceeds retention and makes the turn fail closed.
+      let streamText: string | undefined;
+      if (opts.outputFormat === "stream-json") {
+        streamText = stdoutDecoder.write(chunk);
+        try { onToken(streamText); }
+        catch (error) { terminate(error instanceof Error ? error : new Error(String(error))); }
+      }
       if (stdoutBytes + chunk.length > MAX_STDOUT_BYTES) {
         terminate(new Error("Claude output exceeded the 10MB safety limit"));
         return;
       }
       stdoutBytes += chunk.length;
-      const text = stdoutDecoder.write(chunk);
+      const text = streamText ?? stdoutDecoder.write(chunk);
       fullText += text;
       try {
-        onToken(text);
+        if (streamText === undefined) onToken(text);
       } catch (error) {
         terminate(error instanceof Error ? error : new Error(String(error)));
       }
     });
 
     proc.stderr!.on("data", (chunk: Buffer) => {
+      try {
+        opts.onStderr?.(stderrDecoder.write(chunk));
+      } catch (error) {
+        terminate(error instanceof Error ? error : new Error(String(error)));
+      }
       if (stderrBytes < MAX_STDERR_BYTES) {
         const remaining = MAX_STDERR_BYTES - stderrBytes;
         const accepted = chunk.subarray(0, remaining);
@@ -250,6 +272,12 @@ export async function spawnAgent(opts: SpawnAgentOptions): Promise<SpawnAgentRes
 
     proc.on("close", (code) => {
       const durationMs = Date.now() - start;
+      try {
+        const trailingError = stderrDecoder.end();
+        if (trailingError) opts.onStderr?.(trailingError);
+      } catch (error) {
+        failure ??= error instanceof Error ? error : new Error(String(error));
+      }
       const trailing = stdoutDecoder.end();
       if (trailing) {
         fullText += trailing;
@@ -263,7 +291,7 @@ export async function spawnAgent(opts: SpawnAgentOptions): Promise<SpawnAgentRes
         finish(failure);
         return;
       }
-      const usageLimit = detectUsageLimit(fullText, stderr);
+      const usageLimit = detectUsageLimit(opts.outputFormat === "stream-json" ? "" : fullText, stderr);
       if (usageLimit) {
         finish(usageLimit);
         return;
@@ -271,7 +299,9 @@ export async function spawnAgent(opts: SpawnAgentOptions): Promise<SpawnAgentRes
       if (code === 0) {
         finish(undefined, { fullText: fullText.trim(), exitCode: 0, durationMs });
       } else {
-        finish(new Error(`claude -p exited ${code}: ${failureReason(stderr, fullText)}`));
+        finish(new Error(opts.outputFormat === "stream-json"
+          ? `stream-json turn failed (exit ${code})`
+          : `claude -p exited ${code}: ${failureReason(stderr, fullText)}`));
       }
     });
   });

@@ -4,6 +4,7 @@ import crypto from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
+import os from "node:os";
 import { execFile, spawn } from "node:child_process";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
@@ -12,13 +13,14 @@ import { createGzip, gzipSync, gunzipSync, inflateRawSync, constants as zlibCons
 import { verifyCheckFiles } from "./build-check-files.mjs";
 import { verifyMacEntry } from "./build-mac-entry.mjs";
 
+import { resolveGitExecutable } from "./release-git.mjs";
+
 import { crc32, writeClientZip } from "./client-zip.mjs";
 
 const execFileAsync = promisify(execFile);
 const scriptPath = fileURLToPath(import.meta.url);
 const scriptDir = path.dirname(scriptPath);
 const defaultRoot = path.resolve(scriptDir, "..");
-const gitExecutable = process.platform === "win32" ? "git" : "/usr/bin/git";
 
 const ARCHIVE_PREFIX = "campaign-council/";
 const MAX_GIT_OUTPUT_BYTES = 16 * 1024 * 1024;
@@ -736,7 +738,7 @@ async function assertSafeReplaceTarget(target) {
   }
 }
 
-async function git(root, args, options = {}) {
+async function git(gitExecutable, root, args, options = {}) {
   // Worktree status must use the checkout's own clean/line-ending settings.
   return execFileAsync(gitExecutable, ["--no-replace-objects", ...args], {
     cwd: root,
@@ -759,7 +761,7 @@ export function packagerGitEnvironment(environment = process.env) {
   ));
 }
 const GIT_ENV = packagerGitEnvironment();
-function isolatedGit(emptyFile) {
+function isolatedGit(emptyFile, gitExecutable, execute = execFileAsync, spawnGit = spawn) {
   const env = Object.freeze({
     ...GIT_ENV,
     GIT_CONFIG_NOSYSTEM: "1",
@@ -773,7 +775,7 @@ function isolatedGit(emptyFile) {
     "-c", `core.attributesFile=${emptyFile}`,
     "-c", "core.autocrlf=false", "-c", "core.eol=lf",
   ]);
-  return { env, args };
+  return { env, args, gitExecutable, execute, spawnGit };
 }
 
 /**
@@ -785,8 +787,8 @@ async function exportIgnoredPaths(root, names, isolated) {
   if (!names.length) return new Set();
   const prefixes = (name) => name.split("/").map((_, index, segments) => segments.slice(0, index + 1).join("/"));
   const paths = [...new Set(names.flatMap(prefixes))];
-  const run = execFileAsync(
-    gitExecutable,
+  const run = isolated.execute(
+    isolated.gitExecutable,
     [...isolated.args, "check-attr", "-z", "--stdin", "export-ignore"],
     { cwd: root, encoding: "utf8", maxBuffer: MAX_GIT_OUTPUT_BYTES, env: isolated.env },
   );
@@ -918,13 +920,13 @@ export function transformClientTar(tar, entries) {
   return Buffer.concat(chunks);
 }
 
-async function writeVerifiedZip(root, entries, records, rawTree, destination, commit, isolated) {
-  const files = new Map(entries.filter(entry => !entry.path.endsWith("/"))
+async function writeVerifiedZip(root, entries, records, rawTree, destination, commit, isolated, visitBlob) {
+  const files = entries && new Map(entries.filter(entry => !entry.path.endsWith("/"))
     .map(entry => [relativeArchivePath(entry.path), entry.bytes]));
   const objects = new Map(records.map(({ name, oid }) => [name, oid]));
   // Request and consume one object at a time. There is no aggregate stdout
   // buffer and only one blob body is held while writing each ZIP entry.
-  const child = spawn(gitExecutable, [...isolated.args, "cat-file", "--batch"], {
+  const child = isolated.spawnGit(isolated.gitExecutable, [...isolated.args, "cat-file", "--batch"], {
     cwd: root, env: isolated.env, stdio: ["pipe", "pipe", "pipe"],
   });
   const completed = new Promise((resolve) => {
@@ -955,6 +957,7 @@ async function writeVerifiedZip(root, entries, records, rawTree, destination, co
     }
     return data;
   }
+  let releaseBytes = 0;
   async function readBlob(name) {
     const oid = objects.get(name);
     await new Promise((resolve, reject) => {
@@ -971,12 +974,17 @@ async function writeVerifiedZip(root, entries, records, rawTree, destination, co
     if (header.length === 128 || match?.[1] !== oid || !Number.isSafeInteger(size)) {
       throw new Error("Could not read Git blob batch.");
     }
+    if (!files) {
+      releaseBytes += size;
+      if (releaseBytes > MAX_CLIENT_TAR_BYTES) throw new Error("Release archive too large.");
+    }
     return { size, async read() {
       const data = await readExactly(size);
       if ((await readExactly(1))[0] !== 10) throw new Error("Invalid Git blob batch terminator.");
-      if (!files.get(name).equals(data)) {
+      if (files && !files.get(name).equals(data)) {
         throw new Error(`Archive bytes differ from Git blob: ${name}`);
       }
+      if (visitBlob) await visitBlob(name, data);
       return data;
     } };
   }
@@ -997,9 +1005,68 @@ async function writeVerifiedZip(root, entries, records, rawTree, destination, co
   }
 }
 
+// Public snapshots already contain the mapped client layout. Export their own
+// objects without the private-source transforms used by packageClient.
+export async function buildReleaseZip({ root, commit, destination }, {
+  platform = process.platform, env = process.env, execFileAsync: execute = execFileAsync, spawn: spawnGit = spawn,
+  resolveGit = resolveGitExecutable,
+} = {}) {
+  if (!/^[0-9a-f]{40}$/.test(commit)) throw new Error("Invalid release commit.");
+  const gitExecutable = resolveGit({ root, platform, env });
+  const { assertReleaseGitRepository } = await import("./release-git.mjs");
+  const temporary = await fs.mkdtemp(path.join(os.tmpdir(), "board-release-zip-"));
+  try {
+    const base = isolatedGit("/dev/null", gitExecutable, execute, spawnGit);
+    const isolated = { ...base, env: { ...base.env, GIT_NO_LAZY_FETCH: "1", GIT_GRAFT_FILE: "/dev/null" }, args: [...base.args,
+      "-c", `attr.tree=${commit}`, "-c", "core.fsmonitor=false",
+      "-c", `core.hooksPath=${temporary}`, "-c", "core.untrackedCache=false",
+      "-c", "hook.reference-transaction.enabled=false", "-c", "log.showSignature=false", "-c", "commit.gpgsign=false",
+    ] };
+    delete isolated.env.DEVELOPER_DIR;
+    delete isolated.env.TOOLCHAINS;
+    // Exclude only our injected hook setting while inspecting repository config.
+    const configArgs = isolated.args.filter((arg, index, args) => arg !== "hook.reference-transaction.enabled=false"
+      && !(arg === "-c" && args[index + 1] === "hook.reference-transaction.enabled=false"));
+    const run = (args, options = {}) => isolated.execute(gitExecutable, [...(args[0] === "config" ? configArgs : isolated.args), ...args], {
+      cwd: root, env: isolated.env, encoding: "utf8", maxBuffer: MAX_GIT_OUTPUT_BYTES, ...options,
+    });
+    await assertReleaseGitRepository(root, run);
+    // check-attr interprets stdin paths relative to cwd, even with attr.tree.
+    root = (await run(["rev-parse", "--show-toplevel"])).stdout.replace(/\n$/, "");
+    if (!path.isAbsolute(root)) throw new Error("Invalid Git repository root.");
+    const attributes = (await run(["rev-parse", "--git-path", "info/attributes"])).stdout.trim();
+    try {
+      if ((await fs.lstat(path.resolve(root, attributes))).size !== 0) throw new Error("Non-empty Git info/attributes.");
+    } catch (error) { if (error?.code !== "ENOENT") throw error; }
+    const rawTree = new TextDecoder("utf-8", { fatal: true }).decode(
+      (await run(["ls-tree", "--full-tree", "-r", "-z", commit], { encoding: "buffer" })).stdout);
+    validateGitTree(rawTree);
+    const records = await exportedGitRecords(root, rawTree, isolated);
+    validateArchiveEntries(records.map(({ name }) => ARCHIVE_PREFIX + name));
+    normalizedPaths(records.map(({ name }) => name));
+    const contents = path.join(temporary, "contents");
+    await fs.mkdir(contents, { mode: 0o700 });
+    const zip = path.join(temporary, "board.zip");
+    // Consume raw blobs only. No archive, index, worktree or filter driver is used.
+    await writeVerifiedZip(root, null, records, rawTree, zip, commit, isolated, async (name, bytes) => {
+      const target = path.join(contents, name);
+      await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
+      await fs.writeFile(target, bytes, { flag: "wx", mode: 0o600 });
+    });
+    try { await validateClientArchiveContents(contents); }
+    catch { throw new Error("Release ZIP privacy validation failed."); }
+    // Exclusive publication: the caller decides whether an existing output is identical.
+    await fs.copyFile(zip, destination, fs.constants.COPYFILE_EXCL);
+    return { zip: destination, sha256: await sha256(zip) };
+  } finally {
+    await fs.rm(temporary, { recursive: true, force: true });
+  }
+}
+
 export async function packageClient(options = {}) {
   const root = path.resolve(options.root ?? defaultRoot);
-  const { stdout: topLevelOutput } = await git(root, ["rev-parse", "--show-toplevel"]);
+  const gitExecutable = resolveGitExecutable({ root });
+  const { stdout: topLevelOutput } = await git(gitExecutable, root, ["rev-parse", "--show-toplevel"]);
   const [topLevel, realRoot] = await Promise.all([
     fs.realpath(topLevelOutput.trim()),
     fs.realpath(root),
@@ -1008,7 +1075,7 @@ export async function packageClient(options = {}) {
     throw new Error("Client packaging must run from the Campaign Council Git repository root.");
   }
 
-  const { stdout: status } = await git(root, [
+  const { stdout: status } = await git(gitExecutable, root, [
     "status",
     "--porcelain=v1",
     "--untracked-files=all",
@@ -1024,8 +1091,8 @@ export async function packageClient(options = {}) {
     fs.readFile(path.join(root, "package-lock.json"), "utf8").then(JSON.parse),
     fs.readFile(path.join(root, ".env.example"), "utf8"),
     fs.readFile(path.join(root, "config", "client-profile.example.json"), "utf8").then(JSON.parse),
-    git(root, ["rev-parse", "--verify", "HEAD"]),
-    git(root, ["ls-tree", "-r", "-z", "HEAD"], { encoding: "buffer" }),
+    git(gitExecutable, root, ["rev-parse", "--verify", "HEAD"]),
+    git(gitExecutable, root, ["ls-tree", "-r", "-z", "HEAD"], { encoding: "buffer" }),
   ]);
   const version = validatePackageMetadata(packageJson, packageLock);
   validateInertExamples(exampleEnv, exampleProfile);
@@ -1033,7 +1100,7 @@ export async function packageClient(options = {}) {
   const rawTree = new TextDecoder("utf-8", { fatal: true }).decode(treeResult.stdout);
   validateGitTree(rawTree);
 
-  const { stdout: attributesPath } = await git(root, ["rev-parse", "--git-path", "info/attributes"]);
+  const { stdout: attributesPath } = await git(gitExecutable, root, ["rev-parse", "--git-path", "info/attributes"]);
   try {
     if ((await fs.stat(path.resolve(root, attributesPath.trim()))).size !== 0) {
       throw new Error("Refusing non-empty Git info/attributes.");
@@ -1045,7 +1112,7 @@ export async function packageClient(options = {}) {
   if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit)) {
     throw new Error("Could not resolve a valid Git commit for client packaging.");
   }
-  const { stdout: commitTimeOutput } = await git(root, ["show", "-s", "--format=%ct", commit]);
+  const { stdout: commitTimeOutput } = await git(gitExecutable, root, ["show", "-s", "--format=%ct", commit]);
   const commitTime = Number(commitTimeOutput.trim());
   if (!/^[0-9]+$/.test(commitTimeOutput.trim()) || !Number.isSafeInteger(commitTime)) {
     throw new Error("Could not resolve a valid Git commit time for client packaging.");
@@ -1082,7 +1149,7 @@ export async function packageClient(options = {}) {
   try {
     const emptyFile = path.join(temporaryDir, "empty-git-config");
     await fs.writeFile(emptyFile, "", { mode: 0o600, flag: "wx" });
-    const isolated = isolatedGit(emptyFile);
+    const isolated = isolatedGit(emptyFile, gitExecutable);
     await execFileAsync(
       gitExecutable,
       [

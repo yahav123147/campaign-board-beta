@@ -25,13 +25,20 @@ describe('Windows aggregate phase deadlines', () => {
     expect(provision).toContain('-Excluded $excluded -RootReady -After $account.Name');
     expect(name).toContain('if (!$pastPrevious)');
     const clone = phaseBounds(body(phases, 'Invoke-PhaseClone'));
-    expect(clone).toEqual([120000, 120000, 120000, 900000]);
+    expect(clone).toEqual([120000, 120000, 900000]); // home, mktemp, clone.sh
+    // Each staged file is three bounded user calls (create, dd from fd 0, sha256sum).
+    const copy = body(phases, 'Copy-WslUserBytes');
+    expect([...copy.matchAll(/Get-PhaseTimeout \$TimeoutMs/g)]).toHaveLength(3);
+    const copyCall = Number(body(phases, 'Invoke-PhaseClone').match(/Copy-WslUserBytes [^\n]*-TimeoutMs (\d+)/)![1]);
+    expect(copyCall).toBe(120000);
+    const staging = 2 * 3 * copyCall;
     expect(body(phases, 'Invoke-PhaseClone')).toContain("@('clone.sh', 'MANIFEST.sha256')");
     const linux = body(phases, 'Invoke-PhaseLinuxStep');
     expect(phaseBounds(linux)).toEqual([120000, 120000]); // home, answers
     const linuxTimes = Object.fromEntries([...linux.split('$timeouts = @{')[1].split('}')[0].matchAll(/'?([a-z-]+)'? = (\d+)/g)].map(m => [m[1], Number(m[2])]));
     const probe = body(network, 'Invoke-PhaseNetProbe');
-    expect(phaseBounds(probe)).toEqual([120000, 120000, 120000]);
+    expect(phaseBounds(probe)).toEqual([120000, 120000]); // home, mktemp
+    expect(Number(probe.match(/Copy-WslUserBytes [^\n]*-TimeoutMs (\d+)/)![1])).toBe(copyCall);
     expect(probe).toContain("@('net-probe.sh', 'endpoints.txt')");
     expect(probe).toContain('30000 + 20000 * $hostsList.Count');
     const hosts = (await fs.readFile('install/endpoints.txt', 'utf8')).split('\n').filter(line => /\s(?:windows|both)$/.test(line)).length;
@@ -45,8 +52,8 @@ describe('Windows aggregate phase deadlines', () => {
       ca: [tls, install, 300000],
       // Candidate selection advances monotonically; include one extra saved-account user attempt.
       provision: [selection, install, packages, (candidates + 1) * rootAction, rootAction],
-      clone: [selection, owner, clone[0], clone[1], 2 * clone[2], clone[3]],
-      'net-probe': [selection, owner, 120000, 120000, 2 * 120000, 30000 + 20000 * hosts, cleanup],
+      clone: [selection, owner, clone[0], clone[1], staging, clone[2]],
+      'net-probe': [selection, owner, 120000, 120000, staging, 30000 + 20000 * hosts, cleanup],
       'login-wait': [Number(body(phases, 'Invoke-PhaseLoginWait').match(/\$deadline = (\d+)/)![1])],
     };
     for (const step of ['node', 'python', 'claude-install', 'deps', 'browser', 'configure', 'doctor']) {

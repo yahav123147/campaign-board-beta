@@ -492,11 +492,49 @@ $parent.HasExited = $true
         const f = await fixture();
         expect(await run(shell, f, "Resolve-WslHome -User dana", { FAKE_EXIT: "2" })).toMatchObject({ Success: false, Code: "HOME_INVALID" });
       });
+      it("passes every safe native token through without quotes", async () => {
+        const f = await fixture();
+        const values = ["--install", "-d", "Ubuntu-24.04", "--no-launch", "--status", "-u", "--exec", "--cd", "/home/board", "WSL_UTF8=1", "C:/Windows/System32/wsl.exe", "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._:/=@+,-"];
+        expect(await run(shell, f, "$items = ConvertFrom-Json $env:QUOTE_VALUES; @($items | ForEach-Object { Test-NativeArguments @($_); ConvertTo-WindowsArgument $_ })", { QUOTE_VALUES: JSON.stringify(values) })).toEqual(values);
+      });
       it("quotes Windows backslashes, embedded quotes, empty arguments and trailing slashes", async () => {
         const f = await fixture();
-        const values = ["", "token", "has space", "C:\\some path\\", 'a\\"b', 'a"b', "\\\\", "trailing\\"];
-        const expected = ['""', '"token"', '"has space"', '"C:\\some path\\\\"', '"a\\\\\\"b"', '"a\\"b"', '"\\\\\\\\"', '"trailing\\\\"'];
+        const values = ["", "token", "has space", "C:\\some path\\", 'a\\"b', 'a"b', "\\\\", "trailing\\", "token\n", "\u212A", "\u00e9"];
+        const expected = ['""', 'token', '"has space"', '"C:\\some path\\\\"', '"a\\\\\\"b"', '"a\\"b"', '"\\\\\\\\"', '"trailing\\\\"', '"token\n"', '"\u212A"', '"\u00e9"'];
         expect(await run(shell, f, "$items = ConvertFrom-Json $env:QUOTE_VALUES; @($items | ForEach-Object { ConvertTo-WindowsArgument $_ })", { QUOTE_VALUES: JSON.stringify(values) })).toEqual(expected);
+      });
+      // Windows PowerShell 5.1 runs on .NET Framework, where Environment.CommandLine
+      // is the raw GetCommandLineW text (on .NET Core it is re-pasted argv and
+      // would hide quotes), so the recorder is always System32 powershell.exe.
+      // Other platforms cannot exercise wsl.exe's Windows command-line parsing.
+      it.skipIf(process.platform !== "win32").each([
+        { tokens: ["--install", "-d", "Ubuntu-24.04", "--no-launch"] },
+        { tokens: ["--status"] },
+        { tokens: ["-d", "Ubuntu-24.04", "-u", "board", "--cd", "/home/board", "--exec", "/usr/bin/true"] },
+        { tokens: ["--set-version", "Ubuntu-24.04", "2"] },
+      ])("passes unquoted raw WSL tokens (requires Windows): $tokens", async ({ tokens }) => {
+        const f = await fixture();
+        await fs.writeFile(path.join(f.dir, "raw-wsl.ps1"), "[IO.File]::WriteAllText($env:RECORD, [Environment]::CommandLine)\n");
+        const result = await run(shell, f, `
+$tokens = ConvertFrom-Json $env:WSL_TOKENS
+$recorder = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\\v1.0\\powershell.exe'
+Invoke-Native -File $recorder -Arguments (@('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', 'raw-wsl.ps1') + @($tokens))
+`, { WSL_TOKENS: JSON.stringify(tokens) });
+        expect(result).toMatchObject({ ExitCode: 0, TimedOut: false, Code: null });
+        const raw = await fs.readFile(f.env.RECORD, "utf8");
+        expect(raw).toContain(` -File raw-wsl.ps1 ${tokens.join(" ")}`);
+        // Match WSL's whitespace splitter, which retains quote characters.
+        const rawTokens = raw.trim().split(/\s+/);
+        expect(rawTokens.slice(-tokens.length)).toEqual(tokens);
+      });
+      it.skipIf(process.platform !== "win32")("runs real wsl.exe --status without requiring a distro (requires Windows WSL)", async () => {
+        const f = await fixture();
+        const result = await run(shell, f, `
+. (Join-Path (Split-Path $env:NATIVE_LIBRARY) 'entry.ps1')
+Invoke-NativeWslCommand -Arguments @('--status')
+`, { CAMPAIGN_BOARD_TEST: "0", CAMPAIGN_BOARD_WSL_EXE: "", CAMPAIGN_BOARD_WSL_PREFIX: "" });
+        expect(result).toMatchObject({ ExitCode: 0, TimedOut: false, Code: null });
+        expect(`${result.Stdout}\n${result.Stderr}`).not.toMatch(/no installed distributions/i);
       });
       it("supports Unicode working directories and reports nonzero exits", async () => {
         const f = await fixture();
@@ -505,6 +543,17 @@ $parent.HasExited = $true
         const result = await run(shell, f, "Invoke-Native -File $env:NODE_EXE -Arguments @('fake.cjs') -WorkingDirectory $env:WORK -Environment @{ FAKE_EXIT = '7' }", { WORK: work });
         expect(result).toMatchObject({ ExitCode: 7, TimedOut: false });
         expect(await fs.realpath((await records(f))[0].cwd)).toBe(await fs.realpath(work));
+      });
+      it("launches executable paths containing spaces", async () => {
+        const f = await fixture();
+        const folder = path.join(f.dir, "bin with spaces");
+        await fs.mkdir(folder);
+        const executable = path.join(folder, path.basename(process.execPath));
+        if (process.platform === "win32") await fs.copyFile(process.execPath, executable);
+        else await fs.symlink(process.execPath, executable);
+        expect(await run(shell, f, "Invoke-Native -File $env:SPACED_EXE -Arguments @('fake.cjs', '--status')", { SPACED_EXE: executable }))
+          .toMatchObject({ ExitCode: 0, TimedOut: false, Code: null });
+        expect((await records(f))[0].args).toEqual(["--status"]);
       });
       it("drains both streams while limiting stored bytes", async () => {
         const f = await fixture();
@@ -764,6 +813,35 @@ async function psFiles(dir: string): Promise<string[]> {
   return (await Promise.all(entries.map(entry => entry.isDirectory() ? psFiles(path.join(dir, entry.name)) : entry.name.endsWith(".ps1") ? [path.join(dir, entry.name)] : []))).flat();
 }
 describe("Windows installer static contracts", () => {
+  // The only allowed stdin reopen is the exact root provisioner install: WSL's
+  // stdin relay pipe is root-owned 0600, so ordinary users must read fd 0.
+  const ROOT_STDIN_INSTALL = "$installed = Invoke-Wsl -User root -Arguments @('/usr/bin/install', '-m', '0700', '-o', 'root', '-g', 'root', '/dev/stdin', '/root/campaign-board-provision.sh') -Stdin $payload.Bytes -TimeoutMs (Get-PhaseTimeout 300000)";
+  const STDIN_REOPEN = /\/dev\/stdin|\/dev\/fd\/0|\/proc\/self\/fd\/0|\/dev\/['"]\s*\+/;
+  function stdinReopenViolations(source: string): string[] {
+    const lines = source.split(/\r?\n/);
+    return lines.filter(line => STDIN_REOPEN.test(line) && line.trim() !== ROOT_STDIN_INSTALL);
+  }
+  it("reopens stdin only in the exact root provisioner install", async () => {
+    let rootFound = 0;
+    for (const file of await psFiles("install/windows")) {
+      const source = await fs.readFile(file, "utf8");
+      expect(stdinReopenViolations(source), file).toEqual([]);
+      rootFound += source.split(/\r?\n/).filter(line => line.trim() === ROOT_STDIN_INSTALL).length;
+    }
+    expect(rootFound).toBe(1);
+  });
+  it("flags every other form of reopening stdin", () => {
+    for (const bad of [
+      "$copy = Invoke-Wsl -User $name -Arguments @('/usr/bin/install', '-m', '0600', '/dev/stdin', $t)",
+      "Invoke-Wsl -User root -Arguments @('/usr/bin/true'); Invoke-Wsl -User $name -Arguments @('/usr/bin/install', '/dev/stdin', $t)",
+      "Invoke-Wsl -User $name -Arguments /usr/bin/install,-m,0600,/dev/stdin,$t",
+      'Invoke-Wsl -User $name -Arguments @("/usr/bin/cp", "/dev/fd/0", $t)',
+      "Invoke-Wsl -User $name -Arguments @('/usr/bin/cp', '/proc/self/fd/0', $t)",
+      "$path = '/dev/' + 'stdin'",
+      ROOT_STDIN_INSTALL + "; Invoke-Wsl -User $name -Arguments @('/usr/bin/install', '/dev/stdin', $t)",
+    ]) expect(stdinReopenViolations(bad), bad).toEqual([bad]);
+    expect(stdinReopenViolations("    " + ROOT_STDIN_INSTALL)).toEqual([]);
+  });
   it("keeps every PowerShell file ASCII and free of shell evaluation and native redirection", async () => {
     const files = await psFiles("install/windows");
     expect(files.map(file => file.replaceAll("\\", "/"))).toContain("install/windows/lib/native.ps1");

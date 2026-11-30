@@ -79,8 +79,25 @@ async function windowsFixture(clean: boolean | string = false, shell = powershel
 process.stdin.on('data', x=>chunks.push(x)); process.stdin.on('end',()=>{
  const bytes=Buffer.concat(chunks); fs.appendFileSync(process.env.RECORD,JSON.stringify({args,bytes:bytes.toString('base64')})+'\\n');
  const command=args[args.indexOf('--exec')+1];
- if(command==='/usr/bin/install'){if(args.at(-1).startsWith('/root/'))fs.writeFileSync('root-bytes',bytes);return;}
- if(command==='/usr/bin/sha256sum'){console.log(crypto.createHash('sha256').update(fs.readFileSync('root-bytes')).digest('hex')+'  /root/campaign-board-provision.sh');return;}
+ const isStage = args.some(a => a.includes('.campaign-board-stage-'));
+ if (isStage && command === process.env.STAGE_HANG) { setInterval(() => {}, 1000); return; }
+ const stageFile = target => 'stage-' + require('node:path').basename(target);
+ if (command === '/usr/bin/install') {
+   if (isStage) { if (process.env.COPY_FAIL) process.exit(1); fs.writeFileSync(stageFile(args.at(-1)), Buffer.alloc(0)); }
+   else if (args.at(-1).startsWith('/root/')) fs.writeFileSync('root-bytes', bytes);
+   return;
+ }
+ if (command === '/usr/bin/dd') {
+   if (process.env.DD_FAIL) process.exit(1);
+   const target = args.find(a => a.startsWith('of=')).slice(3);
+   if (!fs.existsSync(stageFile(target))) process.exit(1);
+   fs.writeFileSync(stageFile(target), bytes); return;
+ }
+ if (command === '/usr/bin/sha256sum') {
+   if (isStage && process.env.HASH_FAIL) process.exit(1);
+   const digest = (isStage ? process.env.STAGE_BAD_HASH : process.env.BAD_HASH) || require('node:crypto').createHash('sha256').update(fs.readFileSync(isStage ? stageFile(args.at(-1)) : 'root-bytes')).digest('hex');
+   console.log(digest + '  ' + args.at(-1)); return;
+ }
  if(command==='/usr/bin/getent'){console.log('board:x:1001:1001::/home/board:/bin/bash');return;}
  if(command==='/usr/bin/mktemp'){console.log('/home/board/.campaign-board-stage-Abcd1234');return;}
  if(command==='/usr/bin/rm')return;
@@ -320,10 +337,30 @@ for ($round = 0; $round -lt 2; $round++) {
     const calls = await f.calls(), ca = calls.find(c => c.args.at(-1) === "ca")!;
     expect(ca.args).toEqual(["-d", "Ubuntu-24.04", "-u", "root", "--exec", "/usr/bin/env", "-i", "/usr/bin/bash", "-p", "/root/campaign-board-provision.sh", "ca"]);
     expect(Buffer.from(ca.bytes, "base64")).toEqual(Buffer.from(pem));
-    const stage = calls.filter(c => c.args.includes("/usr/bin/install") && c.args.at(-1)!.includes("stage")); expect(stage).toHaveLength(2);
-    for (const c of stage) expect(c.args.slice(0, 7)).toEqual(["-d", "Ubuntu-24.04", "-u", "board", "--cd", "/home/board", "--exec"]);
-    expect(Buffer.from(stage.find(c => c.args.at(-1)!.endsWith("endpoints.txt"))!.bytes, "base64").toString()).toContain("ignored mac");
+    const stage = calls.filter(c => ["/usr/bin/install", "/usr/bin/dd", "/usr/bin/sha256sum"].some(command => c.args.includes(command)) && c.args.some(a => a.includes(".campaign-board-stage-")));
+    expect(stage).toHaveLength(6);
+    const userArgs = ["-d", "Ubuntu-24.04", "-u", "board", "--cd", "/home/board", "--exec"];
+    for (const [i, name] of ["net-probe.sh", "endpoints.txt"].entries()) {
+      const target = `/home/board/.campaign-board-stage-Abcd1234/${name}`;
+      const [create, fill, verify] = stage.slice(i * 3, i * 3 + 3);
+      expect(create.args).toEqual([...userArgs, "/usr/bin/install", "-m", "0600", "/dev/null", target]);
+      expect(fill.args).toEqual([...userArgs, "/usr/bin/dd", `of=${target}`, "conv=notrunc,nocreat", "status=none"]);
+      expect(verify.args).toEqual([...userArgs, "/usr/bin/sha256sum", target]);
+      expect(create.bytes).toBe(""); expect(verify.bytes).toBe("");
+      expect(Buffer.from(fill.bytes, "base64")).toEqual(await fs.readFile(path.join(f.release, name === "net-probe.sh" ? "install/wsl/net-probe.sh" : "install/endpoints.txt")));
+    }
+    for (const call of stage) for (const token of call.args) expect(token).toMatch(/^[A-Za-z0-9._:/=@+,-]+$/);
     expect(calls.find(c => c.args.at(-1)?.endsWith("net-probe.sh") && c.args.includes("--norc"))?.args.slice(-3)).toEqual(["/usr/bin/bash", "--norc", "/home/board/.campaign-board-stage-Abcd1234/net-probe.sh"]);
+  });
+  it.each([
+    { COPY_FAIL: "1" }, { DD_FAIL: "1" }, { HASH_FAIL: "1" }, { STAGE_BAD_HASH: "0".repeat(64) },
+    ...["/usr/bin/install", "/usr/bin/dd", "/usr/bin/sha256sum"].map(command => ({ STAGE_HANG: command, CAMPAIGN_BOARD_PHASE_TIMEOUT_MS: "1000" })),
+  ])("rejects user staging failures before running the probe: %j", async extra => {
+    const f = await windowsFixture(false, shell);
+    result(await f.invoke("net-probe", extra), "net-probe", "fail", "CLONE_STAGE_FAILED", 20);
+    const calls = await f.calls();
+    expect(calls.some(call => call.args.includes("--norc") && call.args.some(arg => arg.endsWith("/net-probe.sh")))).toBe(false);
+    expect(calls.at(-1)?.args).toContain("/usr/bin/rm");
   });
   it("propagates blocked hosts from Linux and rejects malformed probe output", async () => {
     const f = await windowsFixture(false, shell); await f.invoke("network");

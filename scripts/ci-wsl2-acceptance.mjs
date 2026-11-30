@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Drives one direct-pipeline run end to end against a running board
+// Drives one direct run end to end against a running board
 // (`npm run dev`) the way a reviewer would from the browser: creates the
 // run, watches its sub-tasks through the SSE stream, approves each gate that
 // reaches "awaiting-decision", and, once the run completes, collects the
@@ -7,12 +7,64 @@
 // required item is proven; the evidence directory is written either way so a
 // failed run still explains itself.
 //
-// No dependencies beyond Node 20+. Every value it prints is safe for a CI log:
-// it never reads or prints a secret.
+// Detailed output stays in evidence. CI receives board markers and a verdict only.
 
 import fs from "node:fs/promises";
+import { appendFileSync } from "node:fs";
+import { parseTokenExpiry } from "./ci-token-life.mjs";
 import path from "node:path";
 import process from "node:process";
+
+const COUNCIL_UNSUPPORTED = "council flow needs the C2 driver (stage 9 start, flow-aware evidence)";
+
+export function parseDriverArgs(argv) {
+  const result = { flow: "direct", assetType: "squeeze-page" };
+  const choices = {
+    "--flow": ["flow", ["direct"]],
+    "--asset-type": ["assetType", ["sales-page", "premium-lead-page", "webinar-page", "squeeze-page", "upsell-page"]],
+  };
+  for (let index = 0; index < argv.length; index += 2) {
+    if (argv[index] === "--flow" && argv[index + 1] === "council") throw new Error(COUNCIL_UNSUPPORTED);
+    const choice = choices[argv[index]];
+    if (!choice || !choice[1].includes(argv[index + 1])) throw new Error("Invalid flow or asset type argument");
+    result[choice[0]] = argv[index + 1];
+  }
+  return result;
+}
+
+// CLI strings already captured in tests/orchestrator/{spawnAgent,agentPool}.test.ts.
+// The pool treats these as permanent failures; acceptance must also stop at once.
+const AUTH_FAILURE = /Not logged in|Failed to authenticate|authentication_error|OAuth access token is invalid|authentication failed/i;
+/** @param {{ expiresAt?: string, now?: number, lastProgressAt?: number, errors?: unknown[] }} options */
+export function authExpired({ expiresAt, now = Date.now(), lastProgressAt = 0, errors = [] }) {
+  const expiry = parseTokenExpiry(expiresAt);
+  return errors.some(error => AUTH_FAILURE.test(String(error)))
+    || (expiry !== undefined && now > expiry && (lastProgressAt <= expiry || now - lastProgressAt >= 10 * 60_000));
+}
+
+export function boardErrors(stages, events) {
+  const errors = [];
+  const visit = value => {
+    if (!value || typeof value !== "object") return;
+    for (const [key, child] of Object.entries(value)) {
+      if (/error/i.test(key) && child) errors.push(typeof child === "string" ? child : JSON.stringify(child));
+      else if (key === "message" && typeof child === "string") errors.push(child);
+      else if (child && typeof child === "object") visit(child);
+    }
+  };
+  visit(stages);
+  visit(events);
+  return errors;
+}
+
+/** Reserved for C2 and unit-tested; argument validation keeps council unreachable. */
+export function synthesisAction(stages, events) {
+  if (stages?.length) return undefined;
+  const synthesis = events.findLast(event => event.type === "synthesis-completed");
+  if (!synthesis) return undefined;
+  if (!synthesis.content?.trim() || boardErrors([], events).length || criticBlockers(synthesis)) return "stop";
+  return "approve";
+}
 
 export const DEFAULT_TIMEOUT_MINUTES = 150;
 const POLL_INTERVAL_MS = 10_000;
@@ -218,19 +270,21 @@ export function isStalled(lastChangeAt, now, limitMs = STALL_LIMIT_MS) {
   return now - lastChangeAt > limitMs;
 }
 
-export function runIsComplete(stages, events) {
-  if (events.some((event) => event.type === "run-completed")) return true;
+export function runIsComplete(stages, events, flow = "direct") {
+  if (flow !== "council" && events.some((event) => event.type === "run-completed")) return true;
   return Boolean(stages?.length) && stages.every((stage) => stage.status === "approved");
 }
 
 /**
  * How stage 5.3's design review ended: "passed", "approved-with-blockers"
  * (the reviewer's recorded decision after the feedback budget), or
- * "blocked". Informational: it is reported beside the platform items and
- * never counted as a platform proof.
+ * "blocked". A recorded approval with blockers still fails acceptance.
  */
-export function designReviewOutcome(stages, decision) {
-  const build = stages?.find((stage) => stage.number === 5)?.subTasks?.find((task) => task.id === "5.3");
+// stageRegistryFor keeps stage 5 and its special executors in both flows.
+const BUILD_TASK_BY_FLOW = { direct: { stage: 5, task: "5.3" }, council: { stage: 5, task: "5.3" } };
+export function designReviewOutcome(stages, decision, flow = "direct") {
+  const location = BUILD_TASK_BY_FLOW[flow];
+  const build = stages?.find((stage) => stage.number === location?.stage)?.subTasks?.find((task) => task.id === location.task);
   const review = build?.designReview;
   if (decision) return { status: "approved-with-blockers", detail: `after ${decision.rounds} feedback rounds: ${decision.blockers}` };
   if (!review) return { status: "unknown", detail: "no design review recorded" };
@@ -241,12 +295,11 @@ export function designReviewOutcome(stages, decision) {
 /**
  * Assesses the collected facts against the checklist. Pure: the caller
  * gathers the facts from disk and the API; this decides what they prove.
- * The design-review line is informational (a human decision, not a platform
- * proof) and does not enter the overall verdict.
+ * A recorded design review must pass for acceptance to pass.
  */
 export function assessEvidence(facts) {
-  const informational = facts.designReview
-    ? [{ id: "design-review", ok: facts.designReview.status === "passed", detail: `${facts.designReview.status}: ${facts.designReview.detail}`, informational: true }]
+  const designItems = facts.designReview
+    ? [{ id: "design-review", ok: facts.designReview.status === "passed", detail: `${facts.designReview.status}: ${facts.designReview.detail}`, informational: false }]
     : [];
   const items = [
     { id: "harvest-facts", ok: facts.factsJsonExists, detail: "harvest/facts.json exists" },
@@ -268,7 +321,7 @@ export function assessEvidence(facts) {
     { id: "delivered-to-branch", ok: Boolean(facts.landingCommitSha), detail: `landing commit ${facts.landingCommitSha ?? "(none)"}` },
     { id: "run-completed", ok: facts.runCompleted, detail: "every stage approved" },
   ];
-  return { ok: items.every((item) => item.ok), items: [...items, ...informational] };
+  return { ok: [...items, ...designItems].every((item) => item.ok), items: [...items, ...designItems] };
 }
 
 /**
@@ -297,7 +350,10 @@ async function readSnapshot(base, runId) {
   let text = "";
   try {
     const response = await fetch(`${base}/api/runs/${encodeURIComponent(runId)}/stream`, { signal: controller.signal });
-    if (!response.ok || !response.body) throw new Error(`stream responded ${response.status}`);
+    if (!response.ok || !response.body) {
+      const body = await response.text();
+      throw new Error(authExpired({ errors: [body] }) ? `AUTH_EXPIRED: ${body}` : `stream responded ${response.status}: ${body}`);
+    }
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     for (;;) {
@@ -317,7 +373,9 @@ async function readSnapshot(base, runId) {
 }
 
 async function decide(base, runId, gate, route, payload, log) {
-  const url = `${base}/api/runs/${encodeURIComponent(runId)}/stages/${gate.stage}/subtasks/${encodeURIComponent(gate.subTaskId)}/${route}`;
+  const runUrl = `${base}/api/runs/${encodeURIComponent(runId)}`;
+  const url = gate.stage === "synthesis" ? `${runUrl}/${route}`
+    : `${runUrl}/stages/${gate.stage}/subtasks/${encodeURIComponent(gate.subTaskId)}/${route}`;
   let response;
   try {
     response = await fetch(url, {
@@ -332,19 +390,24 @@ async function decide(base, runId, gate, route, payload, log) {
   }
   const body = await response.text();
   log(`${route} ${gate.stage}/${gate.subTaskId} -> ${response.status} ${body.slice(0, 300).replace(/\s+/g, " ")}`);
+  if (authExpired({ errors: [body] })) throw new Error(`AUTH_EXPIRED: ${body}`);
   lastResponseBody = body;
   return response.status;
 }
 let lastResponseBody = "";
 
-async function waitForServer(base, log, timeoutMs = 5 * 60_000) {
+async function waitForServer(base, log, expiresAt, timeoutMs = 5 * 60_000) {
   const started = Date.now();
   for (;;) {
+    if (authExpired({ expiresAt, now: Date.now(), lastProgressAt: 0 })) throw new Error("AUTH_EXPIRED");
     try {
-      const response = await fetch(`${base}/api/config`);
+      const response = await fetch(`${base}/api/config`, { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
       if (response.ok) return await response.json();
+      const body = await response.text();
+      if (authExpired({ errors: [body] })) throw new Error(`AUTH_EXPIRED: ${body}`);
       log(`server answered ${response.status}; waiting`);
-    } catch {
+    } catch (error) {
+      if (authExpired({ errors: [error] }) || String(error).includes("AUTH_EXPIRED")) throw error;
       // not up yet
     }
     if (Date.now() - started > timeoutMs) throw new Error("the board did not come up in time");
@@ -360,7 +423,7 @@ async function countFiles(directory, pattern) {
   }
 }
 
-async function gatherFacts({ base, runId, runsDir, evidenceDir, stages, events }) {
+async function gatherFacts({ base, runId, runsDir, evidenceDir, stages, events, flow, skipPreview = false }) {
   const runDir = path.join(runsDir, runId);
   const logsDir = path.join(runDir, "logs");
   const buildLog = await fs.readFile(path.join(logsDir, "stage-5-3-daniel-lp-designer.log"), "utf8").catch(() => "");
@@ -371,6 +434,7 @@ async function gatherFacts({ base, runId, runsDir, evidenceDir, stages, events }
   let previewUrl;
   let previewHttpStatus = 0;
   try {
+    if (skipPreview) throw new Error("authentication ended the run");
     const response = await fetch(`${base}/api/runs/${encodeURIComponent(runId)}/preview`);
     if (response.ok) {
       const body = await response.json();
@@ -400,7 +464,7 @@ async function gatherFacts({ base, runId, runsDir, evidenceDir, stages, events }
     previewOpenedLine: (preview?.output ?? "").includes(REQUIRED_HUMAN_LINE) || (await fs.readFile(path.join(logsDir, "stage-5-4-preview.log"), "utf8").catch(() => "")).includes(REQUIRED_HUMAN_LINE),
     stripCount: await countFiles(path.join(runDir, "shots", "strips"), /\.(png|jpe?g|webp)$/i),
     landingCommitSha: build?.landingCommitSha,
-    runCompleted: runIsComplete(stages, events),
+    runCompleted: runIsComplete(stages, events, flow),
   };
 }
 
@@ -417,7 +481,26 @@ async function copyEvidence(facts, outDir) {
   }
 }
 
-export async function main(env = process.env) {
+/** @param {Record<string, string | undefined>} env @param {string[]} argv */
+export async function main(env = process.env, argv = []) {
+  try {
+    return await runDriver(env, argv);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    if (detail === COUNCIL_UNSUPPORTED) console.error(COUNCIL_UNSUPPORTED);
+    const expired = detail.includes("AUTH_EXPIRED") || authExpired({ errors: [detail] });
+    if (env.COUNCIL_ACCEPTANCE_EVIDENCE_DIR) {
+      await fs.mkdir(env.COUNCIL_ACCEPTANCE_EVIDENCE_DIR, { recursive: true });
+      await fs.appendFile(path.join(env.COUNCIL_ACCEPTANCE_EVIDENCE_DIR, "driver.log"), `${new Date().toISOString()} ${detail}\n`, { mode: 0o600 });
+    }
+    console.log(`@@board step=acceptance status=fail code=${expired ? "AUTH_EXPIRED" : "DRIVER_ERROR"}`);
+    console.log(expired ? "ACCEPTANCE: NOT PROVEN (AUTH_EXPIRED)" : "ACCEPTANCE: NOT PROVEN (driver error)");
+    return 1;
+  }
+}
+
+async function runDriver(env, argv) {
+  const { flow, assetType } = parseDriverArgs(argv);
   const base = env.COUNCIL_BASE_URL ?? "http://127.0.0.1:3000";
   const siteUrl = env.COUNCIL_ACCEPTANCE_SITE_URL;
   const runsDir = env.COUNCIL_ACCEPTANCE_RUNS_DIR;
@@ -425,14 +508,18 @@ export async function main(env = process.env) {
   const timeoutMs = Number(env.COUNCIL_ACCEPTANCE_TIMEOUT_MINUTES ?? DEFAULT_TIMEOUT_MINUTES) * 60_000;
   if (!siteUrl || !/^https?:\/\//.test(siteUrl)) throw new Error("COUNCIL_ACCEPTANCE_SITE_URL must be an http(s) URL");
   if (!runsDir || !outDir) throw new Error("COUNCIL_ACCEPTANCE_RUNS_DIR and COUNCIL_ACCEPTANCE_EVIDENCE_DIR are required");
+  await fs.mkdir(outDir, { recursive: true });
+  const expiresAt = env.COUNCIL_ACCEPTANCE_TOKEN_EXPIRES_AT;
+  if (expiresAt !== undefined && parseTokenExpiry(expiresAt) === undefined) throw new Error("Invalid token expiry");
+  if (authExpired({ expiresAt, now: Date.now(), lastProgressAt: 0 })) throw new Error("AUTH_EXPIRED");
   const timeline = [];
   const log = (line) => {
     const stamped = `${new Date().toISOString()} ${line}`;
     timeline.push(stamped);
-    console.log(stamped);
+    appendFileSync(path.join(outDir, "driver.log"), `${stamped}\n`, { mode: 0o600 });
   };
 
-  const config = await waitForServer(base, log);
+  const config = await waitForServer(base, log, expiresAt);
   log(`board up; pipeline default ${config.pipelineDefault}`);
   // A brief a client would write, not a bare URL: the copy critic blocks a
   // call to action with no concrete destination or outcome (run 35763397155
@@ -443,17 +530,22 @@ export async function main(env = process.env) {
     "קריאה לפעולה: טופס השארת פרטים בדף עצמו. אחרי השליחה חוזרים לפונה בטלפון תוך יום עסקים אחד.",
     "אין לציין מחיר בדף.",
   ].join(" ");
+  if (authExpired({ expiresAt, now: Date.now(), lastProgressAt: 0 })) throw new Error("AUTH_EXPIRED");
   const created = await fetch(`${base}/api/runs`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Origin: new URL(base).origin, "X-Campaign-Council-Request": "1" },
     // A lead-form page is a squeeze page. A sales page demands device mockups
     // of a program's modules; with none to show, the design critic approves an
     // empty list and stage 5.2 refuses the run (run 35769045085).
-    body: JSON.stringify({ brief, assetType: "squeeze-page", pipeline: "direct" }),
+    body: JSON.stringify({ brief, assetType, pipeline: flow }),
   });
-  const createdBody = await created.json().catch(() => ({}));
+  const creationText = await created.text();
+  if (authExpired({ errors: [creationText] })) throw new Error(`AUTH_EXPIRED: ${creationText}`);
+  let createdBody;
+  try { createdBody = JSON.parse(creationText); } catch { createdBody = {}; }
   if (created.status !== 202 || !createdBody.id) throw new Error(`run creation failed: ${created.status} ${JSON.stringify(createdBody).slice(0, 300)}`);
   const runId = createdBody.id;
+  console.log("@@board step=acceptance status=running code=RUN_CREATED");
   log(`run ${runId} created (slug ${createdBody.slug})`);
 
   const firstSeenAwaiting = new Map();
@@ -465,124 +557,163 @@ export async function main(env = process.env) {
   const seenStatus = new Map();
   const started = Date.now();
   let lastChangeAt = started;
+  let lastProgressAt = 0;
+  const seenOutput = new Map();
+  const seenProgressEvents = new Set();
+  let synthesisApproved = false;
   /** Set when the reviewer approved a blocked design review after the feedback budget. */
   let designReviewDecision;
   let stages;
   let events = [];
   let failure;
-  for (;;) {
-    events = await readSnapshot(base, runId);
-    stages = latestStages(events) ?? stages;
-    for (const stage of stages ?? []) {
-      for (const task of stage.subTasks ?? []) {
-        const key = `${stage.number}:${task.id}`;
-        if (seenStatus.get(key) !== task.status) {
-          seenStatus.set(key, task.status);
-          lastChangeAt = Date.now();
-          log(`sub-task ${key}: ${task.status}`);
-          // A rewind (5.4 feedback reruns 5.3) brings an approved sub-task
-          // back; its earlier approval must not silence the next one. Run
-          // 35912389730 sat 40 minutes on a rebuilt 5.3 for exactly that.
-          if (forgetsApproval(task.status)) {
-            approvedOnce.delete(key);
-            firstSeenAwaiting.delete(key);
+  try {
+    for (;;) {
+      events = await readSnapshot(base, runId);
+      stages = latestStages(events) ?? stages;
+      const errors = boardErrors(stages, events);
+      if (authExpired({ errors })) {
+        log(`authentication failure: ${errors.join("\n")}`);
+        failure = "AUTH_EXPIRED";
+        break;
+      }
+      for (const event of events) {
+        if (!/-(token|completed)$/.test(event.type)) continue;
+        const fingerprint = JSON.stringify(event);
+        if (!seenProgressEvents.has(fingerprint)) {
+          seenProgressEvents.add(fingerprint);
+          lastProgressAt = Date.now();
+        }
+      }
+      for (const stage of stages ?? []) {
+        for (const task of stage.subTasks ?? []) {
+          const key = `${stage.number}:${task.id}`;
+          if (task.output && seenOutput.get(key) !== task.output) {
+            seenOutput.set(key, task.output);
+            lastProgressAt = Date.now();
+          }
+          if (seenStatus.get(key) !== task.status) {
+            if (["approved", "awaiting-decision"].includes(task.status)) lastProgressAt = Date.now();
+            seenStatus.set(key, task.status);
+            lastChangeAt = Date.now();
+            log(`sub-task ${key}: ${task.status}`);
+            // A rewind (5.4 feedback reruns 5.3) brings an approved sub-task
+            // back; its earlier approval must not silence the next one. Run
+            // 35912389730 sat 40 minutes on a rebuilt 5.3 for exactly that.
+            if (forgetsApproval(task.status)) {
+              approvedOnce.delete(key);
+              firstSeenAwaiting.delete(key);
+            }
           }
         }
       }
-    }
-    let stopped = false;
-    for (const gate of errorActions(stages, feedbackSent)) {
-      const key = `${gate.stage}:${gate.subTaskId}`;
-      if (gate.action === "stop") {
-        failure = gate.reason;
-        stopped = true;
-        break;
-      }
-      const status = await decide(base, runId, gate, "feedback", { feedback: gate.feedback }, log);
-      if (status === 200 || status === 202) {
-        feedbackSent.set(key, (feedbackSent.get(key) ?? 0) + 1);
-        lockRetries.delete(key);
-      } else if (status === 409) {
-        const retries = (lockRetries.get(key) ?? 0) + 1;
-        lockRetries.set(key, retries);
-        const reason = feedbackLockFailure(key, retries);
-        if (reason) {
-          failure = reason;
+      if (authExpired({ expiresAt, now: Date.now(), lastProgressAt })) { failure = "AUTH_EXPIRED"; break; }
+      let stopped = false;
+      for (const gate of errorActions(stages, feedbackSent)) {
+        const key = `${gate.stage}:${gate.subTaskId}`;
+        if (gate.action === "stop") {
+          failure = gate.reason;
           stopped = true;
           break;
         }
-      } else {
-        failure = `feedback on failed ${key} returned ${status}`;
-        stopped = true;
-        break;
-      }
-    }
-    if (stopped) break;
-    if (runIsComplete(stages, events)) {
-      log("run completed");
-      break;
-    }
-    for (const gate of reviewerActions(stages, firstSeenAwaiting, feedbackSent, Date.now())) {
-      const key = `${gate.stage}:${gate.subTaskId}`;
-      if (gate.action === "stop") {
-        failure = gate.reason;
-        break;
-      }
-      if (gate.action === "approve-with-blockers") {
-        if (approvedOnce.has(key)) continue;
-        log(`reviewer decision: approving ${key} with recorded design blockers after ${MAX_FEEDBACK_ROUNDS} feedback rounds`);
-        designReviewDecision = { key, blockers: gate.blockers, rounds: feedbackSent.get(key) ?? 0 };
-        const status = await decide(base, runId, gate, "decide", { action: "approve" }, log);
-        if (status === 200 || status === 202) approvedOnce.add(key);
-        else if (status !== 409) failure = `approval of ${key} failed with ${status}`;
-        continue;
-      }
-      if (gate.action === "feedback") {
         const status = await decide(base, runId, gate, "feedback", { feedback: gate.feedback }, log);
         if (status === 200 || status === 202) {
           feedbackSent.set(key, (feedbackSent.get(key) ?? 0) + 1);
-          firstSeenAwaiting.delete(key);
-        } else if (status !== 409) failure = `feedback on ${key} failed with ${status}`;
-        continue;
-      }
-      if (approvedOnce.has(key)) continue;
-      const status = await decide(base, runId, gate, "decide", { action: "approve" }, log);
-      if (status === 200 || status === 202) approvedOnce.add(key);
-      else if (status === 409 && /Send feedback/i.test(lastResponseBody)) {
-        // The gate refuses approval and asks for feedback (5.4 with a failed
-        // QA receipt). Run 35883190668 retried the approval for two hours;
-        // a reviewer sends the QA report back instead.
-        const task = stages?.find((stage) => stage.number === gate.stage)?.subTasks?.find((candidate) => candidate.id === gate.subTaskId);
-        const feedback = qaFeedbackFromOutput(task?.output) ?? `הלוח סירב לאשר: ${lastResponseBody.slice(0, 500)}. תקן והרץ שוב.`;
-        const sent = feedbackSent.get(key) ?? 0;
-        if (sent >= MAX_FEEDBACK_ROUNDS) {
-          failure = `${key} refused approval after ${sent} feedback rounds: ${lastResponseBody.slice(0, 300)}`;
+          lockRetries.delete(key);
+        } else if (status === 409) {
+          const retries = (lockRetries.get(key) ?? 0) + 1;
+          lockRetries.set(key, retries);
+          const reason = feedbackLockFailure(key, retries);
+          if (reason) {
+            failure = reason;
+            stopped = true;
+            break;
+          }
+        } else {
+          failure = `feedback on failed ${key} returned ${status}`;
+          stopped = true;
           break;
         }
-        const fbStatus = await decide(base, runId, gate, "feedback", { feedback }, log);
-        if (fbStatus === 200 || fbStatus === 202) {
-          feedbackSent.set(key, sent + 1);
+      }
+      if (stopped) break;
+      if (flow === "council" && !synthesisApproved) {
+        const action = synthesisAction(stages, events);
+        if (action === "stop") { failure = "council synthesis is blocked"; break; }
+        if (action === "approve") {
+          const status = await decide(base, runId, { stage: "synthesis", subTaskId: "strategy" }, "decide", { action: "approve" }, log);
+          if (status === 200 || status === 202) synthesisApproved = true;
+          else if (status !== 409) { failure = `synthesis approval failed with ${status}`; break; }
+        }
+      }
+      if (runIsComplete(stages, events, flow)) {
+        log("run completed");
+        break;
+      }
+      for (const gate of reviewerActions(stages, firstSeenAwaiting, feedbackSent, Date.now())) {
+        const key = `${gate.stage}:${gate.subTaskId}`;
+        if (gate.action === "stop") {
+          failure = gate.reason;
+          break;
+        }
+        if (gate.action === "approve-with-blockers") {
+          if (approvedOnce.has(key)) continue;
+          log(`reviewer decision: approving ${key} with recorded design blockers after ${MAX_FEEDBACK_ROUNDS} feedback rounds`);
+          designReviewDecision = { key, blockers: gate.blockers, rounds: feedbackSent.get(key) ?? 0 };
+          const status = await decide(base, runId, gate, "decide", { action: "approve" }, log);
+          if (status === 200 || status === 202) approvedOnce.add(key);
+          else if (status !== 409) failure = `approval of ${key} failed with ${status}`;
+          continue;
+        }
+        if (gate.action === "feedback") {
+          const status = await decide(base, runId, gate, "feedback", { feedback: gate.feedback }, log);
+          if (status === 200 || status === 202) {
+            feedbackSent.set(key, (feedbackSent.get(key) ?? 0) + 1);
+            firstSeenAwaiting.delete(key);
+          } else if (status !== 409) failure = `feedback on ${key} failed with ${status}`;
+          continue;
+        }
+        if (approvedOnce.has(key)) continue;
+        const status = await decide(base, runId, gate, "decide", { action: "approve" }, log);
+        if (status === 200 || status === 202) approvedOnce.add(key);
+        else if (status === 409 && /Send feedback/i.test(lastResponseBody)) {
+          // The gate refuses approval and asks for feedback (5.4 with a failed
+          // QA receipt). Run 35883190668 retried the approval for two hours;
+          // a reviewer sends the QA report back instead.
+          const task = stages?.find((stage) => stage.number === gate.stage)?.subTasks?.find((candidate) => candidate.id === gate.subTaskId);
+          const feedback = qaFeedbackFromOutput(task?.output) ?? `הלוח סירב לאשר: ${lastResponseBody.slice(0, 500)}. תקן והרץ שוב.`;
+          const sent = feedbackSent.get(key) ?? 0;
+          if (sent >= MAX_FEEDBACK_ROUNDS) {
+            failure = `${key} refused approval after ${sent} feedback rounds: ${lastResponseBody.slice(0, 300)}`;
+            break;
+          }
+          const fbStatus = await decide(base, runId, gate, "feedback", { feedback }, log);
+          if (fbStatus === 200 || fbStatus === 202) {
+            feedbackSent.set(key, sent + 1);
+            firstSeenAwaiting.delete(key);
+          } else if (fbStatus !== 409) failure = `feedback on ${key} failed with ${fbStatus}`;
+        } else if (status === 409) {
+          // Express beat us to it, or the gate is momentarily busy; the next snapshot shows which.
           firstSeenAwaiting.delete(key);
-        } else if (fbStatus !== 409) failure = `feedback on ${key} failed with ${fbStatus}`;
-      } else if (status === 409) {
-        // Express beat us to it, or the gate is momentarily busy; the next snapshot shows which.
-        firstSeenAwaiting.delete(key);
-      } else failure = `approval of ${key} failed with ${status}`;
+        } else failure = `approval of ${key} failed with ${status}`;
+      }
+      if (failure) break;
+      if (Date.now() - started > timeoutMs) {
+        failure = `timed out after ${Math.round((Date.now() - started) / 60_000)} minutes`;
+        break;
+      }
+      if (isStalled(lastChangeAt, Date.now())) {
+        failure = `stalled: no sub-task changed state for ${Math.round((Date.now() - lastChangeAt) / 60_000)} minutes`;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
     }
-    if (failure) break;
-    if (Date.now() - started > timeoutMs) {
-      failure = `timed out after ${Math.round((Date.now() - started) / 60_000)} minutes`;
-      break;
-    }
-    if (isStalled(lastChangeAt, Date.now())) {
-      failure = `stalled: no sub-task changed state for ${Math.round((Date.now() - lastChangeAt) / 60_000)} minutes`;
-      break;
-    }
-    await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
-  }
 
-  const facts = await gatherFacts({ base, runId, runsDir, evidenceDir: outDir, stages, events });
-  facts.designReview = designReviewOutcome(stages, designReviewDecision);
+  } catch (error) {
+    if (!String(error).includes("AUTH_EXPIRED") && !authExpired({ errors: [error] })) throw error;
+    log(String(error));
+    failure = "AUTH_EXPIRED";
+  }
+  const facts = await gatherFacts({ base, runId, runsDir, evidenceDir: outDir, stages, events, flow, skipPreview: failure === "AUTH_EXPIRED" });
+  facts.designReview = designReviewOutcome(stages, designReviewDecision, flow);
   const assessment = assessEvidence(facts);
   await copyEvidence(facts, outDir);
   const report = { runId, siteUrl, failure, facts: { ...facts, runDir: undefined }, assessment, timeline };
@@ -598,21 +729,19 @@ export async function main(env = process.env) {
     "",
   ];
   await fs.writeFile(path.join(outDir, "evidence.md"), lines.join("\n"), "utf8");
-  console.log(lines.join("\n"));
+  log(lines.join("\n"));
   if (failure || !assessment.ok) {
-    console.error(`ACCEPTANCE: NOT PROVEN${failure ? ` (${failure})` : ""}`);
+    console.log(`@@board step=acceptance status=fail code=${failure === "AUTH_EXPIRED" ? "AUTH_EXPIRED" : "NOT_PROVEN"}`);
+    console.log(`ACCEPTANCE: NOT PROVEN${failure === "AUTH_EXPIRED" ? " (AUTH_EXPIRED)" : ""}`);
     return 1;
   }
-  const review = facts.designReview?.status;
-  console.log(review && review !== "passed"
-    ? `ACCEPTANCE: every platform item proven; design review ${review} (a reviewer decision, recorded above)`
-    : "ACCEPTANCE: every checklist item proven");
+  console.log("ACCEPTANCE: every checklist item proven");
   return 0;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === new URL(import.meta.url).pathname) {
-  main().then((code) => process.exit(code), (error) => {
-    console.error(`ACCEPTANCE: driver error: ${error instanceof Error ? error.message : String(error)}`);
+  main(process.env, process.argv.slice(2)).then((code) => process.exit(code), () => {
+    console.log("ACCEPTANCE: NOT PROVEN (driver error)");
     process.exit(1);
   });
 }

@@ -54,8 +54,25 @@ process.stdin.on('end', () => {
    if (process.env.SELECT_NAME === '1' && !(process.env.TAKEN || '').split(',').includes(name)) process.exit(2);
    console.log(name + ':x:1001:1001::' + (process.env.ACCOUNT_HOME || '/home/' + name) + ':/bin/bash'); return;
  }
- if (command === '/usr/bin/install') { if (process.env.COPY_FAIL && args.at(-1).includes('.campaign-board-stage-')) process.exit(1); if (args.at(-1).startsWith('/root/')) fs.writeFileSync('root-bytes', bytes); return; }
- if (command === '/usr/bin/sha256sum') { console.log((process.env.BAD_HASH || require('node:crypto').createHash('sha256').update(fs.readFileSync('root-bytes')).digest('hex')) + '  /root/campaign-board-provision.sh'); return; }
+ const isStage = args.some(a => a.includes('.campaign-board-stage-'));
+ if (isStage && command === process.env.STAGE_HANG) { setInterval(() => {}, 1000); return; }
+ const stageFile = target => 'stage-' + require('node:path').basename(target);
+ if (command === '/usr/bin/install') {
+   if (isStage) { if (process.env.COPY_FAIL) process.exit(1); fs.writeFileSync(stageFile(args.at(-1)), Buffer.alloc(0)); }
+   else if (args.at(-1).startsWith('/root/')) fs.writeFileSync('root-bytes', bytes);
+   return;
+ }
+ if (command === '/usr/bin/dd') {
+   if (process.env.DD_FAIL) process.exit(1);
+   const target = args.find(a => a.startsWith('of=')).slice(3);
+   if (!fs.existsSync(stageFile(target))) process.exit(1);
+   fs.writeFileSync(stageFile(target), bytes); return;
+ }
+ if (command === '/usr/bin/sha256sum') {
+   if (isStage && process.env.HASH_FAIL) process.exit(1);
+   const digest = (isStage ? process.env.STAGE_BAD_HASH : process.env.BAD_HASH) || require('node:crypto').createHash('sha256').update(fs.readFileSync(isStage ? stageFile(args.at(-1)) : 'root-bytes')).digest('hex');
+   console.log(digest + '  ' + args.at(-1)); return;
+ }
  if (command === '/usr/bin/mktemp') { console.log(process.env.STAGE_OUTPUT || '/home/board/.campaign-board-stage-Abcd1234'); process.exit(Number(process.env.STAGE_EXIT || 0)); }
  const action = command === '/usr/bin/env' ? args[args.indexOf('/root/campaign-board-provision.sh') + 1] : args.at(-1);
  if (args.includes('-s') && bytes.toString().includes('ANSWERS_RETAINED')) {
@@ -115,6 +132,56 @@ async function calls(f: WindowsFixture): Promise<{ args: string[]; bytes: string
 const rootArgs = ["-d", "Ubuntu-24.04", "-u", "root", "--exec"];
 const userArgs = ["-d", "Ubuntu-24.04", "-u", "board", "--cd", "/home/board", "--exec"];
 for (const shell of powershells.length ? powershells : ["unavailable"]) describe.skipIf(!powershells.length)(`Windows phase bodies (${shell})`, { timeout: 120000 }, () => {
+  it("validates exact user staging hashes, native failures and per-call budgets", async () => {
+    const dir = await directory(), target = "/home/board/.campaign-board-stage-Abcd1234/clone.sh";
+    const bytes = Buffer.from([0, 255, 13, 10, 65]), expected = `${hash(bytes)}  ${target}`;
+    const cases = [
+      ...["", "\n", "\r\n"].map(ending => ({ output: expected + ending, success: true, calls: 3 })),
+      ...[expected.toUpperCase(), expected + "\nextra", expected + "\n\n", expected + "\r", expected.replace("  ", " "), expected.replace("clone.sh", "cloneXsh"), ` ${expected}`]
+        .map(output => ({ output, success: false, calls: 3 })),
+      ...[1, 2, 3].flatMap(at => ["timeout", "code", "exit", "throw"].map(failure => ({ output: expected, at, failure, success: false, calls: at }))),
+      { output: expected, at: 3, failure: "truncated", success: false, calls: 3 },
+    ];
+    const script = `
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 2
+. $env:NATIVE_LIB
+. $env:PHASE_LIB
+$cases = ConvertFrom-Json $env:CASES
+$results = @()
+function Get-PhaseTimeout { param($Milliseconds); $script:budgets++; return ($Milliseconds - $script:budgets) }
+function Invoke-Wsl {
+    param($User, [Alias('Home')]$LinuxHome, $Arguments, [byte[]]$Stdin = @(), $TimeoutMs)
+    Test-NativeArguments $Arguments
+    $script:count++
+    if ($User -cne 'board' -or $LinuxHome -cne '/home/board' -or $TimeoutMs -ne (120000 - $script:count)) { throw 'bad invocation' }
+    if ($script:count -eq 2 -and [Convert]::ToBase64String($Stdin) -cne $env:BYTES) { throw 'bad stdin' }
+    $reply = @{ TimedOut = $false; Code = $null; ExitCode = 0; Stdout = $case.output; StdoutTruncated = $false }
+    if ($case.PSObject.Properties['at'] -and $case.at -eq $script:count) {
+        switch ($case.failure) {
+            'timeout' { $reply.TimedOut = $true }
+            'code' { $reply.Code = 'NATIVE_UNAVAILABLE' }
+            'exit' { $reply.ExitCode = 1 }
+            'truncated' { $reply.StdoutTruncated = $true }
+            'throw' { throw 'NATIVE_ARGUMENT_INVALID' }
+        }
+    }
+    return $reply
+}
+foreach ($case in $cases) {
+    $script:count = 0; $script:budgets = 0
+    $ok = Copy-WslUserBytes -User board -LinuxHome /home/board -Target $env:TARGET -Bytes ([Convert]::FromBase64String($env:BYTES)) -TimeoutMs 120000
+    $results += @{ success = $ok; calls = $script:count; budgets = $script:budgets }
+}
+ConvertTo-Json -InputObject $results -Depth 20 -Compress
+`;
+    const output = await run(shell, ["-NoProfile", "-NonInteractive", "-Command", script], dir, {
+      ...process.env, NATIVE_LIB: path.join(root, "install/windows/lib/native.ps1"), PHASE_LIB: path.join(root, "install/windows/lib/phases.ps1"),
+      CASES: JSON.stringify(cases), TARGET: target, BYTES: bytes.toString("base64"),
+    });
+    expect(output.code, output.stderr).toBe(0);
+    expect(JSON.parse(output.stdout)).toEqual(cases.map(test => ({ success: test.success, calls: test.calls, budgets: test.calls })));
+  });
   it.each(["phase-test.ps1", "board.ps1"])("maps claude-status and the exact detached login invocation through %s", async entry => {
     const f = await windowsFixture(), record = path.join(f.dir, "login-start.json");
     result(await phase(shell, f, ["claude-status"], {}, entry), "CLAUDE_READY", 0);
@@ -122,6 +189,7 @@ for (const shell of powershells.length ? powershells : ["unavailable"]) describe
     const launch = JSON.parse((await fs.readFile(record, "utf8")).replace(/^\uFEFF/, ""));
     expect(launch.File).toBe(process.execPath);
     expect(launch.Arguments).toEqual(["fake.cjs", "-d", "Ubuntu-24.04", "-u", "board", "--cd", "/home/board", "--exec", "/usr/bin/bash", "--norc", "-p", "/home/board/campaign-board/install/wsl/login-window.sh"]);
+    expect(launch.CommandLine).toBe(launch.Arguments.join(' '));
     expect(launch.Environment).toEqual({ WSL_UTF8: "1", WSLENV: "" });
   });
   it.skipIf(process.platform !== "win32")("launches one visible system WSL console in production and restores the environment", async () => {
@@ -152,7 +220,7 @@ $result = Invoke-PhaseClaudeLogin
     const record = JSON.parse(value.stdout);
     expect(record.Result.Code).toBe("CLAUDE_LOGIN_WINDOW"); expect(record.Starts).toHaveLength(1);
     expect(record.Starts[0]).toEqual({ File: path.join(record.SystemDirectory, "wsl.exe"),
-      Arguments: ['-d', 'Ubuntu-24.04', '-u', 'board', '--cd', '/home/board', '--exec', '/usr/bin/bash', '--norc', '-p', '/home/board/campaign-board/install/wsl/login-window.sh'].map(arg => `"${arg}"`).join(' '), Utf8: '1', WslEnv: '' });
+      Arguments: ['-d', 'Ubuntu-24.04', '-u', 'board', '--cd', '/home/board', '--exec', '/usr/bin/bash', '--norc', '-p', '/home/board/campaign-board/install/wsl/login-window.sh'].join(' '), Utf8: '1', WslEnv: '' });
     expect(record.Utf8).toBe('previous'); expect(record.WslEnv).toBe('previous-env');
   });
   it.each([["CLAUDE_READY", 0], ["CLAUDE_TIER_UNKNOWN", 0], ["CLAUDE_TIER", 20], ["CLAUDE_CLI_MISSING", 10], ["STEP_BUSY", 10]])("does not open a login window for %s", async (code, exit) => {
@@ -283,7 +351,11 @@ Invoke-PhaseLoginWait | ConvertTo-Json -Depth 20 -Compress
     result(await phase(shell, f, ["provision"], { USER_RESULT: userResult }), accepted ? "WSLCONF_UPDATED" : "PROTOCOL_ERROR", accepted ? 0 : 20);
     expect((await calls(f)).some(r => r.args.includes("wslconf"))).toBe(accepted);
   });
-  it.each([{ STAGE_EXIT: "1" }, { COPY_FAIL: "1" }])("reports staging failures separately: %j", async extra => {
+  it.each([
+    { STAGE_EXIT: "1" }, { COPY_FAIL: "1" }, { DD_FAIL: "1" },
+    { HASH_FAIL: "1" }, { STAGE_BAD_HASH: "0".repeat(64) },
+    ...["/usr/bin/install", "/usr/bin/dd", "/usr/bin/sha256sum"].map(command => ({ STAGE_HANG: command, CAMPAIGN_BOARD_PHASE_TIMEOUT_MS: "1000" })),
+  ])("reports staging failures separately: %j", async extra => {
     const f = await windowsFixture(); result(await phase(shell, f, ["clone"], extra), "CLONE_STAGE_FAILED", 20);
     expect((await calls(f)).some(r => r.args.includes("/usr/bin/bash") && r.args.some(a => a.endsWith("/clone.sh")))).toBe(false);
   });
@@ -374,9 +446,16 @@ Invoke-PhaseLoginWait | ConvertTo-Json -Depth 20 -Compress
     expect(records[0].args).toEqual([...rootArgs, "/usr/bin/getent", "passwd", "board"]);
     expect(records[1].args).toEqual([...userArgs, "/usr/bin/mktemp", "-d", "/home/board/.campaign-board-stage-XXXXXXXX"]);
     for (const [i, name] of ["clone.sh", "MANIFEST.sha256"].entries()) {
-      expect(records[i + 2].args).toEqual([...userArgs, "/usr/bin/install", "-m", "0600", "/dev/stdin", `/home/board/.campaign-board-stage-Abcd1234/${name}`]);
-      expect(Buffer.from(records[i + 2].bytes, "base64")).toEqual(await fs.readFile(path.join(f.release, name === "clone.sh" ? "install/wsl/clone.sh" : name)));
+      const target = `/home/board/.campaign-board-stage-Abcd1234/${name}`;
+      const [create, fill, verify] = records.slice(2 + i * 3, 5 + i * 3);
+      expect(create.args).toEqual([...userArgs, "/usr/bin/install", "-m", "0600", "/dev/null", target]);
+      expect(fill.args).toEqual([...userArgs, "/usr/bin/dd", `of=${target}`, "conv=notrunc,nocreat", "status=none"]);
+      expect(verify.args).toEqual([...userArgs, "/usr/bin/sha256sum", target]);
+      expect(create.bytes).toBe(""); expect(verify.bytes).toBe("");
+      expect(Buffer.from(fill.bytes, "base64")).toEqual(await fs.readFile(path.join(f.release, name === "clone.sh" ? "install/wsl/clone.sh" : name)));
     }
+    expect(records).toHaveLength(9);
+    for (const record of records) for (const token of record.args) expect(token).toMatch(/^[A-Za-z0-9._:/=@+,-]+$/);
     expect(records.at(-1)?.args).toEqual([...userArgs, "/usr/bin/bash", "--norc", "/home/board/.campaign-board-stage-Abcd1234/clone.sh", "example/board", y, commit]);
   });
   it.each(["node", "python", "claude-install", "deps", "browser", "configure", "doctor"])("runs %s using the resolved home", async step => {
@@ -759,6 +838,13 @@ it.skipIf(!bash || !python || process.getuid?.() !== 0)("refuses the actual root
     { ...process.env, CAMPAIGN_BOARD_TEST: "1", CAMPAIGN_BOARD_PYTHON: python }), "RUN_AS_ROOT", 20);
 });
 describe("phase static contracts", () => {
+  it("login-wait probes at least once before it can report a timeout", async () => {
+    const source = await fs.readFile("install/windows/lib/phases.ps1", "utf8");
+    const body = source.slice(source.indexOf("function Invoke-PhaseLoginWait"), source.indexOf("function Get-PhaseShortcutProfile"));
+    expect(body).toMatch(/\bdo \{\s*(?:#.*\s*)*\$result = Invoke-PhaseLinuxStep 'claude-status' \$Name/);
+    expect(body).toMatch(/\} while \(\$clock\.ElapsedMilliseconds -lt \$deadline\)\s*return \(New-PhaseResult 'need-user' 'CLAUDE_LOGIN_TIMEOUT'\)/);
+    expect(body).not.toMatch(/\n\s*while \(/);
+  });
   it("keeps owner waits separate from ordinary timeout guidance", async () => {
     const messages = JSON.parse(await fs.readFile("install/messages-he.json", "utf8"));
     expect(messages.ROOT_WAIT).toBe("המחשב עסוק בשלב הקודם. צריך להמתין ואז להדביק שוב את המשפט.");

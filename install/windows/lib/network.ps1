@@ -396,8 +396,7 @@ function Invoke-PhaseNetProbe {
         $stage = $mkdir.Stdout.TrimEnd([char[]]"`r`n")
         foreach ($file in @('net-probe.sh', 'endpoints.txt')) {
             $relative = if ($file -ceq 'net-probe.sh') { 'install/wsl/net-probe.sh' } else { 'install/endpoints.txt' }
-            $copy = Invoke-Wsl -User $account.Name -Home $resolved.Home -Arguments @('/usr/bin/install', '-m', '0600', '/dev/stdin', "$stage/$file") -Stdin $release.Files[$relative].Bytes -TimeoutMs (Get-PhaseTimeout 120000)
-            if ($copy.TimedOut -or $copy.Code -or $copy.ExitCode -ne 0) { return (New-PhaseResult 'fail' 'CLONE_STAGE_FAILED') }
+            if (!(Copy-WslUserBytes -User $account.Name -LinuxHome $resolved.Home -Target "$stage/$file" -Bytes $release.Files[$relative].Bytes -TimeoutMs 120000)) { return (New-PhaseResult 'fail' 'CLONE_STAGE_FAILED') }
         }
         $native = Invoke-Wsl -User $account.Name -Home $resolved.Home -Arguments @('/usr/bin/bash', '--norc', "$stage/net-probe.sh") -TimeoutMs (Get-PhaseTimeout (30000 + 20000 * $hostsList.Count))
         if ($native.TimedOut) { return (New-PhaseResult 'fail' 'STEP_TIMEOUT') }

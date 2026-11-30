@@ -1013,6 +1013,16 @@ worker-context operations. These checks have not been performed by the automated
 
 ## Windows phase bodies
 
+`Invoke-Native` and `Start-WslWindow` use `ConvertTo-WindowsArgument`, which
+passes non-empty tokens matching `[A-Za-z0-9._:/=@+,-]+` unchanged. Safe tokens
+must never be quoted because wsl.exe's option parser keeps quote characters;
+public beta evidence run `46438256216` passed quoted `--install` options and
+received exit -1 with "no installed distributions" instead of installing Ubuntu;
+confirmation run `46444174507` showed unquoted `--status` exit 0, quoted
+`"--status"` exit 4294967295, and the old launcher's `--status` exit -1.
+Empty or unsafe arguments, including executable paths with spaces, retain the
+existing CommandLineToArgvW/CRT quoting rules.
+
 `install/windows/lib/phases.ps1` contains foreground building blocks that the
 Windows background worker (see "Windows background worker") sequences. Dot-source `lib/native.ps1` and `lib/entry.ps1` first. The bodies
 return exactly one object with `Status` (`ok`, `skip`, `fail`, or `need-user`),
@@ -1099,10 +1109,18 @@ phase and clone.sh strip one trailing slash before building the stage prefix
 and refuse `/` itself as `HOME_INVALID`. As the user it
 creates a fresh private stage with `/usr/bin/mktemp -d
 <home>/.campaign-board-stage-XXXXXXXX`. The returned single line must be exactly
-that home prefix followed by eight ASCII alphanumeric characters. It streams
-clone.sh and MANIFEST.sha256 through `/usr/bin/install -m 0600 /dev/stdin
-<stage>/<file>`. Staging failures return `CLONE_STAGE_FAILED`; staging and
-home lookup have two-minute bounds. User calls have `--cd <home>`. Launch is
+that home prefix followed by eight ASCII alphanumeric characters. For each of
+clone.sh and MANIFEST.sha256, the shared `Copy-WslUserBytes` helper creates an
+empty target with `/usr/bin/install -m 0600 /dev/null <stage>/<file>`, fills it
+from inherited fd 0 with `/usr/bin/dd of=<stage>/<file> conv=notrunc,nocreat
+status=none` and the verified bytes on stdin, then checks
+`/usr/bin/sha256sum <stage>/<file>`. The output must equal the lowercase SHA-256
+of those bytes, two spaces and the target path, with only an optional trailing
+LF or CRLF. Run 46452916800 showed that WSL's stdin relay pipe is root-owned mode
+0600, so an ordinary user cannot reopen /dev/stdin but can read fd 0.
+Any native Code, nonzero exit, timeout, truncated read-back, hash mismatch or
+error thrown inside the helper returns `CLONE_STAGE_FAILED`; each staging call
+and home lookup retains its two-minute bound through `Get-PhaseTimeout`. User calls have `--cd <home>`. Launch is
 `/usr/bin/bash --norc <stage>/clone.sh <owner/repo> <Y-sha> <X-sha>`.
 X comes from the authenticated manifest header. The outer call is bounded to
 15 minutes, allowing a combined 540-second network budget plus checkout and
@@ -1769,8 +1787,8 @@ owner verification (2 x 300000 + 120000) and home resolution (120000).
 | distro-install, distro-version | 1200000 | 1500000 |
 | ca | Windows TLS observation 15000 + root install/readback 600000 + import 300000 | 1215000 |
 | provision | selection 3000000 + root install/readback 600000 + packages 1800000 + 11 user actions 3300000 + wslconf 300000 | 9300000 |
-| clone | selection 3000000 + owner 720000 + home 120000 + mktemp 120000 + two copies 240000 + clone 900000 | 5400000 |
-| net-probe | selection 3000000 + owner 720000 + home 120000 + mktemp 120000 + two copies 240000 + probe 290000 + cleanup 30000 | 4820000 |
+| clone | selection 3000000 + owner 720000 + home 120000 + mktemp 120000 + two staged files 720000 (three calls each) + clone 900000 | 5880000 |
+| net-probe | selection 3000000 + owner 720000 + home 120000 + mktemp 120000 + two staged files 720000 (three calls each) + probe 290000 + cleanup 30000 | 5300000 |
 | node, python | selection 3000000 + owner 720000 + home 120000 + step 900000 | 5040000 |
 | claude-install | selection 3000000 + owner 720000 + home 120000 + step 1200000 | 5340000 |
 | deps, browser | selection 3000000 + owner 720000 + home 120000 + step 1800000 | 5940000 |
@@ -2147,9 +2165,18 @@ Get-NetworkHosts accepts only lowercase names with the same grammar as the
 worker record reader: `[a-z0-9]+(?:[.-][a-z0-9]+)*`. Uppercase or malformed
 endpoints fail before producing an unreadable result record.
 As that user, it makes a private mktemp directory under the resolved home,
-stages the two files with `/usr/bin/install -m 0600 /dev/stdin <stage>/<file>`,
-then runs `/usr/bin/bash --norc <stage>/net-probe.sh`. The directory is removed
-after completion or failure. The script refuses root, independently resolves
+stages each file through the shared `Copy-WslUserBytes` helper: create the
+empty target with `/usr/bin/install -m 0600 /dev/null <stage>/<file>`, fill it
+from inherited fd 0 with `/usr/bin/dd of=<stage>/<file> conv=notrunc,nocreat
+status=none` and the verified bytes on stdin, then verify
+`/usr/bin/sha256sum <stage>/<file>`. The output must equal the lowercase SHA-256
+of those bytes, two spaces and the target path, with only an optional trailing
+LF or CRLF. Run 46452916800 showed that WSL's stdin relay pipe is root-owned mode
+0600, so an ordinary user cannot reopen /dev/stdin but can read fd 0.
+Any native Code, nonzero exit, timeout, truncated read-back, hash mismatch or
+error thrown inside the helper returns `CLONE_STAGE_FAILED`; each call retains its two-minute bound through
+`Get-PhaseTimeout`. It then runs `/usr/bin/bash --norc <stage>/net-probe.sh`.
+The directory is removed after completion or failure. The script refuses root, independently resolves
 home using getent and never reads the inherited HOME. It exports SSL_CERT_FILE,
 CURL_CA_BUNDLE, REQUESTS_CA_BUNDLE and NODE_EXTRA_CA_CERTS, all pointing to
 `/etc/ssl/certs/ca-certificates.crt`. Each Windows/both host is tested with:
@@ -2205,7 +2232,8 @@ and validates the home, and runs the status body once. Only
 `need-user/CLAUDE_LOGIN` opens a window; every other result returns immediately.
 `Start-WslWindow` in `native.ps1` validates the launch arguments and starts
 one visible console without waiting, using `wsl.exe` from
-`[Environment]::SystemDirectory` and `ConvertTo-WindowsArgument` quoting:
+`[Environment]::SystemDirectory` and `ConvertTo-WindowsArgument`. Safe tokens
+are passed unquoted because wsl.exe keeps quotes on option tokens:
 
 ```text
 wsl.exe -d Ubuntu-24.04 -u <name> --cd <home> --exec /usr/bin/bash --norc -p <home>/campaign-board/install/wsl/login-window.sh
@@ -2246,7 +2274,8 @@ immediately. The remaining deadline bounds nested owner, home and status
 native calls as well as sleeps. Native timeout cleanup may take additional
 time. A successful result (ExitCode 0) is returned even when it arrives after
 the deadline. For every other late result, expiry returns
-`need-user/CLAUDE_LOGIN_TIMEOUT` (10).
+`need-user/CLAUDE_LOGIN_TIMEOUT` (10). At least one status probe always runs
+before a timeout is reported, even when a slow start used up the deadline.
 
 Only with `CAMPAIGN_BOARD_TEST=1`, strict positive decimal overrides
 `CAMPAIGN_BOARD_LOGIN_INTERVAL_MS` and `CAMPAIGN_BOARD_LOGIN_DEADLINE_MS`
@@ -2276,8 +2305,8 @@ The C# helper compiles once per process and releases its COM objects after
 `IPersistFile.Save` or `Load`. Commands must fit the installer's 1024-character
 `INFOTIPSIZE` argument buffer, including the terminating NUL; longer commands
 return `fail ENTRY_STATE` before publication instead of being truncated. Its target is
-`[Environment]::SystemDirectory\wsl.exe`; its arguments are individually quoted
-with `ConvertTo-WindowsArgument`:
+`[Environment]::SystemDirectory\wsl.exe`; `ConvertTo-WindowsArgument` passes
+safe tokens unquoted because wsl.exe keeps quotes on option tokens:
 
 ```
 -d Ubuntu-24.04 -u <name> --cd <home> --exec /usr/bin/bash --norc -p <home>/campaign-board/install/wsl/launch.sh
@@ -2301,7 +2330,9 @@ icons stay untouched and the shortcut uses wsl.exe's icon.
 `IconPath`, and `IconSha256`. An existing shortcut belongs to us only when its
 recorded path and hash match and it is not a reparse point. If the desired
 command or icon changed, a temporary shortcut replaces that owned file after
-an ownership recheck. Foreign or buyer-edited files return
+an ownership recheck. This refreshes shortcuts from earlier builds whose
+recorded Arguments quoted every token, and records the new arguments and hash.
+Foreign or buyer-edited files return
 `need-user SHORTCUT_EXISTS` untouched. Shortcut and icon hashes are computed
 from their temporary files before publication. A failure to write the ownership
 record returns `fail ENTRY_STATE`. It removes a newly published shortcut or
@@ -2399,8 +2430,8 @@ release ZIP URL, RELEASE_ZIP_SHA256 with that ZIP's digest and RELEASE_COMMIT
 with archive commit X in lowercase 40-hex. Each placeholder occurs once in the guide.
 Bootstrap rejects both __ and RELEASE_ placeholders as BOOT_UNCONFIGURED and
 requires lowercase BoardCommit, matching source validation.
-FOLLOWUP: the release-tool package must implement and test these three header
-substitutions, always writing lowercase commits; that tool is not shipped yet.
+scripts/release-windows.mjs fills these three pins, always writing lowercase
+commits (see "Windows release tool").
 Never replace a pin after a download mismatch. The guide derives source owner/repo
 from the pinned ZIP URL and uses the header commit X for source; it never
 substitutes a branch, latest commit or private repository. The release guide
@@ -2439,3 +2470,161 @@ On need-user follow the returned Hebrew line; on failure stop for support.
 Windows has no support bundle yet: send the last Hebrew and machine lines.
 worker-clean is a consented support-only cleanup command. Uninstall is not
 available yet on Windows; ask support. Update is not available yet on Windows.
+
+## Windows release tool
+
+X is a commit in the public client repository containing the approved packaged
+client snapshot. It is not a private source commit. The release ZIP is built
+from X's own Git objects, honoring committed export-ignore attributes, checking
+archive names, mode bits and every exported byte against Git blobs, and running
+the existing privacy scanner on every packaged file. Release Git commands discard
+inherited GIT_* variables, disable system/global configuration and attributes,
+filesystem hooks, reference-transaction hooks, fsmonitor, the untracked cache,
+replacement objects, grafts, lazy fetching, commit signing and signature display.
+Repository configuration (including include/includeIf files) defining any hook,
+extensions.partialClone or a true remote.*.promisor is refused before object reads;
+non-empty Git info/grafts is also refused. Hook inspection excludes only the tool's
+own command-line hook-disable override and repeats before each Git write.
+ZIP building also refuses non-empty Git info/attributes and evaluates committed
+export-ignore paths from the repository root. Parents are read from raw commit
+headers. Release preparation uses no working-tree
+Git operations, archive filters or index writes. Its stored entries and fixed
+timestamps make the same X produce identical ZIP bytes across macOS, Ubuntu
+and Windows. The first
+line of MANIFEST.sha256 is `# commit X` with X expanded to its full lowercase SHA.
+
+From the client checkout whose HEAD is X, run
+`node scripts/release-windows.mjs prepare --repo <owner>/<repo> --tag win-vN.N.N`.
+The repository argument names the public release repository used for both the
+ZIP URL and the installer's clone. The Windows guide must be present with each
+RELEASE_ placeholder exactly once. The tool writes
+`dist/release/<tag>/board.zip` and `board.zip.sha256`, fills only the three guide
+pins, validates the embedded bootstrap, and creates Y with parent X. Y changes
+only INSTALL-WITH-CLAUDE-WINDOWS.md, preserving its 100644 mode. The tool creates
+ref `release/<tag>` at Y and refuses an existing ref. HEAD, the index and source
+files stay untouched, including any local changes. Existing different output
+files are refused. It prints X, Y, TAG, URL, ZIP, ZIP_SHA256 and REF as machine
+lines, with REF equal to `release/<tag>`. It never tags,
+pushes or accesses the network. On branches without the Windows guide, prepare
+and check fail clearly instead of synthesizing buyer instructions.
+
+`node scripts/release-windows.mjs check [Y] [--zip <file>]` defaults to HEAD.
+It verifies the single parent X, exactly one raw tree diff record for the guide
+with unchanged 100644 mode, exact substitutions and both X and Y bootstraps,
+then rebuilds from X without checking it out and compares the SHA-256. The
+optional ZIP must match too. Temporary files are always removed. Successful
+output includes RELEASE_CHECK=ok, X, Y, TAG and ZIP_SHA256. Usage errors exit 2;
+validation failures exit 1 with a named reason on stderr.
+
+The windows-release-check workflow runs only on manual dispatch (private
+repository rule), with read-only contents permission. It is dispatched on the
+public beta branch release/<tag> whose head is Y. Its Ubuntu job checks
+GITHUB_SHA and records X, Y and ZIP_SHA256 in the summary. The dispatch ref
+must equal `release/` plus the printed TAG, else the job fails. These values
+are read from the environment. No push triggers it.
+The workflow file must exist on the beta repository's default branch with
+Actions enabled (GitHub offers manual dispatch only then). Dispatch only on
+release/<tag>:
+any failed or cancelled windows-release-check run on Y blocks the verifier
+for that Y for good, so a new Y and a new win-vN.N.N tag are needed
+(lane tags are immutable). The MacBook verifier needs direct HTTPS access to
+api.github.com (it clears proxy variables).
+In ceremony step 2, make X and Y available on the public beta release branch
+so that this job can confirm Y without sign-in. The beta repository can differ
+from the release repository in the guide URL; the download verifier takes its
+name explicitly.
+
+Ceremony order (plan v6 section 7.1), after both reviewers approve the recorded
+commit, the credential-rights proof passes and the deploy keys are checked:
+
+1. Push Y and the immutable Windows lane tag using Touch ID on the owner's
+   MacBook. The release tool itself does not perform this step.
+2. Push X and Y to the public beta branch release/<tag>.
+3. On the public beta repository, start windows-release-check by manual dispatch
+   on branch release/<tag> (its head is Y) and wait until it succeeds.
+4. The owner signs in to the release-owner account in Safari, creates a draft
+   release, and uploads board.zip.
+5. The owner downloads that same ZIP from the draft page in Safari into
+   ~/Downloads. Safari's Open safe files after downloading must be off.
+6. Run `scripts/release-verify-download.sh <client checkout> <Y> <X> <ci owner/repo>`
+   on the MacBook. Y and X must be full lowercase 40-character commit hashes.
+   X is the approved snapshot commit recorded by the coordinator. The verifier
+   requires Y's embedded X and sole parent to equal that argument, and exactly
+   one raw tree diff record changing the guide with unchanged 100644 mode.
+   It requires a regular, non-symlink ~/Downloads/board.zip and rejects any
+   other ~/Downloads/board* entry or a ~/Downloads/campaign-council entry,
+   whether a file or folder. It queries the unauthenticated public check-runs
+   API with `check_name=windows-release-check&filter=all&per_page=100`.
+   At least one run is required; every returned run must be for Y, from the
+   github-actions app, completed and successful. Pending, failed, cancelled,
+   other-app or incomplete paginated results fail with the generic verdict.
+   It then compares the downloaded file's SHA-256 and prints exactly one Hebrew
+   verdict. Only CAMPAIGN_BOARD_TEST=1 enables CAMPAIGN_BOARD_RELEASE_DOWNLOADS,
+   CAMPAIGN_BOARD_RELEASE_API_FILE and CAMPAIGN_BOARD_RELEASE_API_RECORD fixture
+   hooks; ordinary runs use ~/Downloads and the public API.
+7. Only after the successful Hebrew line and the owner's explicit yes does the
+   owner press Publish release in Safari. On mismatch, do not publish and
+   delete the draft. Sign out of Safari when the ceremony is complete.
+
+The verifier checks the downloaded copy; it cannot download a private draft
+asset. No release-owner token is used or stored by these tools. Rehearse the
+Safari download and missing-file handling before the live ceremony.
+
+## Windows installation phases on CI (Job A)
+
+The dispatch-only `windows-install.yml` runs only on a public repository, on
+`windows-2025`. `scripts/ci-windows-install.mjs` refuses other platforms and
+non-GitHub-hosted execution. Preflight requires Ubuntu-24.04 to be absent;
+an existing registration stops the job with `CI_DISTRO_PREEXISTING`, and an
+unknown registration state stops it with `CI_PREFLIGHT_FAILED`. After
+successful enable-wsl, the driver verifies registration and records ownership
+in `RUNNER_TEMP/job-a/distro-registered` for cleanup.
+
+The driver builds the release ZIP at `GITHUB_SHA` and runs the real bootstrap
+through a local fake-curl copy. Before enable-wsl, it runs production
+`board.ps1 network` without TEST and requires `ok/NET_CLEAN`. After `distro`,
+it runs `phase-test.ps1 ca` and requires `skip/NET_CLEAN`, before provisioning
+or any Linux downloads. Job A assumes a clean network and does not exercise a
+filtered network. It then exercises the foreground Windows entry and
+phase-test bodies with PowerShell 5.1: real WSL and Ubuntu provisioning,
+public source clone, Linux tools including the official Claude installer,
+configuration, doctor and the real Desktop shortcut. The wsl.conf fixture is
+appended to the distro's shipped file, retaining its boot/systemd settings;
+the check compares original bytes plus fixture plus the board's user lines.
+Shortcut uses production `board.ps1 shortcut <name>`, without TEST.
+Part 1 proves the launch path up to the doctor gate. Part 2 adds a stand-in
+login so the page is fetched from Windows. Every product result is checked
+against the protocol and recorded in the job summary. Raw logs stay on the
+disposable runner and are not uploaded. The first red step prints a filtered
+tail of up to 40 lines per captured file belonging to that step; a step with
+no process prints no previous step's files. Launcher output stays private.
+On a failed WSL install, Job A prints the recorded exit code, features and filtered output, and runs evidence probes: `--status` unquoted and quoted, the product's own launcher calling `--status`, the online list, a `--web-download` attempt and the list; the product's elevated command is unchanged.
+On `fail/CLONE_STAGE_FAILED` from net-probe or clone, Job A uses the product launcher with the saved Linux name and validated getent home to collect two mktemp runs, a stdin install and cleanup, prints bounded JSON-escaped output with Linux identity substitution and runner-home redaction, and records each probe as diagnostic only while keeping the job red.
+
+This does not prove the real release download (windows-release-check and beta
+testers cover that), a buyer's UAC prompt, Windows 11 compatibility, Claude
+login, or the background worker. Nothing in Job A reads
+`CAMPAIGN_BOARD_CI_RUNNER`: check-windows is not run, and doctor's resource
+checks run unsoftened inside WSL. Only bootstrap gets the fake-curl hooks;
+phase-test gets only the TEST gate, and every product call keeps CI_RUNNER.
+The driver sets WSL_UTF8 and WSLENV only on its own raw wsl.exe calls, never
+on product calls or the shortcut launch. No login credential is supplied:
+claude-status must return `need-user/CLAUDE_LOGIN`. Doctor must append exactly
+one new doctor.log line after the run's baseline and report the existing
+`fail/DOCTOR_FAIL` result with only the missing OAuth check failing; stale,
+replaced or multiple new reports and other failures are red. Configure has
+a 34-minute outer bound, including the two-minute answers receive and the
+30-minute step plus margin.
+
+The runner uses the exact shortcut command in a background process instead
+of first-start's visible independent console. Part 1 requires the launcher
+to exit within five minutes at the doctor gate, with a six-minute outer
+capture bound, the exact release catalog message and no answer on ports
+4310..4319. Every launch-gate outcome emits the safe numeric evidence line
+`@@ci launch-gate exit=<int> doctor-text=<0|1> port-answered=<0|1>`; exit is -1
+when no integer exit code was captured, and flags record positive observations.
+Any other launch outcome is red; launcher stdout stays in a private file.
+`RESTART_REQUIRED` is also a red installation finding because this runner
+cannot restart. Cleanup terminates only Ubuntu registered by this job, as
+recorded in the job folder, and never unregisters it. The driver switches to
+`board.ps1 start/wait` when the Windows worker merges.

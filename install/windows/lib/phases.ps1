@@ -176,6 +176,7 @@ function Install-PhaseRootScript {
     catch { return (Get-PhaseReleaseFailure $_ 'ROOT_SCRIPT_MISMATCH') }
     try {
         $payload = $release.Files['install/wsl/root-provision.sh']
+        # Root can reopen WSL's root-owned 0600 stdin relay pipe; ordinary users must read fd 0 directly.
         $installed = Invoke-Wsl -User root -Arguments @('/usr/bin/install', '-m', '0700', '-o', 'root', '-g', 'root', '/dev/stdin', '/root/campaign-board-provision.sh') -Stdin $payload.Bytes -TimeoutMs (Get-PhaseTimeout 300000)
         if ($installed.TimedOut) { return (New-PhaseResult 'fail' 'PROVISION_TIMEOUT') }
         if ($installed.Code -or $installed.ExitCode -ne 0) { return (New-PhaseResult 'fail' 'ROOT_SCRIPT_MISMATCH') }
@@ -265,6 +266,23 @@ function Save-PhaseSource {
     } catch { return (New-PhaseResult 'fail' 'ENTRY_STATE') }
 }
 
+function Copy-WslUserBytes {
+    param([string]$User, [string]$LinuxHome, [string]$Target, [byte[]]$Bytes, [int]$TimeoutMs = 120000)
+    try {
+        $created = Invoke-Wsl -User $User -Home $LinuxHome -Arguments @('/usr/bin/install', '-m', '0600', '/dev/null', $Target) -TimeoutMs (Get-PhaseTimeout $TimeoutMs)
+        if ($created.TimedOut -or $created.Code -or $created.ExitCode -ne 0) { return $false }
+        # dd reads inherited fd 0 without reopening the root-owned WSL relay pipe.
+        $filled = Invoke-Wsl -User $User -Home $LinuxHome -Arguments @('/usr/bin/dd', "of=$Target", 'conv=notrunc,nocreat', 'status=none') -Stdin $Bytes -TimeoutMs (Get-PhaseTimeout $TimeoutMs)
+        if ($filled.TimedOut -or $filled.Code -or $filled.ExitCode -ne 0) { return $false }
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { $hash = [BitConverter]::ToString($sha.ComputeHash($Bytes)).Replace('-', '').ToLowerInvariant() }
+        finally { $sha.Dispose() }
+        $readback = Invoke-Wsl -User $User -Home $LinuxHome -Arguments @('/usr/bin/sha256sum', $Target) -TimeoutMs (Get-PhaseTimeout $TimeoutMs)
+        if ($readback.TimedOut -or $readback.Code -or $readback.StdoutTruncated -or $readback.ExitCode -ne 0) { return $false }
+        return ($readback.Stdout -cmatch ('\A' + [regex]::Escape("$hash  $Target") + '(?:\r?\n)?\z'))
+    } catch { return $false }
+}
+
 function Invoke-PhaseClone {
     param([string]$Name = '')
     try { $source = Read-EntryJson (Join-Path (Get-EntryRoot) 'source.json') }
@@ -289,8 +307,7 @@ function Invoke-PhaseClone {
         $stage = $mkdir.Stdout.TrimEnd([char[]]"`r`n")
         foreach ($file in @('clone.sh', 'MANIFEST.sha256')) {
             $bytes = if ($file -ceq 'clone.sh') { $release.Files['install/wsl/clone.sh'].Bytes } else { $release.Manifest }
-            $copy = Invoke-Wsl -User $account.Name -Home $resolved.Home -Arguments @('/usr/bin/install', '-m', '0600', '/dev/stdin', "$stage/$file") -Stdin $bytes -TimeoutMs (Get-PhaseTimeout 120000)
-            if ($copy.TimedOut -or $copy.Code -or $copy.ExitCode -ne 0) { return (New-PhaseResult 'fail' 'CLONE_STAGE_FAILED') }
+            if (!(Copy-WslUserBytes -User $account.Name -LinuxHome $resolved.Home -Target "$stage/$file" -Bytes $bytes -TimeoutMs 120000)) { return (New-PhaseResult 'fail' 'CLONE_STAGE_FAILED') }
         }
         $native = Invoke-Wsl -User $account.Name -Home $resolved.Home -Arguments @('/usr/bin/bash', '--norc', "$stage/clone.sh", $source.repository, $source.commit, $release.Commit) -TimeoutMs (Get-PhaseTimeout 900000)
         return (Convert-PhaseResult $native 'clone')
@@ -457,7 +474,9 @@ function Invoke-PhaseLoginWait {
     }
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $phaseLoginBudget = @{ Clock = $clock; Deadline = $deadline }
-    while ($clock.ElapsedMilliseconds -lt $deadline) {
+    # At least one probe always runs, so a slow start can never report a
+    # timeout without asking whether the login already completed.
+    do {
         $result = Invoke-PhaseLinuxStep 'claude-status' $Name
         if ($result.ExitCode -eq 0) { return $result }
         if ($clock.ElapsedMilliseconds -ge $deadline) { break }
@@ -465,7 +484,7 @@ function Invoke-PhaseLoginWait {
         $remaining = $deadline - $clock.ElapsedMilliseconds
         if ($remaining -le 0) { break }
         Start-Sleep -Milliseconds ([int][Math]::Min($interval, $remaining))
-    }
+    } while ($clock.ElapsedMilliseconds -lt $deadline)
     return (New-PhaseResult 'need-user' 'CLAUDE_LOGIN_TIMEOUT')
 }
 
@@ -569,9 +588,9 @@ public static class BoardInstallShellLinkV1 {
             link.GetWorkingDirectory(directory, directory.Capacity);
             link.GetIconLocation(icon, icon.Capacity, out iconIndex);
             return new ShortcutData {
-                TargetPath = target.ToString(), Arguments = arguments.ToString(),
+                TargetPath = Environment.ExpandEnvironmentVariables(target.ToString()), Arguments = arguments.ToString(),
                 WorkingDirectory = directory.ToString(),
-                IconLocation = icon.ToString() + "," + iconIndex.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                IconLocation = Environment.ExpandEnvironmentVariables(icon.ToString()) + "," + iconIndex.ToString(System.Globalization.CultureInfo.InvariantCulture)
             };
         } finally {
             Marshal.FinalReleaseComObject(instance);
@@ -667,9 +686,10 @@ function Invoke-PhaseShortcut {
                         try { [IO.File]::Move($iconTemp, $iconPath); $newIconPath = $iconPath; $iconHash = $copiedHash }
                         catch { if (!(Test-Path -LiteralPath $iconPath)) { throw } }
                     }
-                } finally { if ([IO.File]::Exists($iconTemp)) { [IO.File]::Delete($iconTemp) } }
+                } finally { try { if ([IO.File]::Exists($iconTemp)) { [IO.File]::Delete($iconTemp) } } catch { } }
             }
         }
+        $destinationError = $null
         if ($iconHash) { $icon = $iconPath + ',0' }
         foreach ($folder in $folders) {
             if (!$folder) { continue }
@@ -715,8 +735,10 @@ function Invoke-PhaseShortcut {
                 }
                 if ((Test-Path -LiteralPath $path) -and !($record -and (Test-PhaseOwnedFile $path $record.Path $record.Sha256))) { return (New-PhaseShortcutResult 'need-user' 'SHORTCUT_EXISTS' $folder) }
                 if ($owned -or $folder -ceq $userProfile) { return (New-PhaseShortcutFailure $_) }
-            } finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
+                $destinationError = $_
+            } finally { try { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } } catch { } }
         }
+        if ($destinationError) { return (New-PhaseShortcutFailure $destinationError) }
         throw 'No shortcut destination is available.'
     } catch { return (New-PhaseShortcutFailure $_) }
     finally {
