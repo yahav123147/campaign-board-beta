@@ -980,6 +980,16 @@ elevated process from a medium-integrity caller; and an Administrators-owned ele
 
 ## Windows phase bodies
 
+`Invoke-Native` and `Start-WslWindow` use `ConvertTo-WindowsArgument`, which
+passes non-empty tokens matching `[A-Za-z0-9._:/=@+,-]+` unchanged. Safe tokens
+must never be quoted because wsl.exe's option parser keeps quote characters;
+public beta evidence run `46438256216` passed quoted `--install` options and
+received exit -1 with "no installed distributions" instead of installing Ubuntu;
+confirmation run `46444174507` showed unquoted `--status` exit 0, quoted
+`"--status"` exit 4294967295, and the old launcher's `--status` exit -1.
+Empty or unsafe arguments, including executable paths with spaces, retain the
+existing CommandLineToArgvW/CRT quoting rules.
+
 `install/windows/lib/phases.ps1` contains foreground bodies for a future
 Windows worker. Dot-source `lib/native.ps1` and `lib/entry.ps1` first. The bodies
 return exactly one object with `Status` (`ok`, `skip`, `fail`, or `need-user`),
@@ -1844,7 +1854,8 @@ and validates the home, and runs the status body once. Only
 `need-user/CLAUDE_LOGIN` opens a window; every other result returns immediately.
 `Start-WslWindow` in `native.ps1` validates the launch arguments and starts
 one visible console without waiting, using `wsl.exe` from
-`[Environment]::SystemDirectory` and `ConvertTo-WindowsArgument` quoting:
+`[Environment]::SystemDirectory` and `ConvertTo-WindowsArgument`. Safe tokens
+are passed unquoted because wsl.exe keeps quotes on option tokens:
 
 ```text
 wsl.exe -d Ubuntu-24.04 -u <name> --cd <home> --exec /usr/bin/bash --norc -p <home>/campaign-board/install/wsl/login-window.sh
@@ -1915,8 +1926,8 @@ The C# helper compiles once per process and releases its COM objects after
 `IPersistFile.Save` or `Load`. Commands must fit the installer's 1024-character
 `INFOTIPSIZE` argument buffer, including the terminating NUL; longer commands
 return `fail ENTRY_STATE` before publication instead of being truncated. Its target is
-`[Environment]::SystemDirectory\wsl.exe`; its arguments are individually quoted
-with `ConvertTo-WindowsArgument`:
+`[Environment]::SystemDirectory\wsl.exe`; `ConvertTo-WindowsArgument` passes
+safe tokens unquoted because wsl.exe keeps quotes on option tokens:
 
 ```
 -d Ubuntu-24.04 -u <name> --cd <home> --exec /usr/bin/bash --norc -p <home>/campaign-board/install/wsl/launch.sh
@@ -1940,7 +1951,9 @@ icons stay untouched and the shortcut uses wsl.exe's icon.
 `IconPath`, and `IconSha256`. An existing shortcut belongs to us only when its
 recorded path and hash match and it is not a reparse point. If the desired
 command or icon changed, a temporary shortcut replaces that owned file after
-an ownership recheck. Foreign or buyer-edited files return
+an ownership recheck. This refreshes shortcuts from earlier builds whose
+recorded Arguments quoted every token, and records the new arguments and hash.
+Foreign or buyer-edited files return
 `need-user SHORTCUT_EXISTS` untouched. Shortcut and icon hashes are computed
 from their temporary files before publication. A failure to write the ownership
 record returns `fail ENTRY_STATE`. It removes a newly published shortcut or
@@ -2154,7 +2167,7 @@ against the protocol and recorded in the job summary. Raw logs stay on the
 disposable runner and are not uploaded. The first red step prints a filtered
 tail of up to 40 lines per captured file belonging to that step; a step with
 no process prints no previous step's files. Launcher output stays private.
-On a failed WSL install, Job A prints the recorded exit code, features and filtered output, and runs evidence probes: `--status` unquoted and quoted, the product's own launcher calling `--status`, the online list, a `--web-download` attempt and the list; the product's elevated command is unchanged.
+On a failed WSL install, Job A prints the recorded exit code, features and filtered output, and runs evidence probes including a `--web-download` attempt; the product's elevated command is unchanged.
 
 This does not prove the real release download (windows-release-check and beta
 testers cover that), a buyer's UAC prompt, Windows 11 compatibility, Claude

@@ -10,7 +10,6 @@ import {
   stageBootstrap, fakeCurlSource, redactTail, summaryRow, WSL_CONF,
   verifyWslConf, doctorWithoutLogin, PHASE_MINUTES, BOARD_MARKER,
   createActions, createCapture, probeBoard, diagnosticFiles,
-  PRODUCT_STATUS_SCRIPT,
 } from '../../scripts/ci-windows-install.mjs';
 import { validateClientArchiveContents } from '../../scripts/package-client.mjs';
 import { cleanup, snapshot, temporaryRoots } from './release-fixture';
@@ -520,15 +519,11 @@ it.each(['enable-wsl', 'wait-enable-wsl'])('prints evidence and probes after %s 
     expect(h.events.indexOf('wsl-install-evidence')).toBeGreaterThan(h.events.indexOf(step));
     const probes = h.calls.filter(call => call.step.startsWith('probe-'));
     expect(probes.map(call => call.args)).toEqual([
-      ['--status'], ['"--status"'],
-      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', PRODUCT_STATUS_SCRIPT],
-      ['--list', '--online'], ['--install', '-d', 'Ubuntu-24.04', '--no-launch', '--web-download'], ['-l', '-v'],
+      ['--status'], ['--list', '--online'], ['--install', '-d', 'Ubuntu-24.04', '--no-launch', '--web-download'], ['-l', '-v'],
     ]);
-    expect(probes.map(call => call.executable)).toEqual(['wsl.exe', 'wsl.exe', 'powershell.exe', 'wsl.exe', 'wsl.exe', 'wsl.exe']);
-    expect(probes.map(call => call.verbatim)).toEqual([false, true, false, false, false, false]);
-    expect(probes.map(call => call.timeoutMs)).toEqual([120000, 120000, 120000, 120000, 900000, 120000]);
-    expect(PRODUCT_STATUS_SCRIPT).not.toContain('"');
+    expect(probes.map(call => call.timeoutMs)).toEqual([120000, 120000, 900000, 120000]);
     for (const probe of probes) {
+      expect(probe.executable).toBe('wsl.exe');
       expect(probe.env.WSL_UTF8).toBe('1'); expect(probe.env.WSLENV).toBe('');
       expect(probe.env.CAMPAIGN_BOARD_TEST).toBeUndefined();
       expect(h.rows.find(row => row.step === probe.step)).toMatchObject({ got: 'exit=0 timedOut=false' });
@@ -582,12 +577,12 @@ it('prints only filtered probe file tails and continues after probe failures and
     return { stdout: 'raw must not print', stderr: '', stdoutFile: file, stderrFile: file, exitCode: -1, timedOut: count === 3 };
   };
   expect(await runInstallation(h.options)).toBe(1);
-  expect(count).toBe(6);
-  expect(h.rows.filter(row => row.step.startsWith('probe-'))).toHaveLength(6);
+  expect(count).toBe(4);
+  expect(h.rows.filter(row => row.step.startsWith('probe-'))).toHaveLength(4);
   expect(h.output.join('\n')).not.toMatch(/someone|private|raw must not print|probe line 0\n/);
   expect(h.output.join('\n')).toContain('timedOut=true');
-  // Five probes print their 20-line tails; the probe whose capture threw prints '(empty)'.
-  expect(h.output.filter(line => line.startsWith('@@ci probe-output: '))).toHaveLength(101);
+  // Three probes print their 20-line tails; the probe whose capture threw prints '(empty)'.
+  expect(h.output.filter(line => line.startsWith('@@ci probe-output: '))).toHaveLength(61);
   expect(h.output).toContain('@@ci probe-output: (empty)');
 });
 it('checks the whole physical line before showing only the last progress segment', () => {
