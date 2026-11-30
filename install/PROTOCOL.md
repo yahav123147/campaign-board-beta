@@ -2168,6 +2168,7 @@ disposable runner and are not uploaded. The first red step prints a filtered
 tail of up to 40 lines per captured file belonging to that step; a step with
 no process prints no previous step's files. Launcher output stays private.
 On a failed WSL install, Job A prints the recorded exit code, features and filtered output, and runs evidence probes: `--status` unquoted and quoted, the product's own launcher calling `--status`, the online list, a `--web-download` attempt and the list; the product's elevated command is unchanged.
+On `fail/CLONE_STAGE_FAILED` from net-probe or clone, Job A uses the product launcher with the saved Linux name and validated getent home to collect two mktemp runs, a stdin install and cleanup, prints bounded JSON-escaped output with Linux identity substitution and runner-home redaction, and records each probe as diagnostic only while keeping the job red.
 
 This does not prove the real release download (windows-release-check and beta
 testers cover that), a buyer's UAC prompt, Windows 11 compatibility, Claude

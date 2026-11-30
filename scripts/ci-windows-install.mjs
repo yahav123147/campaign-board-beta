@@ -179,6 +179,111 @@ export const PRODUCT_STATUS_SCRIPT = "$ErrorActionPreference = 'Stop'; " +
   ". (Join-Path (Get-Location) 'install/windows/lib/entry.ps1'); " +
   "$r = Invoke-NativeWslCommand -Arguments @('--status'); " +
   "Write-Output ('product-exit=' + $r.ExitCode); Write-Output $r.Stdout; Write-Output $r.Stderr";
+// Keep the -Command payload free of double quotes for Windows PowerShell argv.
+const STAGE_HEADER = "$ErrorActionPreference = 'Stop'; " +
+  ". (Join-Path (Get-Location) 'install/windows/lib/native.ps1'); " +
+  ". (Join-Path (Get-Location) 'install/windows/lib/entry.ps1'); " +
+  'function Write-StageResult($step, $r) { ' +
+  '[ordered]@{ step=$step; ExitCode=$r.ExitCode; Code=$r.Code; TimedOut=$r.TimedOut; ' +
+  'StdoutTruncated=$r.StdoutTruncated; StderrTruncated=$r.StderrTruncated; Stdout=$r.Stdout; Stderr=$r.Stderr } | ConvertTo-Json -Compress }; ';
+export function stageProbeScript(name, home) {
+  ensure(full(/^[a-z_][a-z0-9_-]{0,31}$/, name), 'CI_LINUX_NAME_INVALID');
+  const header = STAGE_HEADER + `$name = '${name}'; `;
+  if (home === undefined) return header +
+    "$r = Invoke-Wsl -User root -Arguments @('/usr/bin/getent', 'passwd', $name) -TimeoutMs 60000; Write-StageResult 'account' $r";
+  ensure(full(/^\/[A-Za-z0-9._/-]+$/, home) && !/(^|\/)\.\.(\/|$)/.test(home), 'CI_LINUX_HOME_INVALID');
+  return header + `$linuxHome = '${home}'; ` + String.raw`
+$r = Invoke-NativeWslCommand -Arguments @('--terminate','Ubuntu-24.04') -TimeoutMs 60000
+Write-StageResult 'terminate' $r
+$probeBytes = [Text.Encoding]::UTF8.GetBytes('probe' + [char]10)
+foreach ($attempt in @(1, 2)) {
+  $r = Invoke-Wsl -User $name -Home $linuxHome -Arguments @('/usr/bin/mktemp', '-d', ($linuxHome + '/.campaign-board-stage-XXXXXXXX')) -TimeoutMs 60000
+  Write-StageResult ('mktemp-' + $attempt) $r
+  $pattern = '(?m)^' + [regex]::Escape($linuxHome + '/.campaign-board-stage-') + '[A-Za-z0-9]{8}(?=\r?$)'
+  $stages = [regex]::Matches($r.Stdout, $pattern)
+  foreach ($match in $stages) {
+    $stage = $match.Value
+    try {
+      if ($attempt -eq 1) {
+        $r = Invoke-Wsl -User root -Home $linuxHome -Arguments @('/usr/bin/pwd') -TimeoutMs 60000
+        Write-StageResult 'cd-root' $r
+        $r = Invoke-Wsl -User $name -Home $linuxHome -Arguments @('/usr/bin/sha256sum') -Stdin $probeBytes -TimeoutMs 60000
+        Write-StageResult 'stdin-read' $r
+        $r = Invoke-Wsl -User $name -Home $linuxHome -Arguments @('/usr/bin/ls','-lL','/proc/self/fd/0') -Stdin $probeBytes -TimeoutMs 60000
+        Write-StageResult 'stdin-owner' $r
+        $r = Invoke-Wsl -User $name -Home $linuxHome -Arguments @('/usr/bin/install', '-m', '0600', '/dev/stdin', ($stage + '/probe.txt')) -Stdin $probeBytes -TimeoutMs 60000
+        Write-StageResult 'install' $r
+      }
+    } finally {
+      $r = Invoke-Wsl -User $name -Home $linuxHome -Arguments @('/usr/bin/rm', '-rf', '--', $stage) -TimeoutMs 60000
+      Write-StageResult ('cleanup-' + $attempt) $r
+    }
+  }
+}`;
+}
+async function parseStageResults(result, report, failure) {
+  const lines = result.stdout.split(/\r?\n/);
+  if (lines.at(-1) === '') lines.pop();
+  for (const [index, line] of lines.entries()) {
+    let r;
+    try {
+      r = JSON.parse(line);
+      ensure(r && full(/^(account|terminate|mktemp-[12]|cd-root|stdin-read|stdin-owner|install|cleanup-[12])$/, r.step)
+        && (Number.isInteger(r.ExitCode) || (r.ExitCode === null && r.TimedOut === true))
+        && (r.Code === null || full(/^[A-Z][A-Z0-9_]{0,63}$/, r.Code))
+        && ['TimedOut', 'StdoutTruncated', 'StderrTruncated'].every(key => typeof r[key] === 'boolean')
+        && typeof r.Stdout === 'string' && typeof r.Stderr === 'string', 'CI_STAGE_PARSE');
+    } catch {
+      await failure(`parse=failed line=${index + 1}`);
+      continue;
+    }
+    await report(r);
+  }
+  if (Number.isInteger(result.exitCode) && result.exitCode !== 0) await failure(`script-exit=${result.exitCode}`);
+  if (result.timedOut || result.truncated || lines.length === 0) await failure('parse=failed');
+}
+async function stageEvidenceProbes({ name, runner, env, clock, emit, record }) {
+  const clean = Object.fromEntries(Object.entries(env).filter(([key]) => !/^CAMPAIGN_BOARD_|^(WSL_UTF8|WSLENV)$/i.test(key)));
+  const capture = script => runner({ step: script.includes("Write-StageResult 'account'") ? 'probe-stage-account' : 'probe-stage',
+    executable: 'powershell.exe', args: ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script],
+    cwd: process.cwd(), timeoutMs: 7 * MINUTE, env: clean });
+  let home;
+  const report = async (r, started) => {
+    const got = `exit=${r.ExitCode} code=${r.Code || 'none'} timedOut=${r.TimedOut}`;
+    emit(`@@ci stage-probe step=${r.step} ${got}`);
+    for (const stream of ['Stdout', 'Stderr']) {
+      // Substitute before serialization/redaction; serialize before redactTail so
+      // progress CRs and other control characters remain visible, not overwritten.
+      const masked = r[stream].replaceAll(home, '<linux-home>').replaceAll(name, '<linux-name>');
+      const lines = masked.split('\n');
+      if (lines.at(-1) === '') lines.pop();
+      for (const line of lines.slice(0, 20)) emit(`@@ci stage-${stream.toLowerCase()}: ` + redactTail(JSON.stringify(line), env.USERPROFILE));
+    }
+    await record({ step: 'probe-stage-' + r.step, expected: 'diagnostic only', got, seconds: (clock.now() - started) / 1000 });
+  };
+  const failure = async got => {
+    emit(`@@ci stage-probe ${got}`);
+    await record({ step: 'probe-stage-evidence', expected: 'diagnostic only', got: got.startsWith('parse=failed') ? 'parse=failed' : got, seconds: 0 });
+  };
+  try {
+    let started = clock.now();
+    const account = [];
+    await parseStageResults(await capture(stageProbeScript(name)), r => account.push(r), failure);
+    ensure(account.length === 1 && account[0].step === 'account', 'CI_STAGE_PARSE');
+    const r = account[0];
+    ensure(r.ExitCode === 0 && !r.Code && !r.TimedOut && !r.StdoutTruncated, 'CI_STAGE_ACCOUNT');
+    const fields = r.Stdout.replace(/\r?\n$/, '').split(':');
+    ensure(fields.length === 7 && fields[0] === name && !/[\r\n]/.test(fields.join(':')), 'CI_STAGE_ACCOUNT');
+    home = fields[5];
+    const script = stageProbeScript(name, home); // Validate before emitting account output or running as the user.
+    await report(r, started);
+    started = clock.now();
+    await parseStageResults(await capture(script), probe => report(probe, started), failure);
+  } catch {
+    await failure('parse=failed');
+  }
+}
+
 export function evidenceProbes(root) {
   return [
     // Quick probes get 2 minutes so the --web-download experiment fits the job.
@@ -271,6 +376,9 @@ export async function runInstallation({ platform, env, runner, actions, clock, e
     if (['enable-wsl', 'wait-enable-wsl'].includes(step) && ['fail', 'need-user'].includes(parsed.status)) {
       await actions('wsl-install-evidence', context);
       await wslEvidenceProbes({ runner, env, clock, emit, record });
+    }
+    if (['net-probe', 'clone'].includes(step) && parsed.pair === 'fail/CLONE_STAGE_FAILED') {
+      await stageEvidenceProbes({ name: context.name, runner, env, clock, emit, record });
     }
     ensure(accepted.includes(parsed.pair), 'CI_UNEXPECTED_RESULT');
     return parsed;
