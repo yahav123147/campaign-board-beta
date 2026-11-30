@@ -179,8 +179,8 @@ function Read-WorkerOwner {
 
 function Get-WorkerValueKey {
     param($Value)
-    # Cheap exact keys: owner checks run inside the 200 ms counter commit window,
-    # where JSON serialization is too slow on Windows PowerShell 5.1. Non-scalars give $null.
+    # Exact keys avoid JSON serialization cost inside the counter commit window.
+    # Non-scalars give $null.
     if ($null -eq $Value) { return 'null' }
     if ($Value -is [string]) { return ('s:' + $Value) }
     # Floating point by exact bits; dates and other value types use the raw text.
@@ -595,13 +595,18 @@ function Wait-BoardWorker {
     $unknownOnly = $true; $unknownAttempt = ''; $unknownOwner = $null; $unknownText = $null
     $waitToken = New-WorkerAttempt; $counterStarted = $false; $previousCount = 0; $previousAttempt = ''
     while ($clock.ElapsedMilliseconds -lt $deadline) {
-        $entry = $null; $lock = $null; $observedUnknown = $false
+        $entry = $null; $lock = $null; $observedUnknown = $false; $cut = $false; $queried = $false
         try {
             # Every break leaves this iteration through finally and the bounded
             # polling sleep. Unavailable records never become absent records.
             do {
-                try { $entry = Open-EntryLock $Phases "$Phase.entry.lock" 100 @timing } catch [IO.IOException] {}
-                if (!$entry -or $clock.ElapsedMilliseconds -ge $deadline) { break }
+                try { $entry = Open-EntryLock $Phases "$Phase.entry.lock" 100 @timing }
+                catch [IO.IOException] {
+                    if ($clock.ElapsedMilliseconds -ge $deadline) { $cut = $true }
+                    break
+                }
+                if ($clock.ElapsedMilliseconds -ge $deadline) { $cut = $true; break }
+                if (!$entry) { break }
                 if (!$counterStarted) {
                     $counterState = 'UNAVAILABLE'
                     $counter = Read-EntryJson "$base.unknown.json" @timing -ReadState ([ref]$counterState) -ReservationHeld
@@ -620,18 +625,23 @@ function Wait-BoardWorker {
                 }
                 $currentState = 'UNAVAILABLE'; $recordState = 'UNAVAILABLE'
                 $attempt = Get-WorkerCurrent $base @timing -ReadState ([ref]$currentState) -ReservationHeld
-                if ($clock.ElapsedMilliseconds -ge $deadline -or $currentState -eq 'UNAVAILABLE') { break }
+                if ($clock.ElapsedMilliseconds -ge $deadline) { $cut = $true; break }
+                if ($currentState -eq 'UNAVAILABLE') { break }
                 $record = Read-WorkerRecord $base @timing -ReadState ([ref]$recordState) -ReservationHeld
-                if ($clock.ElapsedMilliseconds -ge $deadline -or $recordState -eq 'UNAVAILABLE') { break }
+                if ($clock.ElapsedMilliseconds -ge $deadline) { $cut = $true; break }
+                if ($recordState -eq 'UNAVAILABLE') { break }
                 if ($recordState -eq 'RECORD' -and $attempt -and (Test-WorkerTerminal $record $attempt)) { return (ConvertTo-WorkerResult $record $Phase $attempt) }
                 $lock = Open-WorkerLock $base
-                if (!$lock -or $clock.ElapsedMilliseconds -ge $deadline) { break }
+                if ($clock.ElapsedMilliseconds -ge $deadline) { $cut = $true; break }
+                if (!$lock) { break }
                 $ownerState = 'UNAVAILABLE'; $ownerText = $null
                 $owner = Read-WorkerOwner $lock @timing -ReadState ([ref]$ownerState) -RawText ([ref]$ownerText)
-                if ($ownerState -eq 'UNAVAILABLE' -or $clock.ElapsedMilliseconds -ge $deadline) { break }
+                if ($clock.ElapsedMilliseconds -ge $deadline) { $cut = $true; break }
+                if ($ownerState -eq 'UNAVAILABLE') { break }
                 # Workers must be able to take the phase lock during a slow CIM
                 # query. The entry reservation still prevents a competing start.
                 $lock.Dispose(); $lock = $null
+                $queried = $true
                 $alive = Test-WorkerIdentity $owner -OperationTimeoutSec 1 -OwnerPath "$base.lock"
                 if ($null -eq $alive -and $attempt) {
                     $observedUnknown = $true
@@ -679,8 +689,10 @@ function Wait-BoardWorker {
             } while ($false)
         } catch [IO.IOException] {
             if ($clock.ElapsedMilliseconds -lt $deadline) { throw }
+            if (!$queried) { $cut = $true }
         } finally {
-            if (!$observedUnknown) { $unknownOnly = $false }
+            # A pass cut short before its identity query made no observation.
+            if (!$observedUnknown -and !$cut) { $unknownOnly = $false }
             if ($lock) { $lock.Dispose() }; if ($entry) { $entry.Dispose() }
         }
         $remaining = $deadline - $clock.ElapsedMilliseconds

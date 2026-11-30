@@ -635,7 +635,7 @@ $results += Wait-BoardWorker ${quote(f.phases)} selftest
 [IO.File]::WriteAllText(${quote(path.join(f.phases, "selftest.current"))}, '${"b".repeat(32)}')
 $results += Wait-BoardWorker ${quote(f.phases)} selftest
 $results | ConvertTo-Json -Compress
-`, { CAMPAIGN_BOARD_WAIT_MS: "300" });
+`, { CAMPAIGN_BOARD_WAIT_MS: "1500" });
     expect(value).toMatchObject({ code: 0, stderr: "" });
     const records = JSON.parse(value.stdout);
     expect(records.map((r: { code: string }) => r.code)).toEqual(["WORKER_RUNNING", "WORKER_RUNNING", "WORKER_STUCK", "WORKER_RUNNING", "WORKER_RUNNING", "WORKER_RUNNING"]);
@@ -643,6 +643,83 @@ $results | ConvertTo-Json -Compress
     expect((messages as Record<string, string>).WORKER_STUCK).toBe((messages as Record<string, string>)["worker.stuck"]);
     await expect(fs.access(path.join(f.phases, "selftest.json"))).rejects.toThrow();
     await expect(fs.access(f.env.CAMPAIGN_BOARD_LAUNCH_RECORD!)).rejects.toThrow();
+  });
+  it.each(["Read-WorkerRecord", "Open-EntryLock"])("counts unknown waits when the deadline cuts off %s before the next identity query", async reader => {
+    const f = await fixture(), attempt = await seed(f);
+    const value = await command(shell, f, `${libraries(f)}
+$script:queries = 0
+$script:cuts = 0
+function Get-WorkerIdentity {
+    param($ProcessId)
+    $script:queries++
+    @{ pid = $ProcessId; created = $null }
+}
+$originalReader = (Get-Item Function:${reader}).ScriptBlock
+function ${reader} {
+    ${reader === "Read-WorkerRecord"
+      ? "param($Base, $Clock, $DeadlineMs, [ref]$ReadState, [switch]$ReservationHeld)"
+      : "param($Phases, $Name, $TimeoutMs, $Clock, $DeadlineMs)"}
+    if ($DeadlineMs -eq 1500 -and $script:queries -gt 0) {
+        $script:cuts++
+        Start-Sleep -Milliseconds ([Math]::Max(1, $DeadlineMs - $Clock.ElapsedMilliseconds + 5))
+        ${reader === "Open-EntryLock" ? "throw [IO.IOException]::new('ENTRY_LOCK_TIMEOUT')" : ""}
+    }
+    & $originalReader @PSBoundParameters
+}
+$results = @(1..3 | ForEach-Object {
+    $script:queries = 0
+    $waited = Wait-BoardWorker ${quote(f.phases)} selftest
+    $counter = Read-EntryJson ${quote(path.join(f.phases, "selftest.unknown.json"))}
+    @{ code = $waited.code; count = $counter.count; queries = $script:queries }
+})
+@{ results = $results; cuts = $script:cuts } | ConvertTo-Json -Compress
+`, { CAMPAIGN_BOARD_WAIT_MS: "1500" });
+    expect(value).toMatchObject({ code: 0, stderr: "" });
+    expect(JSON.parse(value.stdout)).toEqual({
+      results: [
+        { code: "WORKER_RUNNING", count: 1, queries: 1 },
+        { code: "WORKER_RUNNING", count: 2, queries: 1 },
+        { code: "WORKER_STUCK", count: 3, queries: 1 },
+      ],
+      cuts: 3,
+    });
+    expect(await json(f, ".unknown.json")).toMatchObject({ attempt, count: 3 });
+    await expect(fs.access(path.join(f.phases, "selftest.json"))).rejects.toThrow();
+  });
+  it("resets the unknown sequence when a pass has an unavailable read before the deadline", async () => {
+    const f = await fixture(), attempt = await seed(f);
+    await fs.writeFile(path.join(f.phases, "selftest.unknown.json"), JSON.stringify({ attempt, count: 2, token: "old" }));
+    const value = await command(shell, f, `${libraries(f)}
+$script:queries = 0
+$script:unavailable = 0
+function Get-WorkerIdentity {
+    param($ProcessId)
+    $script:queries++
+    @{ pid = $ProcessId; created = $null }
+}
+$originalReader = (Get-Item Function:Read-WorkerRecord).ScriptBlock
+function Read-WorkerRecord {
+    param($Base, $Clock, $DeadlineMs, [ref]$ReadState, [switch]$ReservationHeld)
+    if ($DeadlineMs -eq 1500 -and $script:queries -eq 1 -and !$script:unavailable) {
+        if ($Clock.ElapsedMilliseconds -ge $DeadlineMs) { throw 'Unavailable read must precede deadline' }
+        $script:unavailable++
+        $ReadState.Value = 'UNAVAILABLE'
+        return $null
+    }
+    & $originalReader @PSBoundParameters
+}
+$first = Wait-BoardWorker ${quote(f.phases)} selftest
+$firstCount = (Read-EntryJson ${quote(path.join(f.phases, "selftest.unknown.json"))}).count
+$firstQueries = $script:queries
+Set-Item Function:Read-WorkerRecord $originalReader
+$second = Wait-BoardWorker ${quote(f.phases)} selftest
+@{ codes = @($first.code, $second.code); firstCount = $firstCount; firstQueries = $firstQueries; unavailable = $script:unavailable } | ConvertTo-Json -Compress
+`, { CAMPAIGN_BOARD_WAIT_MS: "1500" });
+    expect(value).toMatchObject({ code: 0, stderr: "" });
+    const records = JSON.parse(value.stdout);
+    expect(records).toMatchObject({ codes: ["WORKER_RUNNING", "WORKER_RUNNING"], firstCount: 0, unavailable: 1 });
+    expect(records.firstQueries).toBeGreaterThan(1);
+    expect(await json(f, ".unknown.json")).toMatchObject({ attempt, count: 1 });
   });
   it.each(["Read-WorkerRecord", "Get-WorkerCurrent"])("resets consecutive unknown waits before unavailable %s reads", async reader => {
     const f = await fixture(), attempt = await seed(f);
@@ -761,7 +838,7 @@ function Get-WorkerIdentity {
 $first = Wait-BoardWorker ${quote(f.phases)} selftest
 $second = Wait-BoardWorker ${quote(f.phases)} selftest
 @($first, $second) | ConvertTo-Json -Compress
-`, { CAMPAIGN_BOARD_WAIT_MS: "500" });
+`, { CAMPAIGN_BOARD_WAIT_MS: "1500" });
     expect(value).toMatchObject({ code: 0, stderr: "" });
     for (const record of JSON.parse(value.stdout)) expect(record.code).toBe("WORKER_RUNNING");
     expect(await json(f, ".unknown.json")).toMatchObject({ attempt, count: 1 });
