@@ -6,7 +6,7 @@ import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
-  runInstallation, productCommand, parseProtocol, productEnvironment, assertProductEnvironment,
+  runInstallation, selectMode, productCommand, parseProtocol, productEnvironment, assertProductEnvironment,
   stageBootstrap, fakeCurlSource, redactTail, summaryRow, WSL_CONF,
   verifyWslConf, doctorWithoutLogin, doctorAllPass, STAND_IN_CREDENTIALS, standInLoginCommand, PHASE_MINUTES, BOARD_MARKER,
   createActions, createCapture, probeBoard, diagnosticFiles,
@@ -83,6 +83,43 @@ describe('Job A core, with no network or Windows processes', () => {
     expect(h.rows.find(row => row.step === 'launch-gate').expected).toBe('launcher stops at the doctor gate (no login in part 1)');
     expect(h.rows.find(row => row.step === 'doctor').got).toBe('fail/DOCTOR_FAIL');
     expect(h.output.join('\n')).toContain('@@board step=bootstrap status=ok code=BOOT_OK');
+  });
+
+  it('runs filter setup before bootstrap and verifies WSL before CA, with inspected results', async () => {
+    expect(selectMode(['--filter'])).toBe('filter');
+    expect(() => selectMode(['--filter', '--cleanup'])).toThrow();
+    const h = harness({ network: ['ok/NET_INSPECTED'], ca: ['ok/CA_IMPORTED'] });
+    expect(await runInstallation({ ...h.options, mode: 'filter' })).toBe(0);
+    expect(h.events.indexOf('filter-setup')).toBeLessThan(h.events.indexOf('bootstrap'));
+    expect(h.events.indexOf('filter-wsl-reach')).toBeGreaterThan(h.events.indexOf('distro'));
+    expect(h.events.indexOf('filter-wsl-reach')).toBeLessThan(h.events.indexOf('ca'));
+    expect(h.events.filter(e => e === 'filter-before-phase')).toHaveLength(7);
+    expect(h.events.filter(e => e === 'filter-after-phase')).toHaveLength(7);
+    for (const step of ['net-probe', 'clone', 'node', 'python', 'claude-install', 'deps', 'browser']) {
+      const index = h.events.indexOf(step);
+      expect(h.events.slice(index - 1, index + 2)).toEqual(['filter-before-phase', step, 'filter-after-phase']);
+    }
+    expect(h.events).toContain('stand-in-login');
+    expect(h.events).toContain('launch-board');
+    expect(h.events).not.toContain('preview-fixture');
+    expect(h.events.at(-1)).toBe('cleanup');
+  });
+  it.each(['ok/NET_CLEAN', 'fail/NET_UNTRUSTED'])('keeps filter failures red and diagnosed: %s', async network => {
+    const h = harness({ network: [network] });
+    expect(await runInstallation({ ...h.options, mode: 'filter' })).toBe(1);
+    expect(h.events.slice(-2)).toEqual(['diagnose', 'cleanup']);
+    expect(h.events).not.toContain('ca');
+  });
+  it('reports the fixed bypass code and cleans up after a filtered download', async () => {
+    const h = harness({ network: ['ok/NET_INSPECTED'], ca: ['ok/CA_IMPORTED'] });
+    const action = h.options.actions;
+    h.options.actions = async name => {
+      if (name === 'filter-after-phase') throw new Error('FILTER_BYPASSED');
+      return action(name);
+    };
+    expect(await runInstallation({ ...h.options, mode: 'filter' })).toBe(1);
+    expect(h.output.join('\n')).toContain('FILTER_BYPASSED');
+    expect(h.events.slice(-2)).toEqual(['diagnose', 'cleanup']);
   });
 
   it('uses byte-exact documented PowerShell wrappers for every product phase', async () => {

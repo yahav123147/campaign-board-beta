@@ -2262,8 +2262,8 @@ The driver builds the release ZIP at `GITHUB_SHA` and runs the real bootstrap
 through a local fake-curl copy. Before enable-wsl, it runs production
 `board.ps1 network` without TEST and requires `ok/NET_CLEAN`. After `distro`,
 it runs `phase-test.ps1 ca` and requires `skip/NET_CLEAN`, before provisioning
-or any Linux downloads. Job A assumes a clean network and does not exercise a
-filtered network. It then exercises the foreground Windows entry and
+or any Linux downloads. Default Job A assumes a clean network. The separate
+filter variant below exercises an inspecting root. It then exercises the foreground Windows entry and
 phase-test bodies with PowerShell 5.1: real WSL and Ubuntu provisioning,
 public source clone, Linux tools including the official Claude installer,
 configuration, doctor and the real Desktop shortcut. The wsl.conf fixture is
@@ -2416,6 +2416,187 @@ timeout remains 60 minutes.
 cannot restart. Cleanup terminates only Ubuntu registered by this job, as
 recorded in the job folder, and never unregisters it. The driver switches to
 `board.ps1 start/wait` when the Windows worker merges.
+
+### Job A with a simulated HTTPS-inspecting filter
+
+`windows-install-filter.yml` is dispatch-only and public-repository-only, with
+pinned actions, `windows-2025`, and a 75-minute timeout. It invokes
+`node scripts/ci-windows-install.mjs --filter`. The fixture lives in
+`scripts/ci-windows-filter.mjs`; the shared driver supplies small mode and
+measurement hooks. Product networking and trust code are unchanged.
+
+After preflight and ZIP preparation, before bootstrap:
+
+1. Read `install/endpoints.txt`, deduplicate `both` and `windows` hosts, and
+   cache their upstream A records. `Resolver.resolve4` bypasses hosts; failed
+   system DNS queries retry with `1.1.1.1` and `8.8.8.8`. TLS attempts each cached
+   address with the original hostname. Unresolved hosts fail with `FILTER_DNS`.
+2. Elevated PowerShell creates a private runner-owned directory, a one-day RSA
+   CA named `Campaign Board CI Filter Root`, and a twelve-hour server leaf with
+   manifest-derived SANs. The root has CA basic constraints and CertSign/CRLSign
+   usage, with a non-exportable key. Its public certificate enters LocalMachine
+   Root; a real `Test-Path` store check supplies `root-trusted`.
+   The leaf uses `-KeyExportPolicy Exportable`. `GetRSAPrivateKey` must return
+   RSACng or setup fails with `FILTER_KEY_UNSUPPORTED`. `Pkcs8PrivateBlob` and
+   `leaf.RawData` travel as base64 PKCS#8 DER and certificate DER through the
+   anonymous stdout pipe. Node uses `crypto.createPrivateKey` and
+   `crypto.X509Certificate`, converting to PEM in memory for its TLS API and
+   zeroing the decoded DER key buffer. No PFX or password is used. Private key
+   material never enters argv, environment, files, capture logs or evidence.
+   Cleanup records contain only thumbprints, CNG container names, owner process
+   identity and markers. Setup refuses pre-existing fixed certificate subjects
+   and records key container ownership before creation, so cancellation between
+   key/certificate creation and the thumbprint write remains recoverable.
+3. Start `tls.createServer` on `0.0.0.0:443`. Missing or unlisted SNI is refused.
+   Each accepted connection opens independently verified upstream TLS using
+   Node's public roots, then pipes bytes with backpressure. HTTP/1.1 is the only
+   ALPN protocol on both sides: this is a known difference from real filters,
+   and HTTP/2-only clients and HTTP/2-specific behavior are not covered.
+   Count only application sessions after upstream verification. Classify the
+   client address: loopback or a runner address is Windows; an address in the
+   observed WSL eth0 subnet is WSL; anything else is unknown. Only WSL sessions
+   satisfy Linux phases and appear in final session evidence. Bounds are
+   30-second idle timeouts, ten-second upstream handshakes, 50,000 lifetime
+   connections, 256 active clients and a 70-minute fixture lifetime.
+4. Select a default-route IPv4 address and allow inbound TCP 443 with the fixed
+   Windows rule `CampaignBoard-CI-Filter-HTTPS`. Save the interceptor address for
+   the later WSL rule setup. No Hyper-V Block rules are installed at this point.
+5. Append only marked hosts lines and a marked separator, mapping every listed
+   host to the interceptor. Existing owned rule names, markers or conflicting
+   host entries cause refusal. Flush DNS and require Windows resolution to
+   return only the interceptor address for every host.
+
+After `distro`, before `ca`, run a controlled differential check inside WSL:
+
+1. Require `getent ahosts` for every host to return exactly the interceptor IPv4
+   address and connect to its port 443 within eight seconds. Mapping/connectivity
+   failure is `FILTER_WSL_UNREACHABLE`. Before applying any fixture WSL Block
+   rules, a direct TCP connection to the cached `github.com` IPv4 on port 443
+   must succeed; otherwise fail with `FILTER_EGRESS_CONTROL`.
+2. Require the Hyper-V rule create/query/remove and VM-setting cmdlets; missing
+   support is `FILTER_EGRESS_UNSUPPORTED`. For WSL creator
+   `{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}`, create outbound TCP Allow rule
+   `CampaignBoard-CI-Filter-WSL` to the interceptor. Create outbound Block rules
+   `CampaignBoard-CI-Filter-WSL-TCP` and `CampaignBoard-CI-Filter-WSL-UDP` on
+   remote port 443 for both IPv4 ranges around the interceptor and all IPv6
+   (`::/0`). The ranges exclude exactly the interceptor so Block cannot override
+   its Allow. Read back the applied rules from ActiveStore, including their
+   enabled/enforced status and filters, and require the WSL VM setting's
+   `Enabled` value to be true in ActiveStore. Otherwise fail with
+   `FILTER_EGRESS_UNSUPPORTED`. Refresh Windows IPv4 addresses now, after the
+   WSL adapter exists, so its gateway cannot count as a WSL source.
+3. Retry the same cached upstream IP on TCP 443 three times, each with an
+   eight-second bound. Any success is immediately `FILTER_EGRESS_OPEN`. After
+   all three failures, TCP port 80 on that same IP must succeed; otherwise fail
+   with `FILTER_EGRESS_CONTROL`. Only this controlled outcome can emit
+   `egress-blocked=1`. Private probe replies distinguish `FILTER_EGRESS_OPEN`
+   from `FILTER_EGRESS_BLOCKED` on separate lines.
+4. Read the first WSL eth0 IPv4 subnet using `head -n1`, independently of the
+   blocked result. A missing or invalid subnet fails with `FILTER_WSL_SUBNET`.
+   It cannot be mistaken for an open-egress result.
+
+The before command has a thirty-second bound and the after command has a
+forty-five-second bound (three HTTPS attempts plus the HTTP control). Linux
+hosts and networking settings are not edited to make checks pass.
+The Windows worker installs Ubuntu with `wsl --install --no-launch`.
+Between distro creation and this check, the driver records distro ownership,
+then `board.ps1 distro` only reads `/etc/os-release` and executes `/bin/true`
+(with bounded first-run retries). No Linux-side download command runs during
+this interval. The next product phase is `ca`; all Linux download phases follow
+rule installation and its controlled proof.
+PowerShell and wsl.exe fixture calls strip inherited CAMPAIGN_BOARD hooks,
+WSLENV and WSL_UTF8 like the driver, adding only the CI marker and explicit WSL
+UTF-8/no-forwarding settings; the Linux command runs through `env -i`.
+
+Microsoft documents the [Hyper-V rule API for Windows Server 2025](https://learn.microsoft.com/en-us/powershell/module/netsecurity/new-netfirewallhypervrule?view=windowsserver2025-ps)
+and [WSL NAT and Hyper-V firewall integration](https://learn.microsoft.com/en-us/windows/wsl/networking).
+These support trying this mechanism; they do not prove enforcement on the
+specific hosted runner. There is no established NAT incompatibility requiring a
+fallback here. Missing or disabled policy, failed controls, and successful
+direct-connect probes after blocking all fail closed.
+A live dispatch must still validate the rules, including UDP and IPv6 coverage.
+The differential reach probe samples one upstream TCP IPv4; it is not a packet trace
+of every address/protocol. The fixture constrains WSL port 443, not arbitrary
+ports, HTTP, Windows-wide egress or every possible tunneling mechanism.
+
+Require `network` -> `ok/NET_INSPECTED` and `ca` -> `ok/CA_IMPORTED`. Each measured
+phase accepts only its fresh success pair, never `skip/*_PRESENT`, even when a
+cached tool fetches metadata. Unexpected results retain the product phase/code
+and are labeled `unexpected/<status>/<code>` in CI evidence. Fresh WSL-only
+counter snapshots immediately before and after each phase require:
+
+| Phase | Result | Required new sessions |
+| --- | --- | --- |
+| net-probe | ok/NET_OK | Every manifest host, independently |
+| clone | ok/CLONE_OK | github.com (the product fetches over HTTPS) |
+| node | ok/NODE_OK | nodejs.org |
+| python | ok/PYTHON_OK | pypi.org or files.pythonhosted.org |
+| claude-install | ok/CLAUDE_INSTALLED | downloads.claude.ai |
+| deps | ok/DEPS_OK | registry.npmjs.org |
+| browser | ok/BROWSER_OK | cdn.playwright.dev or playwright.download.prss.microsoft.com, and storage.googleapis.com (the Chrome for Testing payload after the 307) |
+
+Earlier probes, Windows traffic and unknown sources cannot satisfy these
+requirements. Missing traffic is `FILTER_BYPASSED`. A redirect to an unlisted
+payload host must fail in the product phase, retaining its code (for example
+`browser/fail/BROWSER_FAILED`), even if the first intercepted request increments
+a counter. In particular, storage.googleapis.com is absent from the current
+manifest; a Playwright redirect there is an endpoint-list product finding for a
+separate change, not something this fixture permits or fixes. Other Job A parts
+1 and 2a remain, including configuration, both doctor gates, stand-in login and
+shortcut launch. A final interceptor health check follows board launch; part 2b
+preview is skipped. Failure diagnostics use the same Job A `redactTail` policy
+as normal mode, including diagnostic file tails. Runner addresses, the throwaway
+root's fixed subject and runner temporary paths are disposable CI values.
+Private key bytes, base64 key material and leaf DER travel only on the private
+setup stdout pipe, which is never routed through capture or diagnostic tails.
+
+The following `@@ci filter` evidence lines use fixed words, codes and integers only:
+
+```text
+@@ci filter root-trusted=1 hosts=<n>
+@@ci filter root-trusted=1 hosts=<n> wsl-reach=<0|1> egress-blocked=<0|1>
+@@ci filter-check step=<net-probe|clone|node|python|claude-install|deps|browser> code=<FILTER_OK|FILTER_BYPASSED>
+@@ci filter-sessions host=<index> n=<WSL-session-count>
+@@ci filter-cleanup code=<FILTER_CLEAN|FILTER_CLEANUP_FAILED>
+```
+
+Setup omits reachability until it is checked. Host indices are one-based
+non-comment endpoint-entry indices, including mac-only entries in numbering;
+duplicates use their first eligible index. Addresses, key material, payloads,
+paths and thumbprints never enter evidence.
+
+Normal cleanup runs Job A cleanup, then cancels and awaits outstanding fixture
+commands before inspecting state. It emits evidence, restores hosts and
+firewall rules, stops interceptor sockets/listener, and removes both certificates
+from LocalMachine Root/My/CA, deleting private keys from My. Hosts cleanup
+preserves unrelated bytes, BOM and comments. It re-reads hosts to check the marker
+is gone, re-queries every owned firewall name, and checks all six certificate
+store paths after removal. Any failure reports `FILTER_CLEANUP_FAILED`, attempts
+remaining stages and retains ownership records for external retry. Only complete
+success deletes the private directory. SIGINT, SIGTERM and the lifetime bound use
+the same teardown and exit unsuccessfully; the path removes signal listeners and
+coalesces overlapping teardown requests. Cancellation requests child termination
+and waits for process close, not just the kill request, before removing state;
+no subsequent setup command can start after cancellation. Cleanup also recovers
+certificates by the reserved subjects and deletes owned CNG containers when
+interruption prevented the certificate or thumbprint from being persisted. The workflow's always-cleanup invokes
+`node scripts/ci-windows-filter.mjs --cleanup` even when board cleanup fails.
+External cleanup restores redirection before stopping the recorded Node owner,
+checking PID, process name and start ticks; certificates are removed last.
+The distro is not unregistered.
+
+Tests cover generated ASCII PowerShell, DER loading using test-time OpenSSL
+credentials, byte-identical hosts round trips (CRLF, LF, missing final newline,
+BOM), source classification, baseline/delta subtraction, actual product phase
+ordering, cached results, injected product-failure propagation, controlled
+before/after probes, IPv4 exclusion edges, slow-child signal/lifetime paths,
+cleanup success/failure and cleaned environments using injected processes.
+Listener tests cover verified TLS piping, SNI refusal, upstream trust, counting,
+idle timeout and connection limits. OpenSSL absence skips certificate-dependent
+tests; listeners require local socket permission. Actual Windows PowerShell 5.1
+key export, Hyper-V enforcement, WSL reachability and full filtered installation
+still require a hosted Windows dispatch. A red product result is a separate
+product finding, never a reason to weaken fixture assertions.
 
 ### Windows A2 feasibility probe
 
