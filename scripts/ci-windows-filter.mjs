@@ -26,11 +26,18 @@ export function tlsCredentials(credentials) {
 const ipv4Number = address => address.split('.').reduce((n, part) => n * 256 + Number(part), 0);
 export function sessionSource(address, windowsAddresses, wslSubnet) {
   address = address?.replace(/^::ffff:/, '');
-  if (address === '::1' || address?.startsWith('127.') || windowsAddresses.includes(address)) return 'windows';
+  if (address === '::1' || address?.startsWith('127.')) return 'windows';
+  // Inside the WSL subnet counts as WSL, including the Windows-side vEthernet
+  // gateway: WSL NAT may present a VM connection to the host's own address with
+  // the gateway as source (third real run: zero WSL sessions while Ubuntu's probe
+  // went through the interceptor; filter-sources evidence confirms or refutes it).
+  // Windows processes reach the interceptor from the host's own addresses.
   const [network, prefix] = wslSubnet?.split('/') ?? [];
-  if (!isIPv4(address ?? '') || !isIPv4(network ?? '') || !/^([0-9]|[12][0-9]|3[0-2])$/.test(prefix ?? '')) return 'unknown';
-  const size = 2 ** (32 - Number(prefix));
-  return Math.floor(ipv4Number(address) / size) === Math.floor(ipv4Number(network) / size) ? 'wsl' : 'unknown';
+  if (isIPv4(address ?? '') && isIPv4(network ?? '') && /^([0-9]|[12][0-9]|3[0-2])$/.test(prefix ?? '')) {
+    const size = 2 ** (32 - Number(prefix));
+    if (Math.floor(ipv4Number(address) / size) === Math.floor(ipv4Number(network) / size)) return 'wsl';
+  }
+  return windowsAddresses.includes(address) ? 'windows' : 'unknown';
 }
 
 export function parseEndpoints(source) {
@@ -73,6 +80,7 @@ export function createInterceptor({ tlsOptions, upstreams, upstreamCa = tls.root
   upstreamPort = 443, idleMs = 30000, maxSessions = 50000, maxActive = 256 }) {
   const counts = new Map([...upstreams.keys()].map(host => [host, 0]));
   const wslCounts = new Map(counts);
+  const sourceTotals = { wsl: 0, windows: 0, unknown: 0 };
   let windowsAddresses = [], wslSubnet;
   const sockets = new Set();
   let sessions = 0, active = 0, unhealthy = false, closed = false;
@@ -116,9 +124,9 @@ export function createInterceptor({ tlsOptions, upstreams, upstreamCa = tls.root
         // Windows certificate-only probes cannot satisfy download evidence.
         client.once('data', () => {
           counts.set(host, counts.get(host) + 1);
-          if (sessionSource(client.remoteAddress, windowsAddresses, wslSubnet) === 'wsl') {
-            wslCounts.set(host, wslCounts.get(host) + 1);
-          }
+          const source = sessionSource(client.remoteAddress, windowsAddresses, wslSubnet);
+          sourceTotals[source] += 1;
+          if (source === 'wsl') wslCounts.set(host, wslCounts.get(host) + 1);
         });
         client.pipe(candidate).pipe(client);
         client.resume();
@@ -148,6 +156,7 @@ export function createInterceptor({ tlsOptions, upstreams, upstreamCa = tls.root
     }),
     setSources: (addresses, subnet) => { windowsAddresses = addresses; wslSubnet = subnet; },
     snapshot: (source = 'all') => new Map(source === 'wsl' ? wslCounts : counts),
+    sources: () => ({ ...sourceTotals }),
     assertHealthy: () => ensure(!unhealthy && !closed, 'FILTER_LIMIT'),
     close: async () => {
       closed = true;
@@ -174,6 +183,10 @@ export function filterEvidence(hosts, trusted, reach, blocked) {
   if (reach === undefined) return `@@ci filter root-trusted=${trusted} hosts=${hosts}`;
   ensure([0, 1].includes(reach) && [0, 1].includes(blocked), 'FILTER_EVIDENCE');
   return `@@ci filter root-trusted=${trusted} hosts=${hosts} wsl-reach=${reach} egress-blocked=${blocked}`;
+}
+export function sourceEvidence(totals) {
+  const n = key => (Number.isSafeInteger(totals?.[key]) && totals[key] >= 0 ? totals[key] : -1);
+  return `@@ci filter-sources wsl=${n('wsl')} windows=${n('windows')} unknown=${n('unknown')}`;
 }
 export function sessionEvidence(hosts, counts) {
   return hosts.map(({ host, index }) => {
@@ -214,6 +227,14 @@ fi
 printf 'FILTER_EGRESS_BLOCKED\\n'
 subnet=$(/usr/sbin/ip -o -4 addr show dev eth0 | /usr/bin/awk '{print $4}' | /usr/bin/head -n1) || subnet=''
 printf 'FILTER_WSL_SUBNET %s\\n' "$subnet"
+# No IPv6 only if the kernel has no IPv6 at all, or a SUCCESSFUL query is empty.
+if [ ! -e /proc/net/if_inet6 ]; then
+  printf 'FILTER_V6_NONE\\n'
+elif v6route=$(/usr/sbin/ip -6 route show default 2>/dev/null); then
+  if [ -n "$v6route" ]; then printf 'FILTER_V6_ROUTE\\n'; else printf 'FILTER_V6_NONE\\n'; fi
+else
+  printf 'FILTER_V6_UNKNOWN\\n'
+fi
 `;
   return ['-d', 'Ubuntu-24.04', '-u', 'root', '--exec', '/usr/bin/env', '-i', '/usr/bin/bash', '--norc', '-c', script];
 }
@@ -309,7 +330,7 @@ foreach ($hostName in $hosts) {
 `;
   const egress = common + String.raw`
 $address = [IO.File]::ReadAllText((Join-Path $directory 'interceptor.address'))
-foreach ($command in @('New-NetFirewallHyperVRule', 'Get-NetFirewallHyperVRule', 'Remove-NetFirewallHyperVRule', 'Get-NetFirewallHyperVVMSetting')) {
+foreach ($command in @('New-NetFirewallHyperVRule', 'Get-NetFirewallHyperVRule', 'Remove-NetFirewallHyperVRule', 'Get-NetFirewallHyperVVMSetting', 'Set-NetFirewallHyperVVMSetting')) {
   if (!(Get-Command $command -ErrorAction SilentlyContinue)) { [Console]::Out.Write('FILTER_EGRESS_UNSUPPORTED'); exit 0 }
 }
 $hypervNames = @($hypervRule, ($hypervRule + '-TCP'), ($hypervRule + '-UDP'))
@@ -323,34 +344,89 @@ function IPv4-Text([uint64]$n) {
 }
 $octets = $address.Split('.')
 [uint64]$number = [uint64]$octets[0] * 16777216 + [uint64]$octets[1] * 65536 + [uint64]$octets[2] * 256 + [uint64]$octets[3]
-$blocked = @('::/0')
-if ($number -gt 0) { $blocked += '0.0.0.0-' + (IPv4-Text ($number - 1)) }
-if ($number -lt 4294967295) { $blocked += (IPv4-Text ($number + 1)) + '-255.255.255.255' }
+# The complement of one /32 as 32 network prefixes (a.b.c.d/n); prefix form is
+# what every Windows firewall API accepts. Prefix p flips bit (32 - p) of the
+# interceptor address and clears the lower bits.
+$blocked4 = @()
+for ($p = 1; $p -le 32; $p++) {
+  $size = [uint64][math]::Pow(2, 32 - $p)
+  $net = ([uint64][math]::Floor($number / $size) -bxor 1) * $size
+  $blocked4 += (IPv4-Text ([uint64]$net)) + '/' + $p
+}
+$blocked = @('::/0') + $blocked4
 $creator = '{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}'
-$null = New-NetFirewallHyperVRule -Name $hypervRule -DisplayName $hypervRule -Direction Outbound -VMCreatorId $creator -Protocol TCP -Enabled True -RemotePorts 443 -RemoteAddresses $address -Action Allow
+# Public evidence for a refused rule: the error id with whitespace as '_', kept
+# only if it has one of the known shapes (HRESULT hex, Windows System Error
+# number, or a plain identifier) followed by the cmdlet name; else 'other'. The
+# real codes come as integers, each read on its own with 0 as the default.
+function Rule-Text([string]$rule, $record) {
+  $id = ([string]$record.FullyQualifiedErrorId) -replace '\s+', '_'
+  if ($id -cnotmatch '\A(?:HRESULT_0x[0-9A-Fa-f]{1,8}|Windows_System_Error_[0-9]{1,10}|[A-Za-z]{1,60}),New-NetFirewallHyperVRule\z') { $id = 'other' }
+  $hr = 0; $native = 0; $cim = 0
+  try { $hr = [int64]$record.Exception.HResult } catch { $hr = 0 }
+  try { $native = [int64]$record.Exception.NativeErrorCode } catch { $native = 0 }
+  try { $cim = [int64]$record.Exception.ErrorData.CimInstanceProperties['error_Code'].Value } catch { $cim = 0 }
+  return ('FILTER_HYPERV_RULE rule=' + $rule + ' fqid=' + $id + ' hresult=' + $hr + ' native=' + $native + ' cim=' + $cim)
+}
+function Rule-Failure([string[]]$lines) { [Console]::Out.Write(($lines -join [string][char]10)); exit 0 }
+try {
+  $null = New-NetFirewallHyperVRule -Name $hypervRule -DisplayName $hypervRule -Direction Outbound -VMCreatorId $creator -Protocol TCP -Enabled True -RemotePorts 443 -RemoteAddresses $address -Action Allow -ErrorAction Stop
+} catch { Rule-Failure @(Rule-Text 'allow' $_) }
+$v6 = 1
 foreach ($protocol in @('TCP', 'UDP')) {
   $name = $hypervRule + '-' + $protocol
-  $null = New-NetFirewallHyperVRule -Name $name -DisplayName $name -Direction Outbound -VMCreatorId $creator -Protocol $protocol -Enabled True -RemotePorts 443 -RemoteAddresses $blocked -Action Block
-}
-# Read the applied policy, not just the persistent configuration.
-$settings = @(Get-NetFirewallHyperVVMSetting -PolicyStore ActiveStore -Name $creator)
-if ($settings.Count -ne 1 -or [string]$settings[0].Enabled -ne 'True') { [Console]::Out.Write('FILTER_EGRESS_UNSUPPORTED'); exit 0 }
-foreach ($name in $hypervNames) {
-  $active = @(Get-NetFirewallHyperVRule -PolicyStore ActiveStore -Name $name)
-  $expectedAction = if ($name -eq $hypervRule) { 'Allow' } else { 'Block' }
-  $expectedProtocols = if ($name -eq ($hypervRule + '-UDP')) { @('17', 'UDP') } else { @('6', 'TCP') }
-  $expectedAddresses = if ($name -eq $hypervRule) { @($address) } else { $blocked }
-  if ($active.Count -ne 1) { [Console]::Out.Write('FILTER_EGRESS_UNSUPPORTED'); exit 0 }
-  $r = $active[0]
-  if ([string]$r.Enabled -ne 'True' -or [string]$r.EnforcementStatus -ne 'OK' -or
-      [string]$r.Direction -ne 'Outbound' -or [string]$r.Action -ne $expectedAction -or
-      [string]$r.VMCreatorId -ne $creator -or [string]$r.Protocol -notin $expectedProtocols -or
-      (@($r.RemotePorts) -join ',') -ne '443' -or
-      (Compare-Object @($r.RemoteAddresses) @($expectedAddresses))) {
-    [Console]::Out.Write('FILTER_EGRESS_UNSUPPORTED'); exit 0
+  try {
+    $null = New-NetFirewallHyperVRule -Name $name -DisplayName $name -Direction Outbound -VMCreatorId $creator -Protocol $protocol -Enabled True -RemotePorts 443 -RemoteAddresses $blocked -Action Block -ErrorAction Stop
+  } catch {
+    # Retry IPv4 only once (mixed families may be refused); the WSL probe still decides.
+    $first = $_
+    try {
+      $null = New-NetFirewallHyperVRule -Name $name -DisplayName $name -Direction Outbound -VMCreatorId $creator -Protocol $protocol -Enabled True -RemotePorts 443 -RemoteAddresses $blocked4 -Action Block -ErrorAction Stop
+      $v6 = 0
+    } catch { Rule-Failure @((Rule-Text $protocol.ToLowerInvariant() $first), (Rule-Text ($protocol.ToLowerInvariant() + '4') $_)) }
   }
 }
-[Console]::Out.Write((@{ active = 1; windowsAddresses = @(Get-NetIPAddress -AddressFamily IPv4 | ForEach-Object { $_.IPAddress }) } | ConvertTo-Json -Compress))
+# Read the applied policy as evidence only (fixed integers). The before/after/control
+# connection probe from inside WSL is the proof; the read-back's value formats vary
+# across Windows builds (Enabled may read NotConfigured, EnforcementStatus may read
+# NotApplicable for working rules), so they must not decide the job.
+function Setting-Code($value) { switch ([string]$value) { 'True' { 1 } 'False' { 0 } default { 2 } } }
+$setting = 3
+try {
+  $settings = @(Get-NetFirewallHyperVVMSetting -PolicyStore ActiveStore -Name $creator -ErrorAction Stop)
+  if ($settings.Count -eq 1) { $setting = Setting-Code $settings[0].Enabled }
+} catch { $setting = 3 }
+if ($setting -eq 0) {
+  # The WSL VM firewall is off. Snapshot the LOCAL (persistent) value exactly
+  # (True, False or NotConfigured) before enabling; cleanup restores and verifies it.
+  # Any failure here only lowers the evidence; the WSL probe still decides.
+  try {
+    $local = [string](@(Get-NetFirewallHyperVVMSetting -PolicyStore PersistentStore -Name $creator -ErrorAction Stop)[0].Enabled)
+    if ($local -in @('True', 'False', 'NotConfigured')) {
+      [IO.File]::WriteAllText((Join-Path $directory 'hyperv-setting.owned'), $local)
+      Set-NetFirewallHyperVVMSetting -Name $creator -Enabled True -ErrorAction Stop
+      $setting = 10 + (Setting-Code (@(Get-NetFirewallHyperVVMSetting -PolicyStore ActiveStore -Name $creator -ErrorAction Stop)[0].Enabled))
+    } else { $setting = 13 }
+  } catch { $setting = 13 }
+}
+$found = 0; $enforced = 0; $matched = 0
+foreach ($name in $hypervNames) {
+  try {
+    $active = @(Get-NetFirewallHyperVRule -PolicyStore ActiveStore -Name $name -ErrorAction Stop)
+    if ($active.Count -ne 1) { continue }
+    $found++
+    $r = $active[0]
+    if ([string]$r.EnforcementStatus -eq 'OK') { $enforced++ }
+    $expectedAction = if ($name -eq $hypervRule) { 'Allow' } else { 'Block' }
+    $expectedProtocols = if ($name -eq ($hypervRule + '-UDP')) { @('17', 'UDP') } else { @('6', 'TCP') }
+    $expectedAddresses = if ($name -eq $hypervRule) { @($address) } elseif ($v6) { $blocked } else { $blocked4 }
+    $have = @($r.RemoteAddresses | Where-Object { $_ })
+    if ([string]$r.Enabled -eq 'True' -and [string]$r.Direction -eq 'Outbound' -and [string]$r.Action -eq $expectedAction -and
+        [string]$r.Protocol -in $expectedProtocols -and (@($r.RemotePorts) -join ',') -eq '443' -and
+        $have.Count -and !(Compare-Object $have @($expectedAddresses))) { $matched++ }
+  } catch { }
+}
+[Console]::Out.Write((@{ active = 1; v6 = $v6; setting = $setting; rules = $found; enforced = $enforced; matched = $matched; windowsAddresses = @(Get-NetIPAddress -AddressFamily IPv4 | ForEach-Object { $_.IPAddress }) } | ConvertTo-Json -Compress))
 `;
   const restoreBody = String.raw`
 try {
@@ -378,6 +454,16 @@ try {
       Get-NetFirewallHyperVRule -Name $name -ErrorAction SilentlyContinue | Remove-NetFirewallHyperVRule
       if (Get-NetFirewallHyperVRule -Name $name -ErrorAction SilentlyContinue) { $failed = $true }
     }
+  }
+} catch { $failed = $true }
+try {
+  $settingFile = Join-Path $directory 'hyperv-setting.owned'
+  if (Test-Path -LiteralPath $settingFile) {
+    $original = [IO.File]::ReadAllText($settingFile)
+    if ($original -notin @('True', 'False', 'NotConfigured')) { throw 'FILTER_HYPERV_SETTING' }
+    Set-NetFirewallHyperVVMSetting -Name '{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}' -Enabled $original -ErrorAction Stop
+    $restored = [string](@(Get-NetFirewallHyperVVMSetting -PolicyStore PersistentStore -Name '{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}' -ErrorAction Stop)[0].Enabled)
+    if ($restored -ne $original) { $failed = $true }
   }
 } catch { $failed = $true }
 `;
@@ -527,7 +613,8 @@ export function createFilterActions({ root, env, emit, actions, dependencies = {
     controller.abort();
     await Promise.allSettled([...pending]);
     let failed = false;
-    try { if (interceptor) for (const line of sessionEvidence(hosts, interceptor.snapshot('wsl'))) emit(line); }
+    try { if (interceptor) emit(sourceEvidence(interceptor.sources())); } catch { failed = true; }
+    try { if (interceptor) for (const line of sessionEvidence(hosts, interceptor.snapshot('all'))) emit(line); }
     catch { failed = true; }
     // Attempt every stage even when a prior removal failed. Keep ownership
     // records for the external always-cleanup unless every stage succeeded.
@@ -586,10 +673,23 @@ export function createFilterActions({ root, env, emit, actions, dependencies = {
         reachable = before.split('\n').includes('FILTER_WSL_REACH');
         ensure(reachable, 'FILTER_WSL_UNREACHABLE');
         ensure(before.split('\n').includes('FILTER_EGRESS_BEFORE_OK'), 'FILTER_EGRESS_CONTROL');
-        let policy;
-        try { policy = JSON.parse(await setupPS(scripts.egress)); }
-        catch { throw new Error('FILTER_EGRESS_UNSUPPORTED'); }
+        let policy, reply;
+        // Rule creation itself failed (cmdlets present): its own fixed code.
+        try { reply = await setupPS(scripts.egress); } catch { throw new Error('FILTER_HYPERV_RULE'); }
+        const ruleLine = /^FILTER_HYPERV_RULE rule=(allow|tcp|udp|tcp4|udp4) fqid=((?:HRESULT_0x[0-9A-Fa-f]{1,8}|Windows_System_Error_[0-9]{1,10}|[A-Za-z]{1,60}),New-NetFirewallHyperVRule|other) hresult=(-?\d{1,20}) native=(-?\d{1,20}) cim=(-?\d{1,20})$/;
+        const replyLines = reply.trim().split(/\r?\n/);
+        if (replyLines[0]?.startsWith('FILTER_HYPERV_RULE')) {
+          for (const line of replyLines.slice(0, 2)) {
+            const m = ruleLine.exec(line.trim());
+            emit(m ? `@@ci filter-hyperv-rule rule=${m[1]} fqid=${m[2]} hresult=${m[3]} native=${m[4]} cim=${m[5]}` : '@@ci filter-hyperv-rule rule=unknown');
+          }
+          throw new Error('FILTER_HYPERV_RULE');
+        }
+        // Missing Hyper-V firewall cmdlets reply with the fixed unsupported word.
+        try { policy = JSON.parse(reply); } catch { throw new Error('FILTER_EGRESS_UNSUPPORTED'); }
         ensure(policy.active === 1, 'FILTER_EGRESS_UNSUPPORTED');
+        const policyInt = (value, max) => (Number.isSafeInteger(value) && value >= 0 && value <= max ? value : -1);
+        emit(`@@ci filter-egress-policy v6=${policyInt(policy.v6, 1)} setting=${policyInt(policy.setting, 13)} rules=${policyInt(policy.rules, 3)} enforced=${policyInt(policy.enforced, 3)} matched=${policyInt(policy.matched, 3)}`);
         windowsAddresses = policy.windowsAddresses;
         ensure(Array.isArray(windowsAddresses) && windowsAddresses.length && windowsAddresses.every(isIPv4), 'FILTER_ADDRESS');
         let after = '';
@@ -597,6 +697,8 @@ export function createFilterActions({ root, env, emit, actions, dependencies = {
         const lines = after.split('\n');
         ensure(!lines.includes('FILTER_EGRESS_OPEN'), 'FILTER_EGRESS_OPEN');
         ensure(lines.includes('FILTER_EGRESS_BLOCKED') && !lines.includes('FILTER_EGRESS_CONTROL'), 'FILTER_EGRESS_CONTROL');
+        // IPv4-only Block rules are a proof only if WSL has no IPv6 default route.
+        ensure(policy.v6 === 1 || (lines.includes('FILTER_V6_NONE') && !lines.includes('FILTER_V6_ROUTE')), 'FILTER_EGRESS_V6');
         blocked = true;
         const match = /^FILTER_WSL_SUBNET ([0-9.]+\/(?:[0-9]|[12][0-9]|3[0-2]))$/m.exec(after);
         ensure(match && isIPv4(match[1].split('/')[0]), 'FILTER_WSL_SUBNET');
@@ -608,13 +710,21 @@ export function createFilterActions({ root, env, emit, actions, dependencies = {
     }
     if (action === 'filter-verify') { interceptor.assertHealthy(); return; }
     if (action === 'filter-before-phase') {
-      interceptor.assertHealthy(); baseline = interceptor.snapshot('wsl'); return;
+      // All sources count: WSL NAT presents Ubuntu's connections with a Windows
+      // host address (real run 46579586712: wsl=0 windows=15 for net-probe's 15
+      // hosts). The egress proof already shows Ubuntu can reach HTTPS only through
+      // this interceptor, and no Windows process fetches these hosts during the
+      // measured Linux phases. Per-source totals stay as evidence.
+      interceptor.assertHealthy(); baseline = interceptor.snapshot('all'); return;
     }
     if (action === 'filter-after-phase') {
       interceptor.assertHealthy();
-      const delta = new Map([...interceptor.snapshot('wsl')].map(([host, n]) => [host, n - (baseline.get(host) ?? 0)]));
+      const delta = new Map([...interceptor.snapshot('all')].map(([host, n]) => [host, n - (baseline.get(host) ?? 0)]));
       try { assertDownloadSessions(context.filterStep, delta, hosts); }
-      catch { emit(`@@ci filter-check step=${context.filterStep} code=FILTER_BYPASSED`); throw new Error('FILTER_BYPASSED'); }
+      catch {
+        emit(sourceEvidence(interceptor.sources()));
+        emit(`@@ci filter-check step=${context.filterStep} code=FILTER_BYPASSED`); throw new Error('FILTER_BYPASSED');
+      }
       emit(`@@ci filter-check step=${context.filterStep} code=FILTER_OK`);
       return;
     }

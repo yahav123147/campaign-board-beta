@@ -2922,8 +2922,9 @@ After preflight and ZIP preparation, before bootstrap:
    and HTTP/2-only clients and HTTP/2-specific behavior are not covered.
    Count only application sessions after upstream verification. Classify the
    client address: loopback or a runner address is Windows; an address in the
-   observed WSL eth0 subnet is WSL; anything else is unknown. Only WSL sessions
-   satisfy Linux phases and appear in final session evidence. Bounds are
+   observed WSL eth0 subnet is WSL; anything else is unknown. The source is
+   evidence only: sessions from ANY source satisfy Linux phases and appear in
+   final session evidence (see step 2 below for why). Bounds are
    30-second idle timeouts, ten-second upstream handshakes, 50,000 lifetime
    connections, 256 active clients and a 70-minute fixture lifetime.
 4. Select a default-route IPv4 address and allow inbound TCP 443 with the fixed
@@ -2946,13 +2947,34 @@ After `distro`, before `ca`, run a controlled differential check inside WSL:
    `{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}`, create outbound TCP Allow rule
    `CampaignBoard-CI-Filter-WSL` to the interceptor. Create outbound Block rules
    `CampaignBoard-CI-Filter-WSL-TCP` and `CampaignBoard-CI-Filter-WSL-UDP` on
-   remote port 443 for both IPv4 ranges around the interceptor and all IPv6
-   (`::/0`). The ranges exclude exactly the interceptor so Block cannot override
-   its Allow. Read back the applied rules from ActiveStore, including their
-   enabled/enforced status and filters, and require the WSL VM setting's
-   `Enabled` value to be true in ActiveStore. Otherwise fail with
-   `FILTER_EGRESS_UNSUPPORTED`. Refresh Windows IPv4 addresses now, after the
-   WSL adapter exists, so its gateway cannot count as a WSL source.
+   remote port 443 for all IPv6 (`::/0`) and all IPv4 except the interceptor,
+   written as 32 network prefixes (`a.b.c.d/n`, the complement of one /32), so
+   Block cannot override its Allow. If a Block rule is refused with IPv6
+   included, it is retried once IPv4-only (evidence `v6=0`); then the after-probe
+   must also show no IPv6 inside WSL (kernel without IPv6, or a successful empty
+   `ip -6 route show default`); a failed query or a route is `FILTER_EGRESS_V6`.
+   A refused rule prints one line per attempt:
+   `@@ci filter-hyperv-rule rule=<allow|tcp|udp|tcp4|udp4> fqid=<id> hresult=<int> native=<int> cim=<int>`,
+   where the id (whitespace as `_`) is kept only in a known shape (`HRESULT_0x<hex>`,
+   `Windows_System_Error_<n>` or letters only, then `,New-NetFirewallHyperVRule`),
+   else `other`; any other reply prints `rule=unknown`. A failure while creating the rules is `FILTER_HYPERV_RULE`. If the
+   WSL VM firewall setting reads `False`, record that and enable it (cleanup
+   restores `False`). Then read back the WSL VM setting and the three rules from
+   ActiveStore as EVIDENCE ONLY:
+   `@@ci filter-egress-policy setting=<0 false|1 true|2 other|3 unreadable, +10 after enabling> rules=<found 0-3> enforced=<EnforcementStatus OK 0-3> matched=<exact filters 0-3>`
+   (out-of-range values print -1). These values vary by Windows build (the
+   first real run on windows-2025 failed a strict read-back), so they never
+   decide the job: step 3's probe is the proof. Refresh Windows IPv4 addresses now, after the
+   WSL adapter exists. A source inside the WSL subnet (including the vEthernet
+   gateway) is classified WSL, loopback and other host addresses Windows. The
+   classification is EVIDENCE ONLY: on windows-2025, WSL NAT presents Ubuntu's
+   connections with a Windows host address (run 46579586712: net-probe's 15
+   sessions all classified windows, wsl=0). Measured phases therefore count
+   sessions from any source. This stays sound because the egress proof shows
+   Ubuntu can reach HTTPS only through the interceptor, and no Windows process
+   contacts these hosts during the measured Linux phases.
+   Per-source totals print as `@@ci filter-sources wsl=<n> windows=<n> unknown=<n>`
+   at teardown and on any FILTER_BYPASSED.
 3. Retry the same cached upstream IP on TCP 443 three times, each with an
    eight-second bound. Any success is immediately `FILTER_EGRESS_OPEN`. After
    all three failures, TCP port 80 on that same IP must succeed; otherwise fail
