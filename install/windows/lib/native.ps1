@@ -94,7 +94,7 @@ function Get-AddTypeTempDirectory {
             }
         }
         $path = New-AddTypeTempDirectory
-        $json = @{ version = 1; path = $path } | ConvertTo-Json -Compress
+        $json = @{ version = 1; path = $path } | ConvertTo-Json -Depth 20 -Compress
         Write-NetworkPrivateBytes -Path $recordPath -Bytes ([Text.Encoding]::UTF8.GetBytes($json))
         return $path
     } finally { $lock.Dispose() }
