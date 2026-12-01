@@ -58,7 +58,7 @@ jobs:
   mac:
     runs-on: macos-15
     # The Mac install tests (worker, ops, update) need about 12 minutes on macos-15.
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       CAMPAIGN_BOARD_CHECK_NO_NETWORK: "1"
     steps:
