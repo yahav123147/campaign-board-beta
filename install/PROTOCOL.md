@@ -705,7 +705,7 @@ may be absent from the Linux namespace; writes to the visible read-only fixture
 must still be denied. The new check never includes paths or child output in
 its summary. `finish.mjs doctor-result` accepts validated ids without an
 allowlist; the shared Mac/Linux finish path maps this id to the plain Hebrew
-`doctor.fail.python-sandbox` catalog line. Repair is `board.sh start python`,
+`doctor.fail.python_sandbox` catalog line. Repair is `board.sh start python`,
 `board.sh wait python`, then `board.sh doctor`; continued failure goes to
 `board.sh support-bundle --reveal`.
 

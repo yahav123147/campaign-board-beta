@@ -444,7 +444,7 @@ cb_finish_node() {
 cb_message() { printf 'catalog=%s\\n' "$1"; }
 cb_doctor_body`, [process.execPath, base]);
     expect(r.status).toBe(1);
-    expect(r.stdout).toBe("catalog=doctor.fail.python-sandbox\n");
+    expect(r.stdout).toBe("catalog=doctor.fail.python_sandbox\n");
     const logged = JSON.parse(fs.readFileSync(path.join(env.CAMPAIGN_BOARD_STATE_DIR!, "logs/doctor.log"), "utf8"));
     expect(logged.checks.map((check: { id: string }) => check.id)).toEqual(["python-sandbox"]);
   });

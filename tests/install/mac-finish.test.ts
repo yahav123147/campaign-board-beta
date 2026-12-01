@@ -491,7 +491,7 @@ const link=fs.link; fs.link=async(...args)=>{await link(...args); process.kill(p
       checks: [{ id: "python-sandbox", status: "fail", summary: "private-canary", action: "UNTRUSTED" }] }));
     const r = command("doctor"); result(r, "DOCTOR_FAIL", 20);
     const catalog = JSON.parse(read(path.join(root, "install/messages-he.json")));
-    expect(r.stdout).toContain(catalog["doctor.fail.python-sandbox"]);
+    expect(r.stdout).toContain(catalog["doctor.fail.python_sandbox"]);
     expect(r.stdout).not.toMatch(/python-sandbox|private-canary|UNTRUSTED/);
   });
   it("bounds a hung doctor and removes its temporary output", () => {

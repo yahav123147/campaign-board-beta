@@ -130,7 +130,7 @@ cb_doctor_body() {
     while IFS= read -r cb_id; do
         [[ $cb_id =~ ^[a-z0-9-]{1,40}$ ]] || continue
         if [ "$cb_id" = python-sandbox ]; then
-            cb_message doctor.fail.python-sandbox || return 2
+            cb_message doctor.fail.python_sandbox || return 2
         else
             cb_message doctor.fail "id=$cb_id" || return 2
         fi
