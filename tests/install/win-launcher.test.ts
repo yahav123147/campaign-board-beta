@@ -38,7 +38,7 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)("WSL v
     base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "board-launch ")));
     root = path.join(base, "campaign-board"); state = path.join(base, "state");
     fs.cpSync(path.join(repo, "install"), path.join(root, "install"), { recursive: true });
-    env = { ...process.env, CAMPAIGN_BOARD_TEST: "1", CAMPAIGN_BOARD_STATE_DIR: state, CAMPAIGN_BOARD_HTTP_SECONDS: "1" };
+    env = { ...process.env, CAMPAIGN_BOARD_TEST: "1", CAMPAIGN_BOARD_STATE_DIR: state, CAMPAIGN_BOARD_HTTP_SECONDS: "1", NEXT_TELEMETRY_DISABLED: "0" };
     const fake = (name: string, body: string) => { const file = path.join(base, name); write(file, '#!/bin/bash\n' + body + '\n', 0o700); env[`CAMPAIGN_BOARD_${name.toUpperCase()}`] = file; return file; };
     fake("uname", 'case "$1" in -s) echo Linux ;; -m) echo x86_64 ;; esac');
     env.CAMPAIGN_BOARD_OS_RELEASE = path.join(base, "os-release"); write(env.CAMPAIGN_BOARD_OS_RELEASE, 'ID=ubuntu\nVERSION_ID="24.04"\n');
@@ -65,7 +65,7 @@ if (args[1] === 'port') { if (fs.existsSync(base + '/ports-busy')) process.exit(
 const r = cp.spawnSync(${JSON.stringify(process.execPath)}, args, {stdio:'inherit'}); process.exit(r.status ?? 2);
 `, 0o700);
     write(path.join(root, ".env.local"), 'PREVIEW_PORT=4326\n');
-    write(path.join(root, "node_modules/.bin/next"), `#!/bin/bash\nprintf '%s\\n' "$@" "$PATH" "$PREVIEW_PORT" >> ${quote(path.join(base, "next.args"))}\nprintf '%s' "\${CAMPAIGN_BOARD_POWERSHELL_PATH-unset}" > ${quote(path.join(base, "next.powershell"))}\nwhile [ ! -f ${quote(path.join(base, "release"))} ]; do /bin/sleep .1; done\n`, 0o700);
+    write(path.join(root, "node_modules/.bin/next"), `#!/bin/bash\nprintf '%s\\n' "$@" "$PATH" "$PREVIEW_PORT" >> ${quote(path.join(base, "next.args"))}\nprintf '%s' "\${CAMPAIGN_BOARD_POWERSHELL_PATH-unset}" > ${quote(path.join(base, "next.powershell"))}\nprintf '%s' "\${NEXT_TELEMETRY_DISABLED-unset}" > ${quote(path.join(base, "next.telemetry"))}\nwhile [ ! -f ${quote(path.join(base, "release"))} ]; do /bin/sleep .1; done\n`, 0o700);
     // The shared protocol identity implementation has its own platform tests.
     fs.appendFileSync(path.join(root, "install/lib/protocol.sh"), `\ncb_proc_started() { /usr/bin/perl -e 'exit(kill(0,$ARGV[0]) ? 0 : 1)' "$1" || return 1; printf 'fixture:%s\\n' "$1"; }\n`);
   });
@@ -87,6 +87,7 @@ const r = cp.spawnSync(${JSON.stringify(process.execPath)}, args, {stdio:'inheri
   it("starts once, publishes its record, reopens the browser and cleans up on normal exit", async () => {
     const first = start(); await until(() => fs.existsSync(path.join(base, 'browser.args')));
     const record = JSON.parse(read(path.join(state, 'server.json')));
+    expect(read(path.join(base, 'next.telemetry'))).toBe('1');
     expect(record).toEqual({ pid: expect.any(Number), started: `fixture:${record.pid}`, port: 4310, boardRoot: root });
     expect(read(path.join(base, 'next.args'))).toContain('dev\n-H\n127.0.0.1\n--port\n4310\n');
     expect(JSON.parse(read(path.join(base, 'doctor.args'))).env.PORT).toBe('4310');

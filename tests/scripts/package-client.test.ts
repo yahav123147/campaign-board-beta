@@ -18,6 +18,7 @@ const execFileAsync = promisify(execFile);
 const temporaryRoots: string[] = [];
 
 const installerFiles = [
+  "install/windows/predecessors.txt", "install/wsl/update.py", "install/wsl/update.sh",
   "install/windows/bootstrap.ps1",
   "install/windows/board.ps1",
   "install/windows/worker.ps1",
@@ -534,10 +535,11 @@ it("golden-hash fixture is portable across native platforms", async () => {
   const digest = (data: Buffer) => createHash("sha256").update(data).digest("hex");
   const zipHash = digest(await fs.readFile(result.zip));
   const tarHash = digest(gunzipSync(await fs.readFile(result.archive)));
+  // Includes required update.py, update.sh and predecessors.txt fixture bytes.
   // Archive cleanup removes the installer ignore source and strips its comments.
   expect({ zipHash, tarHash }).toEqual({
-    zipHash: "4a09e31b684a6c98856d881c034ce7f7f24f6bc08f6280ddb8109c4af64711de",
-    tarHash: "88cdeea21daa9bc96e2a8b7670ebaf41892d358af0f9da1cf727a3f1b3d8be6f",
+    zipHash: "ba49e5f95b25d9e84eacf9981a612c1e857ff1299dcf0e1b3a03647ed88124a6",
+    tarHash: "49d2e6ec2b68475080b8f95cdf610815e844171503ef49778425236f857d3931",
   });
   expect(await fs.readFile(result.checksum.replace(/\.sha256$/, '.info'), 'utf8'))
     .toBe(`# tar ${tarHash}\n# zlib ${process.versions.zlib}\n`);

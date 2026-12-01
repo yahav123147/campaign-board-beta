@@ -105,6 +105,9 @@ describe("standalone check generator", () => {
     const clone = await fs.readFile("install/wsl/clone.sh", "utf8");
     for (const match of phases.matchAll(/New-PhaseResult '(?:ok|skip|fail|need-user)' '([A-Z][A-Z0-9_]+)'/g)) used.add(match[1]);
     for (const match of clone.matchAll(/["']((?:CLONE_[A-Z_]+|RUN_AS_ROOT))["']/g)) used.add(match[1]);
+    const updater = (await Promise.all(["install/wsl/update.py", "install/wsl/update.sh", "install/wsl/launch.sh"]
+      .map(file => fs.readFile(file, "utf8")))).join("\n");
+    for (const match of updater.matchAll(/(?:["']|cb_message )(UPDATE_[A-Z_]+)\b/g)) used.add(match[1]);
     // Every terminal Linux code needs a direct Windows catalog entry too.
     const linuxSources = (await Promise.all(["install/linux/run.sh", "install/lib/tools.sh", "install/mac/finish.sh",
       ...["node", "python", "claude-install", "claude-status", "deps", "browser", "configure"].map(step => `install/steps/${step}.sh`)]

@@ -287,7 +287,7 @@ describe('Windows release', () => {
     const cli = path.resolve('scripts/release-windows.mjs');
     const prepared = await exec(process.execPath, [cli, 'prepare', '--repo', options.repo, '--tag', options.tag], { cwd: root, env });
     const Y = prepared.stdout.match(/^Y=(.+)$/m)![1];
-    expect((await exec(process.execPath, [cli, 'check', Y], { cwd: root, env })).stdout).toContain('RELEASE_CHECK=ok');
+    expect((await exec(process.execPath, [cli, 'check', Y, '--offline'], { cwd: root, env })).stdout).toContain('RELEASE_CHECK=ok');
     const module = new URL('../../scripts/package-client.mjs', import.meta.url).href;
     await exec(process.execPath, ['--input-type=module', '-e', `import { buildReleaseZip } from ${JSON.stringify(module)}; await buildReleaseZip(${JSON.stringify({ root, commit: X, destination: path.join(root, 'dist/direct.zip') })});`], { cwd: root, env });
   }, 30000);

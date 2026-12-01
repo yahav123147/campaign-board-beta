@@ -2,6 +2,12 @@ name: Windows installation phases (Job A)
 
 on:
   workflow_dispatch:
+    inputs:
+      job:
+        description: "Job A (install) always runs; update-also adds the update job"
+        type: choice
+        default: update-also
+        options: [install, update-also]
 
 permissions:
   contents: read
@@ -51,4 +57,45 @@ jobs:
             }
           }
           # Cleanup is diagnostic only. The disposable runner keeps its distro.
+          exit 0
+
+  windows-update:
+    # Dispatch stays in this existing default-branch workflow; preview refs may
+    # add jobs here, but GitHub cannot dispatch a new preview-only workflow file.
+    if: github.event.repository.private == false && inputs.job != 'install'
+    runs-on: windows-2025
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Install dependencies
+        shell: powershell
+        run: npm ci
+      - name: Update published v0.1.0 and prove interrupted carry recovery
+        shell: powershell
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
+          CAMPAIGN_BOARD_CI_RUNNER: "1"
+        run: node scripts/ci-windows-install.mjs --update-from-published
+      - name: Stop board and publish update summary
+        if: always()
+        shell: powershell
+        env:
+          CAMPAIGN_BOARD_CI_RUNNER: "1"
+        run: |
+          try {
+            node scripts/ci-windows-install.mjs --cleanup-update
+          } finally {
+            $summary = Join-Path $env:RUNNER_TEMP 'job-update/summary.md'
+            if (Test-Path -LiteralPath $summary) {
+              $text = Get-Content -LiteralPath $summary -Raw -Encoding UTF8
+              [IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, $text, (New-Object Text.UTF8Encoding $false))
+            }
+          }
           exit 0

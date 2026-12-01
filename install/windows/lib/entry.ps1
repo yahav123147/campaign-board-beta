@@ -41,7 +41,7 @@ function Read-EntryText {
             # Without that reservation, a missing worker file is only provisional.
             $reservations = @()
             try {
-                if (!$ReservationHeld -and $Path -match '(selftest|distro-install|distro-version|ca|provision|clone|net-probe|node|python|claude-install|deps|browser|configure|doctor|login-wait)(\.started\.json|\.current|\.json)$') {
+                if (!$ReservationHeld -and $Path -match '(selftest|distro-install|distro-version|ca|provision|clone|advance|net-probe|node|python|claude-install|deps|browser|configure|doctor|login-wait)(\.started\.json|\.current|\.json)$') {
                     $base = Join-Path ([IO.Path]::GetDirectoryName($Path)) $Matches[1]
                     foreach ($suffix in @('.entry.lock', '.lock')) {
                         try { $reservations += [IO.File]::Open("$base$suffix", 'Open', 'ReadWrite', 'None') }

@@ -52,6 +52,7 @@ describe('Windows aggregate phase deadlines', () => {
       ca: [tls, install, 300000],
       // Candidate selection advances monotonically; include one extra saved-account user attempt.
       provision: [selection, install, packages, (candidates + 1) * rootAction, rootAction],
+      advance: [1500000], // Hard 1800 s aggregate cap; Get-PhaseTimeout clips every nested call.
       clone: [selection, owner, clone[0], clone[1], staging, clone[2]],
       'net-probe': [selection, owner, 120000, 120000, staging, 30000 + 20000 * hosts, cleanup],
       'login-wait': [Number(body(phases, 'Invoke-PhaseLoginWait').match(/\$deadline = (\d+)/)![1])],
@@ -62,6 +63,8 @@ describe('Windows aggregate phase deadlines', () => {
     const worker = body(await read('lib/worker.ps1'), 'Get-WorkerPhaseTimeout');
     const actual = Object.fromEntries([...worker.matchAll(/'?([a-z-]+)'? = @\(([\d, ]+)\)/g)].map(m => [m[1], m[2].split(',').map(Number)]));
     expect(actual).toEqual(expected);
+    expect(actual.advance.reduce((a, b) => a + b, 300000)).toBe(1800000);
+    expect(body(phases, 'Invoke-PhaseUpdate')).toContain('Get-PhaseTimeout 1800000');
     expect(worker).toContain('$deadline = 300000');
     expect(worker).toContain('foreach ($bound in $bounds[$Phase]) { $deadline += $bound }');
     expect(await read('worker.ps1')).toContain('(Get-WorkerPhaseTimeout $phase) - 60000');

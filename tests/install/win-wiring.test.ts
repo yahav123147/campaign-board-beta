@@ -1,8 +1,8 @@
 import fs from 'node:fs/promises';
 import { describe, expect, it } from 'vitest';
 
-const phases = ['distro-install', 'distro-version', 'ca', 'provision', 'clone', 'net-probe', 'node', 'python', 'claude-install', 'deps', 'browser', 'configure', 'doctor', 'login-wait'];
-const commands = ['status', 'enable-wsl', 'wait-enable-wsl', 'distro', 'network', 'source', 'claude-status', 'claude-login', 'shortcut', 'first-start', 'start', 'wait', 'worker-clean', 'answers-ready'];
+const phases = ['distro-install', 'distro-version', 'ca', 'provision', 'clone', 'advance', 'net-probe', 'node', 'python', 'claude-install', 'deps', 'browser', 'configure', 'doctor', 'login-wait'];
+const commands = ['status', 'enable-wsl', 'wait-enable-wsl', 'distro', 'network', 'update-check', 'source', 'claude-status', 'claude-login', 'shortcut', 'first-start', 'start', 'wait', 'worker-clean', 'answers-ready'];
 const read = (file: string) => fs.readFile(file, 'utf8');
 describe('Windows worker wiring contract', () => {
   it('never deletes stale release folders, only stale partial download files', async () => {
