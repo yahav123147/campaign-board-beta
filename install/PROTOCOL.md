@@ -884,8 +884,9 @@ This foreground elevation contract extends the generic worker record shape:
 `output` (at most 4096 UTF-8 bytes, never printed). `exitCode` is the captured
 native installation exit code on completion, null on timeout or request, and
 10 for cancellation. Results also include `code`; an elevated compiler-folder
-failure records `ADDTYPE_TEMP` with exitCode 20, and the foreground preserves
-that failure even when a reboot is pending. Legacy results may omit `code`.
+failure records `ADDTYPE_TEMP`, and a native-helper failure records
+`NATIVE_UNAVAILABLE`, both with exitCode 20. The foreground preserves either
+failure even when a reboot is pending. Legacy results may omit `code`.
 `enable-wsl.current` holds the current attempt.
 `enable-wsl.request.json` separately retains `attempt`, integer UTC seconds
 `startedAtUnix`, `encodedCommand`, and optional fields `elevatedPid` and
@@ -916,12 +917,16 @@ Elevation outcomes:
 | `need-user/ADMIN_REQUIRED` | 10 | Sign in with an administrator account |
 | `need-user/UAC_CANCELLED` | 10 | Win32 error 1223; record cancelled |
 | `need-user/UAC_PENDING` | 10 | At least 15 minutes without completion and no elevated PID ever recorded |
-| `need-user/RESTART_REQUIRED` | 10 | Current result is ok or failed (except ADDTYPE_TEMP), and CBS RebootPending exists or a feature is EnablePending |
+| `need-user/RESTART_REQUIRED` | 10 | Current result is ok or failed (except ADDTYPE_TEMP or NATIVE_UNAVAILABLE), and CBS RebootPending exists or a feature is EnablePending |
 | `fail/WSL_INSTALL_LOST` | 20 | A recorded elevated process is gone without a final result, including before 15 minutes |
 | `fail/WSL_INSTALL_FAILED` | 20 | Native installation or elevation failed |
 | `fail/ADDTYPE_TEMP` | 20 | No safe compiler temporary folder is available; contact support |
+| `fail/NATIVE_UNAVAILABLE` | 20 | Native helper unavailable; contact support; never retried silently |
 | `fail/ATTEMPT_MISMATCH` | 20 | Request, current attempt or result disagree |
 | `ok/WSL_ENABLED` | 0 | Recorded installation completed; re-check distro |
+
+`enable-wsl` returns `fail/NATIVE_UNAVAILABLE` (20) from the `--status` check
+without writing a request or opening UAC.
 
 These foreground enable/wait calls are an explicit exception to the generic
 start/wait-only exit-30 rule. `wait-enable-wsl` polls every five seconds for up to
@@ -945,9 +950,10 @@ DistributionName, State and Version values, then root reads of `/etc/os-release`
 for `distro`. Results are `need-user/WSL_MISSING` (10),
 `need-user/WORKER_PENDING` (10) for missing registration or WSL version other
 than 2 or Lxss State other than 1, `fail/DISTRO_VERSION` (20), `need-user/DISTRO_FIRST_RUN` (10) on a
-bounded first-run timeout, `fail/DISTRO_FAILED` (20) for a failed probe, or
-`ok/DISTRO_OK` (0). Re-installation and set-version workers remain pending
-under plan v6 4.1. No worker.ps1, start/wait worker dispatcher, or Windows
+bounded first-run timeout, `fail/DISTRO_FAILED` (20) for a failed probe,
+`ok/DISTRO_OK` (0), or `fail/NATIVE_UNAVAILABLE` (20) when the native helper
+is unavailable for any of the three native calls. Re-installation and set-version
+workers remain pending under plan v6 4.1. No worker.ps1, start/wait worker dispatcher, or Windows
 INSTALL-WITH-CLAUDE.md section is included in this package.
 
 `status` returns `ok/STATUS_EMPTY`, `STATUS_READY`, `STATUS_RUNNING`,
@@ -983,6 +989,13 @@ elevated process from a medium-integrity caller; and an Administrators-owned ele
 `[IO.File]::Replace`. These checks have not been performed by the automated suite.
 
 ## Windows phase bodies
+
+Any Windows phase that runs WSL commands may return `fail/NATIVE_UNAVAILABLE`
+with exit code 20 when the compiled native helper is unavailable. Preserve this exact code from
+native results and exceptions, including home lookup and file staging, rather
+than reporting a phase-specific fallback or `PROTOCOL_ERROR`. This failure is
+never retried silently, including during login polling, and directs the buyer
+to the existing support message. `ADDTYPE_TEMP` retains its existing priority.
 
 `Invoke-Native` and `Start-WslWindow` use `ConvertTo-WindowsArgument`, which
 passes non-empty tokens matching `[A-Za-z0-9._:/=@+,-]+` unchanged. Safe tokens
@@ -1773,9 +1786,10 @@ by `enable-wsl`, `wait-enable-wsl` (from the elevated worker), `distro`, `networ
 `ca`, `net-probe`, `linux-name`, `root-script`, `provision`, `clone`, the Linux
 steps (`node`, `python`, `claude-install`, `deps`, `browser`, `configure`, `doctor`,
 `claude-status`), `claude-login`, `login-wait`, `shortcut` and `first-start`.
-The elevated worker stores `code=ADDTYPE_TEMP` and `exitCode=20` in its failed
-result, including the protocol line, instead of losing it as a generic native
-failure. The foreground maps that code to the Hebrew support message before
+The elevated worker stores `code=ADDTYPE_TEMP` for a compiler-folder failure or
+`code=NATIVE_UNAVAILABLE` for a native-helper failure, with `exitCode=20` in
+either failed result, including the protocol line. The foreground maps either
+code to the Hebrew support message before
 considering a pending restart. Older results without `code` still use the
 existing state-based mapping.
 

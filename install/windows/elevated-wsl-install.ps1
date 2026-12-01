@@ -17,7 +17,8 @@ try {
     } finally { $lock.Dispose() }
     try { $result = Invoke-NativeWslCommand -Arguments @('--install', '-d', 'Ubuntu-24.04', '--no-launch') -TimeoutMs 3600000 }
     catch {
-        $code = if ($_.Exception.Message -ceq 'ADDTYPE_TEMP') { 'ADDTYPE_TEMP' } else { 'WSL_INSTALL_FAILED' }
+        # Invoke-Native returns this as .Code today; the thrown form is defensive for a future rethrow.
+        $code = if ($_.Exception.Message -ceq 'ADDTYPE_TEMP') { 'ADDTYPE_TEMP' } elseif ($_.Exception.Message -ceq 'NATIVE_UNAVAILABLE') { 'NATIVE_UNAVAILABLE' } else { 'WSL_INSTALL_FAILED' }
         $result = [pscustomobject]@{ ExitCode = -1; TimedOut = $false; Stdout = ''; Stderr = ''; Code = $code }
     }
     # Retain at most 4 KiB of UTF-8, without splitting a Unicode character.

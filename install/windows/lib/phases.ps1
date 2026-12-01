@@ -26,6 +26,7 @@ function Get-PhaseTimeout {
 
 function Convert-PhaseResult {
     param($Native, [string]$Step, [string]$TimeoutCode = 'STEP_TIMEOUT')
+    if ($Native.Code -ceq 'NATIVE_UNAVAILABLE') { return (New-PhaseResult 'fail' 'NATIVE_UNAVAILABLE') }
     if ($Native.TimedOut) { return (New-PhaseResult 'fail' $TimeoutCode) }
     if ($Native.Code -or $Native.StdoutTruncated) { return (New-PhaseResult 'fail' 'PROTOCOL_ERROR') }
     $last = ''
@@ -76,6 +77,7 @@ function Get-PhaseLinuxName {
             if ($seen.ContainsKey($name) -or $name -cin $Excluded) { continue }
             $seen[$name] = $true
             $probe = Invoke-Wsl -User root -Arguments @('/usr/bin/getent', 'passwd', $name) -TimeoutMs (Get-PhaseTimeout 120000)
+            if ($probe.Code -ceq 'NATIVE_UNAVAILABLE') { throw 'NATIVE_UNAVAILABLE' }
             if ($probe.TimedOut) { return (New-PhaseResult 'fail' 'STEP_TIMEOUT') }
             if ($probe.Code -or $probe.StdoutTruncated -or $probe.ExitCode -notin @(0, 2)) { return (New-PhaseResult 'fail' 'LINUX_NAME_FAILED') }
             if ($probe.ExitCode -eq 0) {
@@ -90,6 +92,7 @@ function Get-PhaseLinuxName {
             } else {
                 if ($probe.Stdout.Length -gt 0) { return (New-PhaseResult 'fail' 'LINUX_NAME_FAILED') }
                 $group = Invoke-Wsl -User root -Arguments @('/usr/bin/getent', 'group', $name) -TimeoutMs (Get-PhaseTimeout 120000)
+                if ($group.Code -ceq 'NATIVE_UNAVAILABLE') { throw 'NATIVE_UNAVAILABLE' }
                 if ($group.TimedOut) { return (New-PhaseResult 'fail' 'STEP_TIMEOUT') }
                 if ($group.Code -or $group.StdoutTruncated -or $group.ExitCode -notin @(0, 2)) { return (New-PhaseResult 'fail' 'LINUX_NAME_FAILED') }
                 if ($group.ExitCode -eq 0) { continue }
@@ -172,9 +175,11 @@ function Install-PhaseRootScript {
         $payload = $release.Files['install/wsl/root-provision.sh']
         # Root can reopen WSL's root-owned 0600 stdin relay pipe; ordinary users must read fd 0 directly.
         $installed = Invoke-Wsl -User root -Arguments @('/usr/bin/install', '-m', '0700', '-o', 'root', '-g', 'root', '/dev/stdin', '/root/campaign-board-provision.sh') -Stdin $payload.Bytes -TimeoutMs (Get-PhaseTimeout 300000)
+        if ($installed.Code -ceq 'NATIVE_UNAVAILABLE') { throw 'NATIVE_UNAVAILABLE' }
         if ($installed.TimedOut) { return (New-PhaseResult 'fail' 'PROVISION_TIMEOUT') }
         if ($installed.Code -or $installed.ExitCode -ne 0) { return (New-PhaseResult 'fail' 'ROOT_SCRIPT_MISMATCH') }
         $readback = Invoke-Wsl -User root -Arguments @('/usr/bin/sha256sum', '/root/campaign-board-provision.sh') -TimeoutMs (Get-PhaseTimeout 300000)
+        if ($readback.Code -ceq 'NATIVE_UNAVAILABLE') { throw 'NATIVE_UNAVAILABLE' }
         if ($readback.TimedOut) { return (New-PhaseResult 'fail' 'PROVISION_TIMEOUT') }
         if ($readback.Code -or $readback.StdoutTruncated -or $readback.ExitCode -ne 0 -or $readback.Stdout -cnotmatch ('\A' + $payload.Hash + '  /root/campaign-board-provision\.sh\r?\n?\z')) {
             return (New-PhaseResult 'fail' 'ROOT_SCRIPT_MISMATCH')
@@ -186,6 +191,7 @@ function Install-PhaseRootScript {
 function Get-PhaseReleaseFailure {
     param($ErrorRecord, [string]$Fallback)
     if ($ErrorRecord.Exception.Message -ceq 'ADDTYPE_TEMP') { return (New-PhaseResult 'fail' 'ADDTYPE_TEMP') }
+    if ($ErrorRecord.Exception.Message -ceq 'NATIVE_UNAVAILABLE') { return (New-PhaseResult 'fail' 'NATIVE_UNAVAILABLE') }
     if ($ErrorRecord.Exception.Message -ceq 'BOOT_RERUN') { return (New-PhaseResult 'need-user' 'BOOT_RERUN') }
     if ($ErrorRecord.Exception.Message -ceq 'ENTRY_STATE') { return (New-PhaseResult 'fail' 'ENTRY_STATE') }
     return (New-PhaseResult 'fail' $Fallback)
@@ -265,17 +271,20 @@ function Copy-WslUserBytes {
     param([string]$User, [string]$LinuxHome, [string]$Target, [byte[]]$Bytes, [int]$TimeoutMs = 120000)
     try {
         $created = Invoke-Wsl -User $User -Home $LinuxHome -Arguments @('/usr/bin/install', '-m', '0600', '/dev/null', $Target) -TimeoutMs (Get-PhaseTimeout $TimeoutMs)
+        if ($created.Code -ceq 'NATIVE_UNAVAILABLE') { throw 'NATIVE_UNAVAILABLE' }
         if ($created.TimedOut -or $created.Code -or $created.ExitCode -ne 0) { return $false }
         # dd reads inherited fd 0 without reopening the root-owned WSL relay pipe.
         $filled = Invoke-Wsl -User $User -Home $LinuxHome -Arguments @('/usr/bin/dd', "of=$Target", 'conv=notrunc,nocreat', 'status=none') -Stdin $Bytes -TimeoutMs (Get-PhaseTimeout $TimeoutMs)
+        if ($filled.Code -ceq 'NATIVE_UNAVAILABLE') { throw 'NATIVE_UNAVAILABLE' }
         if ($filled.TimedOut -or $filled.Code -or $filled.ExitCode -ne 0) { return $false }
         $sha = [Security.Cryptography.SHA256]::Create()
         try { $hash = [BitConverter]::ToString($sha.ComputeHash($Bytes)).Replace('-', '').ToLowerInvariant() }
         finally { $sha.Dispose() }
         $readback = Invoke-Wsl -User $User -Home $LinuxHome -Arguments @('/usr/bin/sha256sum', $Target) -TimeoutMs (Get-PhaseTimeout $TimeoutMs)
+        if ($readback.Code -ceq 'NATIVE_UNAVAILABLE') { throw 'NATIVE_UNAVAILABLE' }
         if ($readback.TimedOut -or $readback.Code -or $readback.StdoutTruncated -or $readback.ExitCode -ne 0) { return $false }
         return ($readback.Stdout -cmatch ('\A' + [regex]::Escape("$hash  $Target") + '(?:\r?\n)?\z'))
-    } catch { if ($_.Exception.Message -ceq 'ADDTYPE_TEMP') { throw }; return $false }
+    } catch { if ($_.Exception.Message -cin @('ADDTYPE_TEMP', 'NATIVE_UNAVAILABLE')) { throw }; return $false }
 }
 
 function Invoke-PhaseClone {
@@ -296,6 +305,7 @@ function Invoke-PhaseClone {
         if ($linuxHome.EndsWith('/')) { $linuxHome = $linuxHome.Substring(0, $linuxHome.Length - 1) }
         if (!$linuxHome) { return (New-PhaseResult 'fail' 'HOME_INVALID') }
         $mkdir = Invoke-Wsl -User $account.Name -Home $resolved.Home -Arguments @('/usr/bin/mktemp', '-d', "$linuxHome/.campaign-board-stage-XXXXXXXX") -TimeoutMs (Get-PhaseTimeout 120000)
+        if ($mkdir.Code -ceq 'NATIVE_UNAVAILABLE') { throw 'NATIVE_UNAVAILABLE' }
         if ($mkdir.TimedOut -or $mkdir.Code -or $mkdir.StdoutTruncated -or $mkdir.ExitCode -ne 0) { return (New-PhaseResult 'fail' 'CLONE_STAGE_FAILED') }
         $pattern = '\A' + [regex]::Escape("$linuxHome/.campaign-board-stage-") + '[A-Za-z0-9]{8}\r?\n?\z'
         if ($mkdir.Stdout -cnotmatch $pattern) { return (New-PhaseResult 'fail' 'CLONE_STAGE_FAILED') }
@@ -369,6 +379,7 @@ function Invoke-PhaseLoginWait {
     do {
         $result = Invoke-PhaseLinuxStep 'claude-status' $Name
         if ($result.ExitCode -eq 0) { return $result }
+        if ($result.Code -ceq 'NATIVE_UNAVAILABLE') { return $result }
         if ($clock.ElapsedMilliseconds -ge $deadline) { break }
         if ($result.Status -cne 'need-user' -or $result.Code -cnotin @('CLAUDE_LOGIN', 'STEP_BUSY')) { return $result }
         $remaining = $deadline - $clock.ElapsedMilliseconds
@@ -660,6 +671,7 @@ function Invoke-PhaseFirstStart {
         $resolved = Resolve-WslHome -User $account.Name -TimeoutMs (Get-PhaseTimeout 120000)
         if (!$resolved.Success) { return (New-PhaseResult 'fail' 'HOME_INVALID') }
         $ready = Invoke-Wsl -User $account.Name -Home $resolved.Home -Arguments @('/usr/bin/bash', '--norc', '-p', ($resolved.Home.TrimEnd('/') + '/campaign-board/install/wsl/launch.sh'), '--check-ready') -TimeoutMs (Get-PhaseTimeout 120000)
+        if ($ready.Code -ceq 'NATIVE_UNAVAILABLE') { throw 'NATIVE_UNAVAILABLE' }
         if ($ready.TimedOut -or $ready.Code -or $ready.ExitCode -ne 0) { return (New-PhaseResult 'need-user' 'FIRST_START_NOT_READY') }
         Start-WslWindow -User $account.Name -Home $resolved.Home -Script 'launch.sh' -WorkingDirectory (Get-PhaseShortcutProfile)
         return (New-PhaseResult 'ok' 'FIRST_START_OPENED')
