@@ -2478,9 +2478,17 @@ After `distro`, before `ca`, run a controlled differential check inside WSL:
    `{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}`, create outbound TCP Allow rule
    `CampaignBoard-CI-Filter-WSL` to the interceptor. Create outbound Block rules
    `CampaignBoard-CI-Filter-WSL-TCP` and `CampaignBoard-CI-Filter-WSL-UDP` on
-   remote port 443 for both IPv4 ranges around the interceptor and all IPv6
-   (`::/0`). The ranges exclude exactly the interceptor so Block cannot override
-   its Allow. A failure while creating the rules is `FILTER_HYPERV_RULE`. If the
+   remote port 443 for all IPv6 (`::/0`) and all IPv4 except the interceptor,
+   written as 32 network prefixes (`a.b.c.d/n`, the complement of one /32), so
+   Block cannot override its Allow. If a Block rule is refused with IPv6
+   included, it is retried once IPv4-only (evidence `v6=0`); then the after-probe
+   must also show no IPv6 inside WSL (kernel without IPv6, or a successful empty
+   `ip -6 route show default`); a failed query or a route is `FILTER_EGRESS_V6`.
+   A refused rule prints one line per attempt:
+   `@@ci filter-hyperv-rule rule=<allow|tcp|udp|tcp4|udp4> fqid=<id> hresult=<int> native=<int> cim=<int>`,
+   where the id (whitespace as `_`) is kept only in a known shape (`HRESULT_0x<hex>`,
+   `Windows_System_Error_<n>` or letters only, then `,New-NetFirewallHyperVRule`),
+   else `other`; any other reply prints `rule=unknown`. A failure while creating the rules is `FILTER_HYPERV_RULE`. If the
    WSL VM firewall setting reads `False`, record that and enable it (cleanup
    restores `False`). Then read back the WSL VM setting and the three rules from
    ActiveStore as EVIDENCE ONLY:

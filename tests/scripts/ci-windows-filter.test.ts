@@ -83,8 +83,8 @@ it('generates ASCII scripts with memory-only PKCS#8 credentials and symmetric ow
   expect(scripts.egress).toContain('-RemoteAddresses $blocked -Action Block');
   expect(scripts.egress).toContain("@('TCP', 'UDP')");
   expect(scripts.egress).toContain("@('::/0')");
-  expect(scripts.egress).toContain('0.0.0.0-');
-  expect(scripts.egress).toContain('-255.255.255.255');
+  expect(scripts.egress).toContain("$blocked = @('::/0') + $blocked4");
+  expect(scripts.egress).not.toMatch(/0\.0\.0\.0-|-255\.255\.255\.255/);
   expect(scripts.egress).toContain('FILTER_EGRESS_UNSUPPORTED');
   expect(scripts.egress).toContain('{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}');
   expect(scripts.redirect).not.toContain('New-NetFirewallHyperVRule');
@@ -337,7 +337,7 @@ async function actionFixture(options: { cleanupFailure?: string; parentFailure?:
         if (name === 'certificates') return options.certReply ?? JSON.stringify({ key: credentials.keyDer.toString('base64'), cert: credentials.certDer.toString('base64'), trusted: options.trusted ?? 1 });
         if (name === 'redirect') return options.redirectReply ?? JSON.stringify({ address: '10.0.0.4', windowsAddresses: ['10.0.0.4'] });
         if (name === 'egress' && options.policyThrows) throw new Error('private failure details');
-        if (name === 'egress') return options.policyReply ?? JSON.stringify({ active: 1, setting: 2, rules: 3, enforced: 0, matched: 3, windowsAddresses: ['10.0.0.4', '172.20.0.1'] });
+        if (name === 'egress') return options.policyReply ?? JSON.stringify({ active: 1, v6: 1, setting: 2, rules: 3, enforced: 0, matched: 3, windowsAddresses: ['10.0.0.4', '172.20.0.1'] });
         return '';
       },
       privateCommand: async (executable: string, args: string[], env: Record<string, string>, timeout: number, control: { signal: AbortSignal }) => {
@@ -348,7 +348,7 @@ async function actionFixture(options: { cleanupFailure?: string; parentFailure?:
         expect(args.at(-1)).toContain('/dev/tcp/192.0.2.10/443');
         environments.push(env);
         return before ? (options.beforeReply ?? 'FILTER_WSL_REACH\nFILTER_EGRESS_BEFORE_OK\n')
-          : (options.reachReply ?? 'FILTER_EGRESS_BLOCKED\nFILTER_WSL_SUBNET 172.20.8.5/20\n');
+          : (options.reachReply ?? 'FILTER_EGRESS_BLOCKED\nFILTER_WSL_SUBNET 172.20.8.5/20\nFILTER_V6_NONE\n');
       },
       createInterceptor: ({ tlsOptions }: { tlsOptions: tls.TlsOptions }) => {
         expect(() => tls.createSecureContext(tlsOptions)).not.toThrow();
@@ -451,6 +451,10 @@ describe.skipIf(!openssl)('filter action lifecycle and actual phase orchestratio
     [{ reachReply: 'FILTER_EGRESS_BLOCKED\nFILTER_WSL_SUBNET \n' }, 'filter-wsl-reach', 'FILTER_WSL_SUBNET'],
     [{ policyReply: '{"active":0}' }, 'filter-wsl-reach', 'FILTER_EGRESS_UNSUPPORTED'],
     [{ policyThrows: true }, 'filter-wsl-reach', 'FILTER_HYPERV_RULE'],
+    [{ policyReply: 'FILTER_HYPERV_RULE rule=tcp fqid=HRESULT_0x80070057,New-NetFirewallHyperVRule hresult=-2147467259 native=87 cim=0' }, 'filter-wsl-reach', 'FILTER_HYPERV_RULE'],
+    [{ policyReply: 'FILTER_HYPERV_RULE rule=tcp fqid=bad text hresult=1' }, 'filter-wsl-reach', 'FILTER_HYPERV_RULE'],
+    [{ policyReply: JSON.stringify({ active: 1, v6: 0, setting: 1, rules: 3, enforced: 3, matched: 3, windowsAddresses: ['10.0.0.4'] }), reachReply: 'FILTER_EGRESS_BLOCKED\nFILTER_WSL_SUBNET 172.20.8.5/20\nFILTER_V6_ROUTE\n' }, 'filter-wsl-reach', 'FILTER_EGRESS_V6'],
+    [{ policyReply: JSON.stringify({ active: 1, v6: 0, setting: 1, rules: 3, enforced: 3, matched: 3, windowsAddresses: ['10.0.0.4'] }), reachReply: 'FILTER_EGRESS_BLOCKED\nFILTER_WSL_SUBNET 172.20.8.5/20\nFILTER_V6_UNKNOWN\n' }, 'filter-wsl-reach', 'FILTER_EGRESS_V6'],
   ] as const)('fails closed with fixed evidence for %j', async (options, action, code) => {
     const f = await actionFixture(options);
     if (action !== 'filter-setup') await f.actions('filter-setup', f.context);
@@ -519,28 +523,50 @@ async function installation(overrides: Record<string, string> = {}) {
 }
 
 it.each(['0.0.0.0', '0.0.0.1', '10.0.0.4', '127.255.255.255', '128.0.0.0', '255.255.255.254', '255.255.255.255'])(
-  'blocks all IPv4 except exactly interceptor %s, plus all IPv6', address => {
+  'blocks all IPv4 except exactly interceptor %s as 32 prefixes, plus all IPv6', address => {
     const { egress } = filterScripts({ directory: 'C:\\temp\\filter', hosts: [], ownerPid: 1 });
-    // Pin the generated arithmetic to the port below, including uint64 at the
-    // upper edge (signed bitwise JS arithmetic would wrap at 128.0.0.0).
+    // Pin the generated arithmetic to the port below (uint64 and Floor, no signed
+    // 32-bit bitwise shifts that would wrap at 128.0.0.0).
     expect(egress).toContain('[uint64]$number = [uint64]$octets[0] * 16777216 + [uint64]$octets[1] * 65536 + [uint64]$octets[2] * 256 + [uint64]$octets[3]');
-    expect(egress).toContain("$blocked = @('::/0')");
-    expect(egress).toContain("if ($number -gt 0) { $blocked += '0.0.0.0-' + (IPv4-Text ($number - 1)) }");
-    expect(egress).toContain("if ($number -lt 4294967295) { $blocked += (IPv4-Text ($number + 1)) + '-255.255.255.255' }");
+    expect(egress).toContain('for ($p = 1; $p -le 32; $p++) {');
+    expect(egress).toContain('$size = [uint64][math]::Pow(2, 32 - $p)');
+    expect(egress).toContain('$net = ([uint64][math]::Floor($number / $size) -bxor 1) * $size');
+    expect(egress).toContain("$blocked4 += (IPv4-Text ([uint64]$net)) + '/' + $p");
     expect(egress).toContain('([math]::Floor($n / 16777216) % 256), ([math]::Floor($n / 65536) % 256), ([math]::Floor($n / 256) % 256), ($n % 256)');
     expect(egress).toContain('-RemoteAddresses $address -Action Allow');
     expect(egress).toContain('-RemoteAddresses $blocked -Action Block');
+    expect(egress).toContain('-RemoteAddresses $blocked4 -Action Block');
     const number = (ip: string) => ip.split('.').reduce((n, octet) => n * 256 + Number(octet), 0);
     const text = (n: number) => [16777216, 65536, 256, 1].map(divisor => Math.floor(n / divisor) % 256).join('.');
-    const n = number(address), max = 4294967295;
-    const ranges = [...(n > 0 ? [[0, number(text(n - 1))]] : []), ...(n < max ? [[number(text(n + 1)), max]] : [])];
+    const n = number(address);
+    const prefixes = Array.from({ length: 32 }, (_, i) => {
+      const p = i + 1, size = 2 ** (32 - p);
+      const q = Math.floor(n / size);
+      return { base: (q % 2 === 0 ? q + 1 : q - 1) * size, size, p };
+    });
     expect(text(n)).toBe(address);
-    expect(ranges.every(([start, end]) => start <= end && (n < start || n > end))).toBe(true);
-    expect(ranges.reduce((sum, [start, end]) => sum + end - start + 1, 0)).toBe(max);
-    for (const neighbor of [n - 1, n + 1].filter(v => v >= 0 && v <= max)) {
-      expect(ranges.some(([start, end]) => neighbor >= start && neighbor <= end)).toBe(true);
+    // Disjoint, aligned, never containing the interceptor, and covering all other 2^32 - 1 addresses.
+    for (const { base, size } of prefixes) {
+      expect(base % size === 0).toBe(true);
+      expect(n >= base && n < base + size).toBe(false);
+      expect(number(text(base))).toBe(base);
+    }
+    expect(prefixes.reduce((sum, { size }) => sum + size, 0)).toBe(2 ** 32 - 1);
+    for (const neighbor of [n - 1, n + 1].filter(v => v >= 0 && v <= 4294967295)) {
+      expect(prefixes.some(({ base, size }) => neighbor >= base && neighbor < base + size)).toBe(true);
     }
   });
+
+it('reports which Hyper-V rule failed with a sanitized error id, and retries Block rules IPv4-only once', () => {
+  const { egress } = filterScripts({ directory: 'C:\\temp\\filter', hosts: [], ownerPid: 1 });
+  expect(egress).toContain("$id = ([string]$record.FullyQualifiedErrorId) -replace '\\s+', '_'");
+  expect(egress).toContain("if ($id -cnotmatch '\\A(?:HRESULT_0x[0-9A-Fa-f]{1,8}|Windows_System_Error_[0-9]{1,10}|[A-Za-z]{1,60}),New-NetFirewallHyperVRule\\z') { $id = 'other' }");
+  expect(egress).toContain("} catch { Rule-Failure @(Rule-Text 'allow' $_) }");
+  expect(egress).toContain("Rule-Failure @((Rule-Text $protocol.ToLowerInvariant() $first), (Rule-Text ($protocol.ToLowerInvariant() + '4') $_))");
+  expect(egress).toContain("$record.Exception.NativeErrorCode");
+  expect(egress).toContain("CimInstanceProperties['error_Code'].Value");
+  expect(egress).toContain('$v6 = 0');
+});
 
 it.each([
   ['before', 0, 0, 'FILTER_EGRESS_BEFORE_OK', 1],
@@ -563,14 +589,14 @@ probe() {
     *) return 99 ;;
   esac
 }
-ip_fixture() { printf '1: eth0 inet 172.20.8.5/20\\n2: eth0 inet 172.20.8.6/20\\n'; }
+ip_fixture() { if [ "$1" = -6 ]; then return 0; fi; printf '1: eth0 inet 172.20.8.5/20\\n2: eth0 inet 172.20.8.6/20\\n'; }
 `;
   // For the retry case: fail once, then succeed. Success must stop the loop.
-  const result = spawnSync('/bin/bash', ['--norc'], { input: stubs + script.replaceAll('/usr/bin/timeout', 'probe').replace('/usr/sbin/ip', 'ip_fixture'), encoding: 'utf8' });
+  const result = spawnSync('/bin/bash', ['--norc'], { input: stubs + script.replaceAll('/usr/bin/timeout', 'probe').replaceAll('/usr/sbin/ip', 'ip_fixture'), encoding: 'utf8' });
   expect(result.status).toBe(0);
   expect(result.stdout).toContain(expected + '\n');
   expect(result.stdout.match(/ATTEMPT/g)).toHaveLength(attempts);
-  if (expected === 'FILTER_EGRESS_BLOCKED') expect(result.stdout).toContain('FILTER_WSL_SUBNET 172.20.8.5/20\n');
+  if (expected === 'FILTER_EGRESS_BLOCKED') expect(result.stdout).toContain('FILTER_WSL_SUBNET 172.20.8.5/20\nFILTER_V6_NONE\n');
   else expect(result.stdout).not.toContain('FILTER_EGRESS_BLOCKED');
 });
 
@@ -644,7 +670,7 @@ describe('Hyper-V policy read-back is evidence, the WSL probe is the proof', () 
     const f = await actionFixture();
     await f.actions('filter-setup', f.context);
     await f.actions('filter-wsl-reach', f.context);
-    expect(f.output).toContain('@@ci filter-egress-policy setting=2 rules=3 enforced=0 matched=3');
+    expect(f.output).toContain('@@ci filter-egress-policy v6=1 setting=2 rules=3 enforced=0 matched=3');
     expect(f.output.join('\n')).toContain('egress-blocked=1');
     await f.actions('cleanup', f.context);
   });
@@ -652,7 +678,7 @@ describe('Hyper-V policy read-back is evidence, the WSL probe is the proof', () 
     const f = await actionFixture({ policyReply: JSON.stringify({ active: 1, setting: 99, rules: 'x', enforced: 3, matched: -2, windowsAddresses: ['10.0.0.4'] }), reachReply: 'FILTER_EGRESS_OPEN\n' });
     await f.actions('filter-setup', f.context);
     await expect(f.actions('filter-wsl-reach', f.context)).rejects.toThrow('FILTER_EGRESS_OPEN');
-    expect(f.output).toContain('@@ci filter-egress-policy setting=-1 rules=-1 enforced=3 matched=-1');
+    expect(f.output).toContain('@@ci filter-egress-policy v6=-1 setting=-1 rules=-1 enforced=3 matched=-1');
     expect(f.output.join('\n')).not.toContain('egress-blocked=1');
     await f.actions('cleanup', f.context);
   });
@@ -675,4 +701,40 @@ describe('Hyper-V policy read-back is evidence, the WSL probe is the proof', () 
     expect(cleanup).toContain('if ($restored -ne $original) { $failed = $true }');
     expect(egress).not.toMatch(/[^\x00-\x7f]|[\u2013\u2014]/);
   });
+});
+
+it.skipIf(!openssl)('prints the failing Hyper-V rule as one fixed evidence line', async () => {
+  const f = await actionFixture({ policyReply: 'FILTER_HYPERV_RULE rule=udp fqid=Windows_System_Error_87,New-NetFirewallHyperVRule hresult=-2147467259 native=87 cim=0\nFILTER_HYPERV_RULE rule=udp4 fqid=other hresult=-2146233088 native=0 cim=87' });
+  await f.actions('filter-setup', f.context);
+  await expect(f.actions('filter-wsl-reach', f.context)).rejects.toThrow('FILTER_HYPERV_RULE');
+  expect(f.output).toContain('@@ci filter-hyperv-rule rule=udp fqid=Windows_System_Error_87,New-NetFirewallHyperVRule hresult=-2147467259 native=87 cim=0');
+  expect(f.output).toContain('@@ci filter-hyperv-rule rule=udp4 fqid=other hresult=-2146233088 native=0 cim=87');
+  await f.actions('cleanup', f.context);
+});
+
+it.skipIf(!openssl)('never forwards a rule reply that is not one of the known id shapes', async () => {
+  const f = await actionFixture({ policyReply: 'FILTER_HYPERV_RULE rule=tcp fqid=private_customer_token_ABC123,New-NetFirewallHyperVRule hresult=1 native=0 cim=0' });
+  await f.actions('filter-setup', f.context);
+  await expect(f.actions('filter-wsl-reach', f.context)).rejects.toThrow('FILTER_HYPERV_RULE');
+  expect(f.output.join('\n')).not.toContain('private_customer_token');
+  expect(f.output).toContain('@@ci filter-hyperv-rule rule=unknown');
+  await f.actions('cleanup', f.context);
+});
+
+it.each([
+  ['absent', 0, '', 'FILTER_V6_NONE'],
+  ['present', 0, '', 'FILTER_V6_NONE'],
+  ['present', 0, 'default via fe80::1 dev eth0', 'FILTER_V6_ROUTE'],
+  ['present', 1, '', 'FILTER_V6_UNKNOWN'],
+])('reports IPv6 routes only from a successful query (kernel IPv6 %s, ip exit %i, route %j)', (kernel, exit, route, expected) => {
+  const script = wslReachCommand([], '10.0.0.4', '192.0.2.10', 'after').at(-1)!;
+  const stubs = `probe() { case "$*" in */443*) return 1 ;; */80*) return 0 ;; *) return 99 ;; esac; }
+ip_fixture() { if [ "$1" = -6 ]; then printf '%s' '${route}'; [ -n '${route}' ] && printf '\\n'; return ${exit}; fi; printf '1: eth0 inet 172.20.8.5/20\\n'; }
+`;
+  const kernelPath = kernel === 'present' ? '/bin/sh' : '/nonexistent/if_inet6';
+  const body = script.replaceAll('/usr/bin/timeout', 'probe').replaceAll('/usr/sbin/ip', 'ip_fixture').replace('/proc/net/if_inet6', kernelPath);
+  const result = spawnSync('/bin/bash', ['--norc'], { input: stubs + body, encoding: 'utf8' });
+  expect(result.status).toBe(0);
+  expect(result.stdout).toContain('FILTER_EGRESS_BLOCKED\n');
+  expect(result.stdout.trim().split('\n').at(-1)).toBe(expected);
 });
