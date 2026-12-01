@@ -7,9 +7,9 @@ $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
 $OutputEncoding = New-Object Text.UTF8Encoding $false
 # Release header: only these three values are filled by the release tool.
-$BoardZipUrl = 'RELEASE_ZIP_URL'
-$BoardZipSha256 = 'RELEASE_ZIP_SHA256'
-$BoardCommit = 'RELEASE_COMMIT'
+$BoardZipUrl = 'https://github.com/yahav123147/campaign-board-beta/releases/download/win-v0.1.0/board.zip'
+$BoardZipSha256 = 'bb52be78e728bcd92646c8e507e3db1a10b0680162e4246c87a5d92f1f318294'
+$BoardCommit = '24430100cbccdaa3e6c7d95d66a04252bf5e89bc'
 $ErrorActionPreference = 'Stop'; $script:MessageRoot = $null
 function Complete-Bootstrap {
     param([string]$Code, [int]$ExitCode)
