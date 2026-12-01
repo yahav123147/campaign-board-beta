@@ -283,7 +283,7 @@ describe("doctor JSON CLI", () => {
     expect(report.checks.map((check: { id: string }) => check.id)).toEqual([
       "node", "process-tree-reaper", "npm", "claude-api-environment", "meta-graph-version",
       "claude-cli", "claude-oauth", "claude-max-subscription", "memory", "disk", "network-inspection",
-      "playwright", "mockup-browser", "python", "python-modules", "data-directory", "app-port", "preview-port",
+      "playwright", "mockup-browser", "python", "python-modules", "python-sandbox", "data-directory", "app-port", "preview-port",
       "client-profile", "page-types", "stage5-native-sandbox", "landing-workspace", "meta-keychain",
     ]);
     for (const check of report.checks) expect(Object.keys(check).sort()).toEqual(["action", "id", "status", "summary"]);

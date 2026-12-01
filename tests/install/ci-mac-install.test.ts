@@ -357,11 +357,9 @@ describe.skipIf(process.platform === 'win32')('Mac effect adapters with fake nat
     const actions = createMacActions({ ...h.options, capture: async () => ({ exitCode, stdout }) });
     expect(await actions('python-sandbox', h.ctx)).toBe(expected);
     const script = h.contents.get(h.directory + '/python-probe.mjs')!;
-    expect(script).toContain('buildMacProcessSandboxProfile');
-    expect(script).toContain('installerSandboxReads(venv)');
-    expect(script).toContain("spawn('/usr/bin/sandbox-exec'");
-    expect(script).toContain('except PermissionError: pass');
-    expect(script).toContain('import PIL, numpy, scipy, certifi');
+    expect(script).toContain('probePythonSandbox(root');
+    expect(script).toContain('requireInstallerReads: true');
+    expect(script).toContain('if (!result.ok) throw new Error()');
   });
 
   it('writes exactly the guide answers JSON and exact checksum file without interpolation', async () => {

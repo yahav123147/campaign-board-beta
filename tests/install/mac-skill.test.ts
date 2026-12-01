@@ -142,7 +142,7 @@ it('covers every doctor id and documents why direct-support recipes cannot repai
 it('maps every start/wait recipe to a supported step and repairs Python modules with python', () => {
   const steps = read('board.sh').match(/Steps: ([^'\n]+)/)![1].split(' ');
   for (const match of read(base + 'fixes.md').matchAll(/board\.sh (?:start|wait) ([a-z-]+)/g)) expect(steps).toContain(match[1]);
-  for (const id of ['python', 'python-modules']) {
+  for (const id of ['python', 'python-modules', 'python-sandbox']) {
     expect(recipe(id)).toContain('board.sh start python');
     expect(recipe(id)).toContain('board.sh wait python');
     expect(recipe(id)).not.toContain(' deps');

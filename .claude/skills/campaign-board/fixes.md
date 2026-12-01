@@ -166,6 +166,28 @@ Reason: There is no approved repair for process containment; bypassing it is uns
 
 `board.sh start python` then `board.sh wait python`, then `board.sh doctor`. At most two attempts, then `board.sh support-bundle --reveal`.
 
+## python-sandbox
+
+Only use this repair when status is `fail`: Python started inside the sandbox
+and explicitly reported an image import, TLS context, or allowed-file I/O failure,
+or the sandbox control passed but the rules hid Python or its base installation.
+
+כלי התמונות הופעלו בסביבה המוגנת, אבל לא הצליחו להשלים את הבדיקה. ננסה להתקין שוב את כלי התמונות ולבדוק שוב.
+
+`board.sh start python` then `board.sh wait python` until terminal, then `board.sh doctor`. If this id still fails, run `board.sh support-bundle --reveal` and stop.
+
+For `warn`, do not reinstall Python. Unsupported platforms or Linux acceptance
+switches need no action for this check; see `stage5-native-sandbox`. If the
+sandbox could not start, you may be running inside a sandbox; ask the user to
+run `board.sh doctor` from the board's own terminal, or continue. For timeout,
+cancellation, a signal crash or incomplete results, retry doctor when ready,
+or continue. For disk-space or quota warnings, free space or review the quota
+before retrying, or continue.
+For boundary assertion warnings, inspect `stage5-native-sandbox` or create a
+support bundle. If stage 5 is disabled, review the warning before enabling it.
+Warnings appear in direct doctor text/JSON (also the Linux doctor log), not as
+Hebrew catalog lines from the installer's finish wrapper.
+
 ## stage5-native-sandbox
 
 אין כאן תיקון אוטומטי בטוח. נכין קובץ לעזרה.

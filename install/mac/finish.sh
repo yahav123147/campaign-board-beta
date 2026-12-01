@@ -129,7 +129,11 @@ cb_doctor_body() {
     cb_ids=$(cb_finish_node "$cb_helper" doctor-result "$cb_doctor_file" 2>/dev/null); cb_parse=$?
     while IFS= read -r cb_id; do
         [[ $cb_id =~ ^[a-z0-9-]{1,40}$ ]] || continue
-        cb_message doctor.fail "id=$cb_id" || return 2
+        if [ "$cb_id" = python-sandbox ]; then
+            cb_message doctor.fail.python_sandbox || return 2
+        else
+            cb_message doctor.fail "id=$cb_id" || return 2
+        fi
     done <<< "$cb_ids"
     [ "$cb_rc" -eq 0 ] && [ "$cb_parse" -eq 0 ]
 }
