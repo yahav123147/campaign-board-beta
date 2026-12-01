@@ -195,7 +195,9 @@ const r = cp.spawnSync(${JSON.stringify(process.execPath)}, args, {stdio:'inheri
   });
 });
 
-for (const shell of powershells.length ? powershells : ['unavailable']) describe.skipIf(!powershells.length)(`Windows shortcut (${shell})`, () => {
+// Each case spawns real PowerShell (each call bounded at 15 s below); the default
+// 5 s test limit was shorter than one call and flaked on slow hosted runners.
+for (const shell of powershells.length ? powershells : ['unavailable']) describe.skipIf(!powershells.length)(`Windows shortcut (${shell})`, { timeout: 60000 }, () => {
   beforeEach(() => {
     base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'board-shortcut '))); root = path.join(base, 'release');
     fs.cpSync(path.join(repo, 'install'), path.join(root, 'install'), { recursive: true });
