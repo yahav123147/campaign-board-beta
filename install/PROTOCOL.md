@@ -2561,7 +2561,7 @@ remaining six minutes. Exhausting any bound is a failure, not a skipped phase.
 Public driver output is only fixed `@@ci` words/codes and integers, plus the
 fixed Linux-name token `board`. Strictly parsed unexpected phase pairs are
 reported as `result=unexpected/<status>/<CODE>` before failure; worker failures
-use numeric exits (101-115 for fixed worker tokens, 124 for timeout/cancel,
+use numeric exits (101-117 for fixed worker tokens, 124 for timeout/cancel,
 125 for an unclassified failure). Raw product `@@board` lines, host lists,
 usernames, paths and Hebrew text are never forwarded. A2 disables raw-tail
 diagnostics instead of extending Job A's runner-home redactor to another home. No raw log,

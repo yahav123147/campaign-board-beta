@@ -82,7 +82,7 @@ M_win_wsl_blocked='Claude Code לא מאפשר להפעיל את כלי ההרצ
 M_win_wsl_ok='אפשר להפעיל את כלי ההרצה של הבורד: מתאים'
 M_win_wsl_policy='הארגון שמנהל את המחשב חוסם את כלי ההרצה של הבורד. במחשב כזה אי אפשר להתקין את הבורד'
 M_win_wsl_unknown='לא הצלחתי לבדוק אם אפשר להפעיל את כלי ההרצה של הבורד'
-ENDPOINTS='api.anthropic.com cdn.playwright.dev claude.ai downloads.claude.ai files.pythonhosted.org github.com nodejs.org objects.githubusercontent.com playwright.download.prss.microsoft.com pypi.org raw.githubusercontent.com registry.npmjs.org release-assets.githubusercontent.com'
+ENDPOINTS='api.anthropic.com cdn.playwright.dev claude.ai downloads.claude.ai files.pythonhosted.org github.com nodejs.org objects.githubusercontent.com playwright.download.prss.microsoft.com pypi.org raw.githubusercontent.com registry.npmjs.org release-assets.githubusercontent.com storage.googleapis.com'
 MOZILLA_ROOTS='018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05 c151455059ab3ee72c5afa2022120780887c116a
 02bdf96e2a45dd9bf18fc7e1dbdf21a0379ba3c9c2610344cfd8d606fec1ed81 375da69a7432c2c2f9c7a6151059b8e4fde5b86d
 02ed0eb28c14da45165c566791700d6451d7fb56f0b2ab1d3b8eb070e56edff5 b763e71add8de908a65583a4e06a504165114249
