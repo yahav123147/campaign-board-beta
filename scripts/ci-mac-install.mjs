@@ -205,7 +205,7 @@ export async function runMacInstallation({ platform, env, runner, actions, clock
     emit(`@@ci first-start-mode=${terminal ? 'terminal' : 'background'}`);
     await action('preview-fixture', 'landing build and two preview HTTP 200 markers');
     await action('worker-evidence', 'real launchd caller-group kill and main-worker kill recovery');
-    // Exactly the guide's stop: a bash -x trace once hid a real exit race.
+    // Exactly the guide's stop.
     await board('stop');
     await action('settle-launcher');
     await board('uninstall-preview', ['uninstall'], 'uninstall');

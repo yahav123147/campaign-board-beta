@@ -140,11 +140,11 @@ field 22 of `/proc/<pid>/stat`, parsed after the last `)`. Mac uses trimmed
 time zone. Existence is checked using the numeric EPERM errno, never parsed
 error text; a zombie is dead. An existing process with unreadable identity
 is conservatively alive for this informational helper only.
-Server liveness re-checks an alive process with an unreadable start time until
-a two-second `SECONDS` deadline, with at most 20 sleeps of 0.1 seconds as a
-backstop; an in-flight probe may finish after the deadline. A gone or zombie
-process, or a different start time, is not live. A process still alive with an
-unreadable identity after the bound returns `PROTOCOL_ERROR`.
+Server liveness re-checks an alive process with an unreadable start time for
+two to three seconds (a `SECONDS` deadline of 3), with at most 20 sleeps of 0.1
+seconds as a backstop, and checks liveness once more at the limit. A gone or
+zombie process, or a different start time, is not live. A process still alive
+with an unreadable identity after the bound returns `PROTOCOL_ERROR`.
 `CAMPAIGN_BOARD_PROC_ROOT` supplies a fake Linux proc tree only when
 `CAMPAIGN_BOARD_TEST=1`; production MUST ignore it.
 
@@ -1382,9 +1382,9 @@ No run names or content are printed. `--force` bypasses this guard. Stop checks
 the exact process start identity before sending TERM to that single PID, polls
 for at most 15 seconds, and rechecks identity before KILL if necessary. An
 unreadable identity never authorizes a signal. Each liveness check re-checks an
-alive process with an unreadable start time until a two-second `SECONDS`
-deadline, with at most 20 sleeps of 0.1 seconds as a backstop; an in-flight
-probe may finish after the deadline. A gone or zombie process, or a different
+alive process with an unreadable start time for two to three seconds, with at
+most 20 sleeps of 0.1 seconds as a backstop, and checks liveness once more at
+the limit. A gone or zombie process, or a different
 start time, is not live; only a process still alive with an unreadable identity
 after that bound returns `PROTOCOL_ERROR`. After KILL, stop checks that the
 recorded loopback port is free using a loopback connection probe bounded by a

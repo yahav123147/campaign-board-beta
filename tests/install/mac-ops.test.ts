@@ -539,7 +539,21 @@ describe.skipIf(process.platform !== 'darwin')('Mac stop, support and uninstall'
       printf '%s %s\\n' "$rc" "$calls"
     `, 'test', path.join(root, 'install/lib/server.sh')], {env, encoding:'utf8', timeout:15000});
     expect(probe.error).toBeUndefined(); expect(probe.status, probe.stderr).toBe(0);
-    expect(probe.stdout).toBe(advances ? '2 2\n' : '2 21\n');
+    expect(probe.stdout).toBe(advances ? '2 4\n' : '2 22\n');
+  });
+  it('reports not live when the process exits during the last identity probe', () => {
+    const probe = spawnSync('/bin/bash', ['-c', `
+      source "$1"
+      unset SECONDS; SECONDS=0; calls=0
+      cb_server_pid=123; cb_server_started=fixture
+      # Alive until the final check at the limit, then gone.
+      cb_alive() { calls=$((calls + 1)); SECONDS=$((SECONDS + 1)); [ "$calls" -lt 4 ]; }
+      cb_proc_started() { return 1; }
+      cb_server_live; rc=$?
+      printf '%s %s\\n' "$rc" "$calls"
+    `, 'test', path.join(root, 'install/lib/server.sh')], {env, encoding:'utf8', timeout:15000});
+    expect(probe.error).toBeUndefined(); expect(probe.status, probe.stderr).toBe(0);
+    expect(probe.stdout).toBe('1 4\n');
   });
   // A macOS process that is exiting still answers kill(0) but its start time
   // can be unreadable for a moment; stop must wait it out, not report
