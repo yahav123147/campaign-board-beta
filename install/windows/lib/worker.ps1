@@ -522,7 +522,7 @@ function Start-BoardWorker {
         if (!$owner) { $owner = @{ pid = $PID; created = 'UNKNOWN' } }
         $owner.attempt = $attempt
         Write-WorkerOwner $lock $owner
-        try { $created = Start-WorkerProcess (Get-WorkerEncodedCommand $Phase $attempt) } catch { $created = $null }
+        try { $created = Start-WorkerProcess (Get-WorkerEncodedCommand $Phase $attempt) } catch { if ($_.Exception.Message -ceq 'ADDTYPE_TEMP') { throw }; $created = $null }
         $owner = @{ attempt = $attempt; pid = $null; created = $null }
         if ($created) { $owner.pid = $created.pid; $owner.created = Get-EntryOptionalField $created 'created' }
         Write-WorkerOwner $lock $owner
@@ -559,7 +559,7 @@ function Start-BoardWorker {
         if (!$owner) { $owner = @{ pid = $PID; created = 'UNKNOWN' } }
         $owner.attempt = $replacement
         Write-WorkerOwner $lock $owner
-        try { $taskCreated = Start-WorkerTask $Phase $replacement $taskName } catch { $taskCreated = $null }
+        try { $taskCreated = Start-WorkerTask $Phase $replacement $taskName } catch { if ($_.Exception.Message -ceq 'ADDTYPE_TEMP') { throw }; $taskCreated = $null }
         # The task can be queued without a PID. The launcher reserves ownership
         # until its bounded marker wait finishes, preventing a competing start.
         if ($taskCreated) { $taskCreated.attempt = $replacement; Write-WorkerOwner $lock $taskCreated }

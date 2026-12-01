@@ -70,6 +70,7 @@ try {
     Write-WorkerRecord $base $phase $attempt $status $code $exitCode $started -Hosts $hostsText
 } catch {
     $exitCode = 20
-    if ($owned) { try { Write-WorkerRecord $base $phase $attempt 'fail' 'WORKER_FAILED' 20 $started } catch {} }
+    $failure = if ($_.Exception.Message -ceq 'ADDTYPE_TEMP') { 'ADDTYPE_TEMP' } else { 'WORKER_FAILED' }
+    if ($owned) { try { Write-WorkerRecord $base $phase $attempt 'fail' $failure 20 $started } catch {} }
 } finally { if ($lock) { $lock.Dispose() } }
 exit $exitCode

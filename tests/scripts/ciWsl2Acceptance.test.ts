@@ -1,6 +1,14 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   assessEvidence,
+  approvedPreviewAsset,
+  acceptanceEvents,
+  windowsPreview,
+  PERSIST_FAILURE_PREFIX,
+  evidenceFiles,
+  qaPassed,
   parseDriverArgs,
   authExpired,
   boardErrors,
@@ -325,7 +333,7 @@ describe("token driver guards", () => {
   it("validates fixed flow and asset choices with the existing defaults", () => {
     expect(parseDriverArgs([])).toEqual({ flow: "direct", assetType: "squeeze-page" });
     expect(parseDriverArgs(["--flow", "direct", "--asset-type", "webinar-page"])).toEqual({ flow: "direct", assetType: "webinar-page" });
-    expect(() => parseDriverArgs(["--flow", "council"])).toThrow("council flow needs the C2 driver (stage 9 start, flow-aware evidence)");
+    expect(parseDriverArgs(["--flow", "council"])).toEqual({ flow: "council", assetType: "squeeze-page" });
     for (const args of [["--flow", "bad"], ["--asset-type", "bad"], ["--flow"], ["--other", "x"]]) {
       expect(() => parseDriverArgs(args)).toThrow();
     }
@@ -425,7 +433,6 @@ describe("council synthesis and authentication", () => {
   it("approves completed synthesis, blocks failed or empty synthesis, and ignores replay after stages exist", () => {
     const ready = { type: "synthesis-completed", content: "Strategy ready" };
     expect(synthesisAction([], [ready])).toBe("approve");
-    expect(synthesisAction([], [{ ...ready, errorMessage: "synthesis blocked" }])).toBe("stop");
     expect(synthesisAction([], [{ ...ready, content: "" }])).toBe("stop");
     expect(synthesisAction([stage(1, "running", [])], [ready])).toBeUndefined();
     expect(synthesisAction([], [{ type: "synthesis-started" }])).toBeUndefined();
@@ -434,7 +441,7 @@ describe("council synthesis and authentication", () => {
     const events = [{ type: "run-completed" }];
     expect(runIsComplete([], events, "council")).toBe(false);
     expect(runIsComplete([stage(1, "running", [])], events, "council")).toBe(false);
-    expect(runIsComplete([stage(1, "approved", [])], events, "council")).toBe(true);
+    expect(runIsComplete([stage(1, "approved", [])], events, "council")).toBe(false);
   });
   it("finds design review for both registered flows", () => {
     const stages = [stage(5, "approved", [{ id: "5.3", status: "approved", designReview: { passed: true } } as never])];
@@ -442,25 +449,6 @@ describe("council synthesis and authentication", () => {
   });
 });
 
-it.each([false, true])("refuses council before any HTTP call or run creation (configured=%s)", async (configured) => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "council-refused-"));
-  const output = vi.spyOn(console, "log").mockImplementation(() => {});
-  const errors = vi.spyOn(console, "error").mockImplementation(() => {});
-  const fetchMock = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("must not contact board"));
-  try {
-    const env = configured ? {
-      COUNCIL_ACCEPTANCE_SITE_URL: "https://example.test",
-      COUNCIL_ACCEPTANCE_RUNS_DIR: root,
-      COUNCIL_ACCEPTANCE_EVIDENCE_DIR: path.join(root, "evidence"),
-    } : {};
-    expect(await main(env, ["--flow", "council"])).toBe(1);
-    expect(fetchMock).not.toHaveBeenCalled();
-    expect(errors).toHaveBeenCalledWith("council flow needs the C2 driver (stage 9 start, flow-aware evidence)");
-  } finally {
-    fetchMock.mockRestore(); output.mockRestore(); errors.mockRestore();
-    await fs.rm(root, { recursive: true, force: true });
-  }
-});
 
 it.each([
   { type: "agent-token", token: "late progress" },
@@ -498,4 +486,262 @@ it.each([
     clock.mockRestore(); sleep.mockRestore(); fetchMock.mockRestore(); output.mockRestore();
     await fs.rm(root, { recursive: true, force: true });
   }
+});
+
+const widths = [320, 360, 390, 430, 768, 1280];
+const qaOutput = widths.map(width => `PASS ${width}px`).join("\n") + "\nRESULT: PASS";
+const delivered = () => [stage(5, "approved", [
+  { id: "5.3", status: "approved", landingCommitSha: "a".repeat(40), designReview: { passed: true } } as never,
+  { id: "5.4", status: "approved", output: qaOutput, qaVerification: { ready: true, widths } } as never,
+])];
+
+describe("C2 acceptance boundary", () => {
+  it("ends at approved 5.4 and delivery, while stages 6 through 9 remain unfinished", () => {
+    const stages = [...delivered(), ...[6, 7, 8, 9].map(n => stage(n, "pending", [{ id: String(n), status: "pending" }]))];
+    expect(runIsComplete(stages, [], "council")).toBe(true);
+    for (const broken of [
+      stage(5, "running", delivered()[0].subTasks),
+      stage(5, "approved", [{ id: "5.4", status: "approved" }]),
+      stage(5, "approved", [delivered()[0].subTasks[0], { id: "5.4", status: "awaiting-decision" }]),
+    ]) expect(runIsComplete([broken], [{ type: "run-completed" }], "council")).toBe(false);
+  });
+  it("never approves, sends feedback to, or starts stages above 5", () => {
+    const seen = new Map([...[5, 6, 7, 8, 9].map(n => [`${n}:${n}`, 0] as [string, number])]);
+    const waiting = [6, 7, 8, 9].flatMap(n => [
+      stage(n, "awaiting-decision", [{ id: String(n), status: "awaiting-decision" }]),
+      stage(n, "error", [{ id: String(n), status: "error", errorMessage: "bad" }]),
+      stage(n, "pending", [{ id: String(n), status: "pending" }]),
+    ]);
+    expect(reviewerActions(waiting, seen, new Map(), 100_000, 0, "council")).toEqual([]);
+    expect(errorActions(waiting, new Map(), "council")).toEqual([]);
+    expect(failedSubTasks(waiting, "council")).toEqual([]);
+    expect(failedSubTasks([...waiting, stage(4, "error", [{ id: "4c", status: "error" }])], "council")).toHaveLength(1);
+  });
+  it("ignores individual discussion failures but blocks a final error even without synthesis", () => {
+    const transient = { type: "agent-completed", errorMessage: "temporary agent failure" };
+    expect(synthesisAction([], [transient, { type: "synthesis-completed", content: "strategy" }])).toBe("approve");
+    expect(synthesisAction([], [transient])).toBeUndefined();
+    expect(synthesisAction([], [{ type: "error", errorMessage: "quorum failed" }])).toBe("stop");
+    expect(synthesisAction([], [{ type: "synthesis-completed", content: "strategy" }, { type: "error", errorMessage: "final failure" }])).toBe("stop");
+  });
+  it("requires the QA receipt and exactly one PASS at each of the six widths", () => {
+    const preview = { output: qaOutput, qaVerification: { ready: true, widths } };
+    expect(qaPassed(preview)).toBe(true);
+    for (const output of ["RESULT: PASS", qaOutput + "\nPASS 320px", qaOutput.replace("PASS 320px", "FAIL 320px"), qaOutput + "\nRESULT: FAIL"])
+      expect(qaPassed({ ...preview, output })).toBe(false);
+    expect(qaPassed({ ...preview, qaVerification: undefined })).toBe(false);
+    expect(qaPassed({ ...preview, qaVerification: { ready: true, widths: [320] } })).toBe(false);
+  });
+  it("collects council discussion evidence without requiring direct-only harvest files", () => {
+    expect(evidenceFiles("direct")).toContainEqual(["harvest/facts.json", "facts.json"]);
+    expect(evidenceFiles("council")).toContainEqual(["strategy.md", "strategy.md"]);
+    expect(evidenceFiles("council").some(([file]) => file.startsWith("harvest/"))).toBe(false);
+  });
+  it("fails closed on each required council fact, including driver synthesis approval", () => {
+    const proven = {
+      flow: "council", runCompleted: true, synthesisApproved: true,
+      buildLogHasSandboxedLine: true, buildProfileNetwork: "none", stripCount: 1,
+      previewUp: true, previewHttpStatus: 200, previewOpenedLine: true,
+      windowsPreview: { status: 200, markerFound: true },
+      landingCommitSha: "a".repeat(40), deliveryBranchVerified: true,
+      qaPassed: true, failedSubTasks: [], designReview: { status: "passed", detail: "all critics passed" },
+    };
+    expect(assessEvidence(proven).ok).toBe(true);
+    expect(assessEvidence(proven).items.some(item => item.id.startsWith("harvest-"))).toBe(false);
+    for (const patch of [
+      { synthesisApproved: false }, { synthesisApproved: undefined }, { qaPassed: false },
+      { deliveryBranchVerified: false }, { landingCommitSha: undefined },
+      { windowsPreview: { status: 404, markerFound: true } }, { windowsPreview: { status: 200, markerFound: false } },
+      { failedSubTasks: [{ stage: 4, subTaskId: "4c" }] }, { failedSubTasks: undefined },
+      { designReview: undefined }, { designReview: { status: "approved-with-blockers" } },
+      { runCompleted: false }, { windowsBrowserProcesses: 0 },
+    ]) expect(assessEvidence({ ...proven, ...patch }).ok, JSON.stringify(patch)).toBe(false);
+  });
+});
+
+import childProcess from "node:child_process";
+
+it.each(["pass", "final-error", "blocked-design", "missing-qa", "wrong-branch", "wrong-windows-page", "post-delivery-auth", "post-delivery-error", "accepted-auth", "discussion-auth", "pre-delivery-error", "persistence-banner", "pending-start", "pending-start-409"])("drives council through the real route contract with mocked agents: %s", async scenario => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "c2-driver-"));
+  const runDir = path.join(root, "r");
+  const workspace = path.join(runDir, "landing-worktree");
+  await fs.mkdir(workspace, { recursive: true });
+  const git = (...args: string[]) => childProcess.execFileSync("git", ["-C", workspace, ...args], { encoding: "utf8" }).trim();
+  git("init", "-q", "-b", scenario === "wrong-branch" ? "other" : "campaign-council-r");
+  git("-c", "user.name=CI test", "-c", "user.email=ci@example.test", "commit", "-q", "--allow-empty", "-m", "delivery fixture");
+  const sha = git("rev-parse", "HEAD");
+  await fs.mkdir(path.join(runDir, "logs"));
+  await fs.writeFile(path.join(runDir, "logs", "stage-5-3-daniel-lp-designer.log"), 'מריץ build מבוקר\n# sandbox profile\n{"network":"none"}\n# end profile');
+  await fs.writeFile(path.join(runDir, "logs", "stage-5-4-preview.log"), "פתחתי לך אותו בדפדפן");
+  await fs.mkdir(path.join(runDir, "shots", "strips"), { recursive: true });
+  await fs.writeFile(path.join(runDir, "shots", "strips", "1.png"), "fixture");
+  await fs.writeFile(path.join(runDir, "strategy.md"), "strategy");
+  const output = vi.spyOn(console, "log").mockImplementation(() => {});
+  const realTimeout = globalThis.setTimeout;
+  const sleep = vi.spyOn(globalThis, "setTimeout").mockImplementation(((callback: () => void, ms?: number) => realTimeout(callback, ms === 10_000 ? 0 : ms)) as typeof setTimeout);
+  const realExec = childProcess.execFile;
+  const exec = vi.spyOn(childProcess, "execFile").mockImplementation(((file: string, args: string[], options: unknown, callback: Function) => {
+    if (file !== "powershell.exe") return realExec(file, args, options as never, callback as never);
+    const script = Buffer.from(args.at(-1)!, "base64").toString("utf16le");
+    expect(script).toContain("Invoke-WebRequest");
+    expect(script).toContain("$ProgressPreference = 'SilentlyContinue'");
+    callback(null, JSON.stringify({ status: 200, body: scenario === "wrong-windows-page" ? "other page" : '<img src="/_next/image?url=%2Fpage-r%2Fphoto.webp&amp;w=640&amp;q=75">PRIVATE-BODY' }), "");
+  }) as typeof childProcess.execFile);
+  let snapshots = 0;
+  const requests: { url: string; options?: RequestInit }[] = [];
+  const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, options) => {
+    const address = String(url);
+    requests.push({ url: address, options });
+    if (address.endsWith("/api/config")) return Response.json({ pipelineDefault: "direct" });
+    if (address.endsWith("/api/runs")) return Response.json({ id: "r" }, { status: 202 });
+    if (address.endsWith("/stream")) {
+      snapshots++;
+      if (snapshots > (scenario.startsWith("pending-start") ? 7 : 3)) throw new Error("driver failed to stop at delivery");
+      if (scenario.startsWith("pending-start") && snapshots > 1) return new Response(`data: ${JSON.stringify({ type: "stages-initialized", stages: [stage(1, "pending", [{ id: "1", status: "pending" }])] })}\n\n`);
+      const events = snapshots === 1 ? [
+        { type: "agent-completed", errorMessage: scenario === "discussion-auth" ? "OAuth access token is invalid" : "temporary discussion failure" },
+        ...(scenario === "final-error" ? [{ type: "error", errorMessage: "quorum failed" }] : [
+          { type: "synthesis-completed", content: "strategy" }, { type: "run-completed" },
+        ]),
+      ] : [{ type: "stages-initialized", stages: [
+        ...[1, 2, 3, 4].map(n => stage(n, "approved", [{ id: String(n), status: "approved" }])),
+        stage(5, snapshots === 3 ? "approved" : "running", [
+          { id: "5.3", status: "approved", landingCommitSha: snapshots === 3 ? sha : undefined,
+            pageSlug: "page-r", preparedAssetHashes: { "aaa-raw.webp": "sealed", "photo.webp": "sealed" },
+            designReview: { passed: scenario !== "blocked-design", failing: ["critic"] } } as never,
+          { id: "5.4", status: snapshots === 3 ? "approved" : "awaiting-decision", output: qaOutput,
+            qaVerification: scenario === "missing-qa" ? undefined : { ready: true, widths } } as never,
+        ]),
+        ...[6, 7, 8, 9].map(n => stage(n, snapshots === 3 ? "error" : "awaiting-decision", [
+          { id: String(n), status: snapshots === 3 ? "error" : "awaiting-decision", errorMessage: scenario === "post-delivery-auth" ? "OAuth access token is invalid" : "outside C2" },
+        ])),
+      ] }];
+      if (snapshots === 3 && scenario === "accepted-auth") (events[0] as any).stages[0].subTasks[0].errorMessage = "OAuth access token is invalid";
+      if (snapshots === 3 && scenario.startsWith("post-delivery-")) events.push({ type: "error", errorMessage: scenario.endsWith("auth") ? "OAuth access token is invalid" : "late error" } as never);
+      if (snapshots === 3 && scenario === "pre-delivery-error") events.unshift({ type: "error", errorMessage: "accepted work failed" } as never);
+      if (snapshots === 2 && scenario === "persistence-banner") events.push({ type: "error", errorMessage: `${PERSIST_FAILURE_PREFIX}: temporary disk failure` } as never);
+      return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""));
+    }
+    if (address.endsWith("/decide")) return Response.json({ ok: true }, { status: scenario === "pending-start-409" ? 409 : 202 });
+    if (address.endsWith("/preview")) return Response.json({ up: true, url: "http://127.0.0.1:4322/page-r" });
+    if (address === "http://127.0.0.1:4322/page-r") return new Response("page");
+    throw new Error(`Unexpected HTTP request: ${address}`);
+  });
+  try {
+    const code = await main({
+      COUNCIL_ACCEPTANCE_SITE_URL: "https://example.test",
+      COUNCIL_ACCEPTANCE_RUNS_DIR: root, COUNCIL_ACCEPTANCE_EVIDENCE_DIR: path.join(root, "evidence"),
+    }, ["--flow", "council"]);
+    const passes = ["pass", "post-delivery-auth", "post-delivery-error", "persistence-banner"].includes(scenario);
+    expect(code).toBe(passes ? 0 : 1);
+    const posts = requests.filter(request => request.options?.method === "POST");
+    expect(JSON.parse(posts[0].options!.body as string)).toMatchObject({ brief: expect.stringContaining("https://example.test"), pipeline: "council" });
+    expect(posts.slice(1).map(request => request.url)).toEqual(["final-error", "discussion-auth"].includes(scenario) ? [] : scenario.startsWith("pending-start") ? ["http://127.0.0.1:3000/api/runs/r/decide"] : [
+      "http://127.0.0.1:3000/api/runs/r/decide",
+      "http://127.0.0.1:3000/api/runs/r/stages/5/subtasks/5.4/decide",
+    ]);
+    for (const post of posts.slice(1)) {
+      expect(JSON.parse(post.options!.body as string)).toEqual({ action: "approve" });
+      expect(post.options!.headers).toMatchObject({ Origin: "http://127.0.0.1:3000", "X-Campaign-Council-Request": "1" });
+    }
+    const evidence = JSON.parse(await fs.readFile(path.join(root, "evidence", "evidence.json"), "utf8"));
+    expect(evidence.facts.synthesisApproved).toBe(!["final-error", "discussion-auth", "pending-start-409"].includes(scenario));
+    expect(evidence.facts.failedSubTasks).toEqual([]);
+    expect(evidence.assessment.ok).toBe(passes || scenario === "pre-delivery-error");
+    if (["accepted-auth", "discussion-auth"].includes(scenario)) expect(evidence.failure).toBe("AUTH_EXPIRED");
+    if (scenario.startsWith("pending-start")) expect(evidence.failure).toMatch(/synthesis.*stage 1.*pending.*6 polls/);
+    if (scenario === "pre-delivery-error") expect(evidence.failure).toBe("council run failed");
+    if (passes) expect(evidence.failure).toBeUndefined();
+    expect(JSON.stringify(evidence)).not.toContain("PRIVATE-BODY");
+    expect(output.mock.calls.flat().join("\n")).not.toContain("PRIVATE-BODY");
+    if (scenario === "pass") expect(await fs.readFile(path.join(root, "evidence", "strategy.md"), "utf8")).toBe("strategy");
+    expect(output.mock.calls.flat().join("\n")).not.toContain("temporary discussion failure");
+  } finally {
+    fetchMock.mockRestore(); exec.mockRestore(); sleep.mockRestore(); output.mockRestore();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+
+import { approvedAssetBasename } from "../../orchestrator/pagePostflight";
+import { PERSIST_FAILURE_PREFIX as PRODUCT_PERSIST_FAILURE_PREFIX } from "../../orchestrator/runRegistry";
+
+it("pins the mirrored persistence prefix and ignores only the transient banner", () => {
+  expect(PERSIST_FAILURE_PREFIX).toBe(PRODUCT_PERSIST_FAILURE_PREFIX);
+  const ready = { type: "synthesis-completed", content: "strategy" };
+  expect(synthesisAction([], [{ type: "error", errorMessage: `${PERSIST_FAILURE_PREFIX}: disk hiccup` }, ready])).toBe("approve");
+  expect(synthesisAction([], [{ type: "error", errorMessage: `other ${PERSIST_FAILURE_PREFIX}` }, ready])).toBe("stop");
+});
+
+it.each([
+  "/page-r/photo.webp", "/_next/image?url=%2Fpage-r%2Fphoto.webp&w=640&q=75",
+  "/_next/image?url=%2fpage-r%2fphoto.webp&w=640&q=75", "/page-r/other-photo.webp",
+  "/other/photo.webp", "https://evil.test/page-r/photo.webp", "/page-r/photo.webp?x=1",
+  "/page-r/photo.webp#fragment", "/_next/image?url=%2Fpage-r%2Fphoto.webp&url=%2Fother%2Fx",
+  "/page-r/photo.webp.extra", "/page-r/PHOTO.webp", "/page-r/nested/photo.webp",
+])("matches the product approved asset URL semantics: %s", candidate => {
+  const url = "http://127.0.0.1:4322/page-r";
+  expect(approvedPreviewAsset(candidate, url, "page-r", new Set(["photo.webp"])))
+    .toBe(approvedAssetBasename(candidate, url, "page-r", new Set(["photo.webp"])));
+});
+
+it.each([
+  ['<img src="/_next/image?url=%2Fpage-r%2Fphoto.webp&amp;w=640&amp;q=75" srcset="/_next/image?url=%2fpage-r%2fphoto.webp&amp;w=640&amp;q=75 1x, /_next/image?url=%2Fpage-r%2Fphoto.webp&amp;w=1280&amp;q=75 2x">', true],
+  ['<img src="/page-r/photo.webp">', true],
+  ...["url(/page-r/photo.webp)", 'url("/page-r/photo.webp")', "url('/page-r/photo.webp')"].map(backgroundImage => [
+    renderToStaticMarkup(createElement("div", { style: { backgroundImage, width: 500 } })), true,
+  ] as const),
+  ['<style>.hero{background-image:url("/page-r/photo.webp");width:500px}</style>', true],
+  ["<style>.hero{background:url('/page-r/photo.webp')}</style>", true],
+  ['<style>.hero{background:url(/page-r/photo.webp)}</style>', true],
+  ['<div style="background:url(&#34;/page-r/photo.webp&#34;)"></div>', true],
+  ['<video poster="/page-r/photo.webp"></video>', true],
+  ['<link href="/page-r/photo.webp">', true],
+  ['<img srcset="/other/image.webp 1x, /page-r/photo.webp 2x">', true],
+  ['<img src=/page-r/photo.webp>', true],
+  ['<div style="background:url(/page-r/photo.webp.extra)"></div>', false],
+  ['<div>/page-r/photo.webp</div>', false],
+  ['<div>' + 'large page '.repeat(150_000) + '</div><img src="/page-r/photo.webp">', true],
+  ['<img src="/page-r/aaa-raw.webp"><img src="/page-r/photo.webp">', true],
+  ['<img src="/other/photo.webp"><img src="/page-r/photo.webp.extra">', false],
+] as Array<[string, boolean]>)("probes Windows HTML without logging or returning the body (case %#)", async (body: string, expected: boolean) => {
+  const exec = vi.spyOn(childProcess, "execFile").mockImplementation(((file: string, args: string[], options: unknown, callback: Function) => {
+    expect(file).toBe("powershell.exe");
+    expect(options).toMatchObject({ maxBuffer: 16 * 1024 * 1024 });
+    expect(Buffer.byteLength(JSON.stringify({ status: 200, body }))).toBeLessThan((options as { maxBuffer: number }).maxBuffer);
+    const script = Buffer.from(args.at(-1)!, "base64").toString("utf16le");
+    expect(script).toContain("$ProgressPreference = 'SilentlyContinue'");
+    expect(script).not.toContain(".Contains(");
+    callback(null, JSON.stringify({ status: 200, body }), "");
+  }) as typeof childProcess.execFile);
+  try {
+    const result = await windowsPreview("http://127.0.0.1:4322/page-r", { pageSlug: "page-r", preparedAssetHashes: { "aaa-raw.webp": "sealed", "photo.webp": "sealed" } }, ["photo.webp"]);
+    expect(result.markerFound).toBe(expected);
+    if (expected) expect((result as { pageMarker?: string }).pageMarker).toBe("/page-r/photo.webp");
+    expect(result).not.toHaveProperty("body");
+  } finally { exec.mockRestore(); }
+});
+
+
+import { finalCopySubTaskId, stageRegistryFor } from "../../orchestrator/stageRegistry";
+
+it.each(["sales-page", "premium-lead-page", "webinar-page", "squeeze-page", "upsell-page"] as const)("approves the council human copy gate immediately for %s", assetType => {
+  const stages = stageRegistryFor(assetType, "council").map(def => stage(def.number, "awaiting-decision", def.subTasks.map(task => ({ id: task.id, status: "awaiting-decision" }))));
+  const actions = reviewerActions(stages, new Map(), new Map(), 0, 45_000, "council");
+  expect(actions.map(action => action.subTaskId)).toEqual([finalCopySubTaskId(assetType, "council"), "5.2", "5.4"]);
+});
+
+it("scopes nested snapshots and live events while retaining accepted-work errors before delivery", () => {
+  const auth = "OAuth access token is invalid";
+  const delivered = [stage(5, "approved", [{ id: "5.3", status: "approved", landingCommitSha: "a".repeat(40) } as never, { id: "5.4", status: "approved" }])];
+  const events = [
+    { type: "agent-completed", errorMessage: auth },
+    { type: "stages-initialized", stages: [stage(6, "error", [{ id: "6", status: "error", errorMessage: auth }])] },
+    { type: "subtask-error", stageNumber: 6, errorMessage: auth },
+    { type: "subtask-error", stageNumber: 4, errorMessage: "accepted work failed" },
+    { type: "stages-initialized", stages: delivered },
+    { type: "error", errorMessage: auth },
+  ];
+  expect(boardErrors([], acceptanceEvents(events, "council"))).toEqual([auth, "accepted work failed"]);
+  expect(acceptanceEvents(events, "direct")).toEqual(events);
 });

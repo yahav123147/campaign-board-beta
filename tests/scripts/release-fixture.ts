@@ -137,6 +137,7 @@ async function createRepository() {
     "config/standards/mockups/base-chapter.default.png",
     "app/page.tsx",
     "orchestrator/stageRegistry.ts",
+    "orchestrator/landingBuild.ts",
     "scripts/doctor.mjs",
     "scripts/cutout.py",
     "scripts/check-visible-images.mjs",

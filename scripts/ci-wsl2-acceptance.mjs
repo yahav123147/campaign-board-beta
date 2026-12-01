@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Drives one direct run end to end against a running board
+// Drives direct acceptance or council acceptance through stage 5 against a running board
 // (`npm run dev`) the way a reviewer would from the browser: creates the
 // run, watches its sub-tasks through the SSE stream, approves each gate that
 // reaches "awaiting-decision", and, once the run completes, collects the
@@ -10,21 +10,19 @@
 // Detailed output stays in evidence. CI receives board markers and a verdict only.
 
 import fs from "node:fs/promises";
+import childProcess from "node:child_process";
 import { appendFileSync } from "node:fs";
 import { parseTokenExpiry } from "./ci-token-life.mjs";
 import path from "node:path";
 import process from "node:process";
 
-const COUNCIL_UNSUPPORTED = "council flow needs the C2 driver (stage 9 start, flow-aware evidence)";
-
 export function parseDriverArgs(argv) {
   const result = { flow: "direct", assetType: "squeeze-page" };
   const choices = {
-    "--flow": ["flow", ["direct"]],
+    "--flow": ["flow", ["direct", "council"]],
     "--asset-type": ["assetType", ["sales-page", "premium-lead-page", "webinar-page", "squeeze-page", "upsell-page"]],
   };
   for (let index = 0; index < argv.length; index += 2) {
-    if (argv[index] === "--flow" && argv[index + 1] === "council") throw new Error(COUNCIL_UNSUPPORTED);
     const choice = choices[argv[index]];
     if (!choice || !choice[1].includes(argv[index + 1])) throw new Error("Invalid flow or asset type argument");
     result[choice[0]] = argv[index + 1];
@@ -57,19 +55,25 @@ export function boardErrors(stages, events) {
   return errors;
 }
 
-/** Reserved for C2 and unit-tested; argument validation keeps council unreachable. */
+// Mirrored for this standalone Node driver; tests pin it to runRegistry's export.
+export const PERSIST_FAILURE_PREFIX = "שמירת מצב הריצה נכשלה";
+const terminalError = event => event.type === "error"
+  && !String(event.errorMessage ?? "").startsWith(PERSIST_FAILURE_PREFIX);
+
+/** Individual discussion failures can coexist with a successful quorum and synthesis. */
 export function synthesisAction(stages, events) {
+  if (events.some(terminalError)) return "stop";
   if (stages?.length) return undefined;
   const synthesis = events.findLast(event => event.type === "synthesis-completed");
   if (!synthesis) return undefined;
-  if (!synthesis.content?.trim() || boardErrors([], events).length || criticBlockers(synthesis)) return "stop";
+  if (!synthesis.content?.trim() || criticBlockers(synthesis)) return "stop";
   return "approve";
 }
 
 export const DEFAULT_TIMEOUT_MINUTES = 150;
 const POLL_INTERVAL_MS = 10_000;
 const SNAPSHOT_READ_MS = 8_000;
-/** Express gets this long to approve 3 and 5.3 before the driver acts as the human. */
+/** Express gets this long to approve routine gates before the driver acts as the human. */
 const EXPRESS_GRACE_MS = 45_000;
 const REQUIRED_HUMAN_LINE = "פתחתי לך אותו בדפדפן";
 /** A board request that has not answered in this long is treated as failed, never awaited forever. */
@@ -154,20 +158,25 @@ export function designReviewExcerpt(output) {
 /**
  * What the driver does with each sub-task awaiting a decision, the way a
  * careful reviewer would. A gate whose newest critic round did not block it
- * is approved: a human gate (1, 2, 5.2, 5.4) at once, an express gate (3,
- * 5.3) only after express had its grace period and still left it waiting.
+ * is approved: a human gate at once (direct: 1, 2, 5.2, 5.4; council:
+ * final stage 4 copy, 5.2, 5.4), a routine gate only after express had its
+ * grace period and still left it waiting.
  * A gate the critic blocked is never approved blindly: the blockers go back
  * as feedback and the stage reruns, at most MAX_FEEDBACK_ROUNDS times; after
  * that the driver stops and says a human is needed.
  */
-export function reviewerActions(stages, firstSeenAwaiting, feedbackSent, now, graceMs = EXPRESS_GRACE_MS) {
+export function reviewerActions(stages, firstSeenAwaiting, feedbackSent, now, graceMs = EXPRESS_GRACE_MS, flow = "direct") {
   const actions = [];
-  for (const stage of stages ?? []) {
+  // The product's finalCopySubTaskId is the last sub-task of council stage 4.
+  const humanGates = flow === "council"
+    ? new Set([stages?.find(stage => stage.number === 4)?.subTasks?.at(-1)?.id, "5.2", "5.4"])
+    : HUMAN_GATES;
+  for (const stage of acceptanceStages(stages, flow)) {
     for (const task of stage.subTasks ?? []) {
       if (task.status !== "awaiting-decision") continue;
       const key = `${stage.number}:${task.id}`;
       const gate = { stage: stage.number, subTaskId: task.id };
-      if (!HUMAN_GATES.has(task.id)) {
+      if (!humanGates.has(task.id)) {
         const since = firstSeenAwaiting.get(key);
         if (since === undefined) {
           firstSeenAwaiting.set(key, now);
@@ -220,9 +229,9 @@ export function forgetsApproval(status) {
   return status === "running" || status === "pending";
 }
 
-export function failedSubTasks(stages) {
+export function failedSubTasks(stages, flow = "direct") {
   const failed = [];
-  for (const stage of stages ?? []) {
+  for (const stage of acceptanceStages(stages, flow)) {
     for (const task of stage.subTasks ?? []) {
       if (task.status === "error") failed.push({ stage: stage.number, subTaskId: task.id, error: task.errorMessage ?? "" });
     }
@@ -236,8 +245,8 @@ export function failedSubTasks(stages) {
  * text (a compiler error in generated code, for one) goes back, at most
  * MAX_FEEDBACK_ROUNDS times per sub-task; then the driver stops.
  */
-export function errorActions(stages, feedbackSent) {
-  return failedSubTasks(stages).map((failed) => {
+export function errorActions(stages, feedbackSent, flow = "direct") {
+  return failedSubTasks(stages, flow).map((failed) => {
     const key = `${failed.stage}:${failed.subTaskId}`;
     const sent = feedbackSent.get(key) ?? 0;
     if (sent >= MAX_FEEDBACK_ROUNDS) {
@@ -270,9 +279,34 @@ export function isStalled(lastChangeAt, now, limitMs = STALL_LIMIT_MS) {
   return now - lastChangeAt > limitMs;
 }
 
+function acceptanceStages(stages, flow) {
+  return (stages ?? []).filter(stage => flow !== "council" || (stage.number >= 1 && stage.number <= 5));
+}
+
 export function runIsComplete(stages, events, flow = "direct") {
+  if (flow === "council") {
+    const delivery = stages?.find(stage => stage.number === 5);
+    return Boolean(delivery?.status === "approved"
+      && delivery.subTasks?.some(task => task.id === "5.4" && task.status === "approved") === true
+      && delivery.subTasks?.some(task => task.id === "5.3" && /^[a-f0-9]{40,64}$/.test(task.landingCommitSha ?? "")) === true);
+  }
   if (flow !== "council" && events.some((event) => event.type === "run-completed")) return true;
   return Boolean(stages?.length) && stages.every((stage) => stage.status === "approved");
+}
+
+/** Keep discussion and accepted-stage events only, up to the first delivery snapshot.
+ * A replay includes discussion errors before that snapshot, so they still count.
+ * Stage trees inside events must be scoped too: boardErrors walks nested fields.
+ */
+export function acceptanceEvents(events, flow) {
+  if (flow !== "council") return events;
+  const accepted = [];
+  for (const event of events) {
+    if (event.type === "stages-initialized" && runIsComplete(event.stages, [], flow)) break;
+    if (event.stageNumber !== undefined && (event.stageNumber < 1 || event.stageNumber > 5)) continue;
+    accepted.push(event.stages ? { ...event, stages: acceptanceStages(event.stages, flow) } : event);
+  }
+  return accepted;
 }
 
 /**
@@ -298,12 +332,21 @@ export function designReviewOutcome(stages, decision, flow = "direct") {
  * A recorded design review must pass for acceptance to pass.
  */
 export function assessEvidence(facts) {
-  const designItems = facts.designReview
-    ? [{ id: "design-review", ok: facts.designReview.status === "passed", detail: `${facts.designReview.status}: ${facts.designReview.detail}`, informational: false }]
+  const council = facts.flow === "council";
+  const designItems = facts.designReview || council
+    ? [{ id: "design-review", ok: facts.designReview?.status === "passed", detail: `${facts.designReview?.status ?? "unknown"}: ${facts.designReview?.detail ?? "no design review recorded"}`, informational: false }]
     : [];
   const items = [
-    { id: "harvest-facts", ok: facts.factsJsonExists, detail: "harvest/facts.json exists" },
-    { id: "harvest-images", ok: facts.harvestImageCount > 0, detail: `${facts.harvestImageCount} harvested images` },
+    ...(council ? [
+      { id: "synthesis-approved", ok: facts.synthesisApproved === true, detail: "driver approved completed synthesis" },
+      { id: "qa-pass", ok: facts.qaPassed === true, detail: "QA receipt and RESULT: PASS at all six widths" },
+      { id: "windows-preview", ok: facts.windowsPreview?.status === 200 && facts.windowsPreview?.markerFound === true, detail: "Windows HTTP 200 with the delivered page marker" },
+      { id: "delivery-branch", ok: facts.deliveryBranchVerified === true, detail: "delivery SHA is HEAD of campaign-council-<run-id>" },
+      { id: "no-subtask-errors", ok: Array.isArray(facts.failedSubTasks) && facts.failedSubTasks.length === 0, detail: "no errors in stages 1 through 5" },
+    ] : [
+      { id: "harvest-facts", ok: facts.factsJsonExists, detail: "harvest/facts.json exists" },
+      { id: "harvest-images", ok: facts.harvestImageCount > 0, detail: `${facts.harvestImageCount} harvested images` },
+    ]),
     { id: "build-sandboxed", ok: facts.buildLogHasSandboxedLine, detail: "build log carries the sandboxed-build line" },
     { id: "build-network-none", ok: facts.buildProfileNetwork === "none", detail: `build sandbox profile network: ${facts.buildProfileNetwork ?? "(not logged)"}` },
     { id: "preview-up", ok: facts.previewUp && facts.previewHttpStatus === 200, detail: `preview ${facts.previewUrl ?? "?"} up=${facts.previewUp} http=${facts.previewHttpStatus}` },
@@ -319,7 +362,7 @@ export function assessEvidence(facts) {
     },
     { id: "critic-shots", ok: facts.stripCount > 0, detail: `${facts.stripCount} critic strips under shots/strips` },
     { id: "delivered-to-branch", ok: Boolean(facts.landingCommitSha), detail: `landing commit ${facts.landingCommitSha ?? "(none)"}` },
-    { id: "run-completed", ok: facts.runCompleted, detail: "every stage approved" },
+    { id: "run-completed", ok: facts.runCompleted, detail: council ? "stage 5 approved and delivered" : "every stage approved" },
   ];
   return { ok: [...items, ...designItems].every((item) => item.ok), items: [...items, ...designItems] };
 }
@@ -423,6 +466,131 @@ async function countFiles(directory, pattern) {
   }
 }
 
+const QA_WIDTHS = [320, 360, 390, 430, 768, 1280];
+export function qaPassed(preview) {
+  const receipt = preview?.qaVerification;
+  if (receipt?.ready !== true || JSON.stringify(receipt.widths) !== JSON.stringify(QA_WIDTHS)) return false;
+  const lines = (preview.output ?? "").split("\n").map(line => line.trim());
+  const results = lines.filter(line => /^RESULT:/.test(line));
+  const verdicts = lines.map(line => /^(PASS|FAIL)\s+(\d+)px\b/.exec(line)).filter(Boolean);
+  return results.length === 1 && results[0] === "RESULT: PASS"
+    && verdicts.every(match => match[1] === "PASS")
+    && JSON.stringify(verdicts.map(match => Number(match[2])).sort((a, b) => a - b)) === JSON.stringify(QA_WIDTHS);
+}
+
+async function executeFile(file, args, maxBuffer = 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    childProcess.execFile(file, args, { timeout: 30_000, maxBuffer, windowsHide: true }, (error, stdout, stderr) => {
+      if (error) reject(error);
+      else resolve({ stdout, stderr });
+    });
+  });
+}
+
+// Mirrors pagePostflight's approvedAssetBasename/canonicalApprovedAssetPath.
+// This .mjs runs in standalone Node; parity cases are tested against the product.
+export function approvedPreviewAsset(rawImageUrl, pageUrl, slug, approved) {
+  const portable = value => value.length > 0 && value === value.trim()
+    && value !== "." && value !== ".." && !/[<>:"/\\|?*\u0000-\u001f]/.test(value)
+    && !/[. ]$/.test(value) && !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(value);
+  try {
+    if (!rawImageUrl || rawImageUrl !== rawImageUrl.trim()) return null;
+    const page = new URL(pageUrl);
+    const sameOrigin = url => ["http:", "https:"].includes(url.protocol)
+      && url.origin === page.origin && !url.username && !url.password;
+    const outer = new URL(rawImageUrl, page);
+    if (!sameOrigin(outer) || outer.hash) return null;
+    let asset = outer;
+    if (decodeURIComponent(outer.pathname) === "/_next/image") {
+      const targets = outer.searchParams.getAll("url");
+      if (targets.length !== 1 || !targets[0]) return null;
+      asset = new URL(targets[0], page);
+      if (!sameOrigin(asset)) return null;
+    } else if (outer.search) return null;
+    if (asset.search || asset.hash) return null;
+    const decoded = decodeURIComponent(asset.pathname);
+    const prefix = `/${slug}/`;
+    if (!decoded.startsWith(prefix)) return null;
+    const file = decoded.slice(prefix.length);
+    return portable(file) && approved.has(file) ? file : null;
+  } catch { return null; }
+}
+
+// Extract URL values before canonicalization so CSS punctuation is never part
+// of an asset path. Decode attributes only after locating their HTML quotes.
+function previewAssetCandidates(html) {
+  const decode = value => value.replace(/&(#x[0-9a-f]+|#\d+|amp|quot|apos|lt|gt);/gi, (entity, code) => {
+    if (code[0] !== "#") return ({ amp: "&", quot: '"', apos: "'", lt: "<", gt: ">" })[code.toLowerCase()];
+    const point = code[1].toLowerCase() === "x" ? parseInt(code.slice(2), 16) : Number(code.slice(1));
+    return point > 0 && point <= 0x10ffff ? String.fromCodePoint(point) : entity;
+  });
+  const candidates = [];
+  const cssUrls = css => {
+    for (const match of css.matchAll(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^'"()]*?))\s*\)/gi)) {
+      candidates.push((match[1] ?? match[2] ?? match[3]).trim());
+    }
+  };
+  for (const tag of html.matchAll(/<[a-z][^>]*>/gi)) {
+    for (const attr of tag[0].matchAll(/\s(src|srcset|href|poster|style)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi)) {
+      const value = decode(attr[2] ?? attr[3] ?? attr[4]);
+      if (attr[1].toLowerCase() === "style") cssUrls(value);
+      else if (attr[1].toLowerCase() === "srcset") {
+        for (const candidate of value.split(",")) candidates.push(candidate.trim().split(/\s+/)[0]);
+      } else candidates.push(value);
+    }
+  }
+  for (const block of html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style\s*>/gi)) cssUrls(decode(block[1]));
+  return candidates;
+}
+
+/** Probe from Windows itself; only status and the matched prepared path leave Node. */
+export async function windowsPreview(url, build, mappedFiles = []) {
+  const missing = { status: 0, markerFound: false };
+  const approved = new Set(Object.keys(build?.preparedAssetHashes ?? {}));
+  if (!url || !build?.pageSlug || !approved.size) return missing;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "http:" || !["127.0.0.1", "localhost"].includes(parsed.hostname)) return missing;
+    const literal = value => `[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${Buffer.from(value).toString("base64")}'))`;
+    const script = [
+      "$ErrorActionPreference = 'Stop'",
+      "$ProgressPreference = 'SilentlyContinue'",
+      `$url = ${literal(url)}`,
+      "$response = Invoke-WebRequest -UseBasicParsing -Uri $url -TimeoutSec 20",
+      "@{status = [int]$response.StatusCode; body = [string]$response.Content} | ConvertTo-Json -Compress",
+    ].join("\n");
+    const { stdout } = await executeFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], 16 * 1024 * 1024);
+    const result = JSON.parse(stdout.trim());
+    // PowerShell JSON escaping can expand large valid pages beyond 1 MB.
+    // This probe alone uses a 16 MB buffer; the body never reaches evidence.
+    const candidates = previewAssetCandidates(String(result.body ?? ""));
+    const matched = new Set(candidates.map(candidate => {
+      const value = candidate.replace(/,$/, "");
+      try {
+        return approvedPreviewAsset(/^%2f/i.test(value) ? decodeURIComponent(value) : value, url, build.pageSlug, approved);
+      } catch { return null; }
+    }).filter(Boolean));
+    const file = [...mappedFiles, ...[...approved].sort()].find(file => approved.has(file) && matched.has(file));
+    return { status: result.status, markerFound: Boolean(file), ...(file ? { pageMarker: `/${build.pageSlug}/${file}` } : {}) };
+  } catch {
+    // Never print the response body, PowerShell stdout or stderr.
+    return missing;
+  }
+}
+
+async function verifyDeliveryBranch(runDir, runId, commitSha) {
+  if (!/^[a-f0-9]{40,64}$/.test(commitSha ?? "")) return false;
+  const workspace = path.join(runDir, "landing-worktree");
+  const branch = `campaign-council-${runId}`;
+  try {
+    const current = await executeFile("git", ["-C", workspace, "branch", "--show-current"]);
+    const head = await executeFile("git", ["-C", workspace, "rev-parse", "--verify", `refs/heads/${branch}`]);
+    return current.stdout.trim() === branch && head.stdout.trim() === commitSha;
+  } catch {
+    return false;
+  }
+}
+
 async function gatherFacts({ base, runId, runsDir, evidenceDir, stages, events, flow, skipPreview = false }) {
   const runDir = path.join(runsDir, runId);
   const logsDir = path.join(runDir, "logs");
@@ -435,12 +603,12 @@ async function gatherFacts({ base, runId, runsDir, evidenceDir, stages, events, 
   let previewHttpStatus = 0;
   try {
     if (skipPreview) throw new Error("authentication ended the run");
-    const response = await fetch(`${base}/api/runs/${encodeURIComponent(runId)}/preview`);
+    const response = await fetch(`${base}/api/runs/${encodeURIComponent(runId)}/preview`, { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
     if (response.ok) {
       const body = await response.json();
       previewUp = body.up === true;
       previewUrl = body.url;
-      if (previewUrl) previewHttpStatus = (await fetch(previewUrl).catch(() => ({ status: 0 }))).status;
+      if (previewUrl) previewHttpStatus = (await fetch(previewUrl, { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) }).catch(() => ({ status: 0 }))).status;
     }
   } catch {
     // reported below as not up
@@ -451,11 +619,29 @@ async function gatherFacts({ base, runId, runsDir, evidenceDir, stages, events, 
   const browserCapture = evidenceDir
     ? await fs.readFile(path.join(path.dirname(evidenceDir), "windows-browser-processes.txt"), "utf8").catch(() => undefined)
     : undefined;
+  let windowsResult;
+  if (flow === "council") {
+    // Placement only sets preference. The sealed prepared hashes remain the allowlist.
+    const manifest = await fs.readFile(path.join(runDir, "assets", "asset-manifest.json"), "utf8")
+      .then(text => JSON.parse(text)).catch(() => ({}));
+    const mappedFiles = (Array.isArray(manifest?.assets) ? manifest.assets : [])
+      .filter(asset => typeof asset?.section === "string" && asset.section.trim()
+        && typeof asset.proves === "string" && asset.proves.trim()).map(asset => asset.file);
+    windowsResult = skipPreview ? { status: 0, markerFound: false } : await windowsPreview(previewUrl, build, mappedFiles);
+  }
   return {
+    flow,
+    ...(flow === "council" ? {
+      qaPassed: qaPassed(preview),
+      failedSubTasks: failedSubTasks(stages, flow),
+      pageMarker: windowsResult.pageMarker,
+      windowsPreview: windowsResult,
+      deliveryBranchVerified: await verifyDeliveryBranch(runDir, runId, build?.landingCommitSha),
+    } : {}),
     runDir,
     windowsBrowserProcesses: browserCapture === undefined ? undefined : browserProcessesSeen(browserCapture),
-    factsJsonExists: await fs.access(path.join(runDir, "harvest", "facts.json")).then(() => true, () => false),
-    harvestImageCount: await countFiles(path.join(runDir, "harvest", "raw"), /\.(jpe?g|png|webp|gif)$/i),
+    factsJsonExists: flow === "council" ? undefined : await fs.access(path.join(runDir, "harvest", "facts.json")).then(() => true, () => false),
+    harvestImageCount: flow === "council" ? undefined : await countFiles(path.join(runDir, "harvest", "raw"), /\.(jpe?g|png|webp|gif)$/i),
     buildLogHasSandboxedLine: buildLog.includes("מריץ build מבוקר"),
     buildProfileNetwork: sandboxProfileNetwork(buildLog),
     previewUp,
@@ -468,15 +654,19 @@ async function gatherFacts({ base, runId, runsDir, evidenceDir, stages, events, 
   };
 }
 
-async function copyEvidence(facts, outDir) {
-  await fs.mkdir(outDir, { recursive: true });
-  const copies = [
-    ["harvest/facts.json", "facts.json"],
-    ["harvest/sheet.jpg", "harvest-sheet.jpg"],
+export function evidenceFiles(flow = "direct") {
+  return [
+    ...(flow === "council"
+      ? [["strategy.md", "strategy.md"], ["transcript.md", "transcript.md"], ["stage-5-4-preview.md", "stage-5-4-preview.md"]]
+      : [["harvest/facts.json", "facts.json"], ["harvest/sheet.jpg", "harvest-sheet.jpg"]]),
     ["logs", "logs"],
     ["shots", "shots"],
   ];
-  for (const [from, to] of copies) {
+}
+
+async function copyEvidence(facts, outDir) {
+  await fs.mkdir(outDir, { recursive: true });
+  for (const [from, to] of evidenceFiles(facts.flow)) {
     await fs.cp(path.join(facts.runDir, from), path.join(outDir, to), { recursive: true }).catch(() => {});
   }
 }
@@ -487,7 +677,6 @@ export async function main(env = process.env, argv = []) {
     return await runDriver(env, argv);
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
-    if (detail === COUNCIL_UNSUPPORTED) console.error(COUNCIL_UNSUPPORTED);
     const expired = detail.includes("AUTH_EXPIRED") || authExpired({ errors: [detail] });
     if (env.COUNCIL_ACCEPTANCE_EVIDENCE_DIR) {
       await fs.mkdir(env.COUNCIL_ACCEPTANCE_EVIDENCE_DIR, { recursive: true });
@@ -524,6 +713,8 @@ async function runDriver(env, argv) {
   // A brief a client would write, not a bare URL: the copy critic blocks a
   // call to action with no concrete destination or outcome (run 35763397155
   // stalled at stage 2 on exactly that), and a reviewer answers by deciding.
+  // TODO: supply the plan's beta-repo Pages fixture site through site_url.
+  // Keep the current direct brief as the default; do not publish a fixture here.
   const brief = [
     `דף נחיתה לעסק שבאתר ${siteUrl}.`,
     "המטרה: השארת פרטים לשיחת התאמה ללא עלות.",
@@ -561,6 +752,8 @@ async function runDriver(env, argv) {
   const seenOutput = new Map();
   const seenProgressEvents = new Set();
   let synthesisApproved = false;
+  let synthesisAttempted = false;
+  let pendingStage1Polls = 0;
   /** Set when the reviewer approved a blocked design review after the feedback budget. */
   let designReviewDecision;
   let stages;
@@ -570,13 +763,22 @@ async function runDriver(env, argv) {
     for (;;) {
       events = await readSnapshot(base, runId);
       stages = latestStages(events) ?? stages;
-      const errors = boardErrors(stages, events);
+      const councilDelivered = flow === "council" && runIsComplete(stages, events, flow);
+      const scopedEvents = acceptanceEvents(events, flow);
+      const errors = boardErrors(acceptanceStages(stages, flow), scopedEvents);
       if (authExpired({ errors })) {
         log(`authentication failure: ${errors.join("\n")}`);
         failure = "AUTH_EXPIRED";
         break;
       }
-      for (const event of events) {
+      if (flow === "council" && scopedEvents.some(terminalError)) { failure = "council run failed"; break; }
+      if (councilDelivered) {
+        // Stage 6 auto-starts after 5.4. Stop at delivery; workflow cleanup ends
+        // the board and remaining agents. Accepted-work errors above still count.
+        log("council stage 5 delivered; ending acceptance");
+        break;
+      }
+      for (const event of scopedEvents) {
         if (!/-(token|completed)$/.test(event.type)) continue;
         const fingerprint = JSON.stringify(event);
         if (!seenProgressEvents.has(fingerprint)) {
@@ -584,7 +786,7 @@ async function runDriver(env, argv) {
           lastProgressAt = Date.now();
         }
       }
-      for (const stage of stages ?? []) {
+      for (const stage of acceptanceStages(stages, flow)) {
         for (const task of stage.subTasks ?? []) {
           const key = `${stage.number}:${task.id}`;
           if (task.output && seenOutput.get(key) !== task.output) {
@@ -608,7 +810,7 @@ async function runDriver(env, argv) {
       }
       if (authExpired({ expiresAt, now: Date.now(), lastProgressAt })) { failure = "AUTH_EXPIRED"; break; }
       let stopped = false;
-      for (const gate of errorActions(stages, feedbackSent)) {
+      for (const gate of errorActions(stages, feedbackSent, flow)) {
         const key = `${gate.stage}:${gate.subTaskId}`;
         if (gate.action === "stop") {
           failure = gate.reason;
@@ -635,20 +837,29 @@ async function runDriver(env, argv) {
         }
       }
       if (stopped) break;
+      if (flow === "council" && synthesisAttempted) {
+        const stage1 = stages?.find(stage => stage.number === 1);
+        pendingStage1Polls = stage1?.status === "pending" ? pendingStage1Polls + 1 : 0;
+        if (pendingStage1Polls >= 6) {
+          failure = "synthesis approved but stage 1 stayed pending for 6 polls; stage execution did not start";
+          break;
+        }
+      }
       if (flow === "council" && !synthesisApproved) {
-        const action = synthesisAction(stages, events);
+        const action = synthesisAction(stages, scopedEvents);
         if (action === "stop") { failure = "council synthesis is blocked"; break; }
         if (action === "approve") {
+          synthesisAttempted = true;
           const status = await decide(base, runId, { stage: "synthesis", subTaskId: "strategy" }, "decide", { action: "approve" }, log);
           if (status === 200 || status === 202) synthesisApproved = true;
           else if (status !== 409) { failure = `synthesis approval failed with ${status}`; break; }
         }
       }
-      if (runIsComplete(stages, events, flow)) {
+      if (flow !== "council" && runIsComplete(stages, events, flow)) {
         log("run completed");
         break;
       }
-      for (const gate of reviewerActions(stages, firstSeenAwaiting, feedbackSent, Date.now())) {
+      for (const gate of reviewerActions(stages, firstSeenAwaiting, feedbackSent, Date.now(), EXPRESS_GRACE_MS, flow)) {
         const key = `${gate.stage}:${gate.subTaskId}`;
         if (gate.action === "stop") {
           failure = gate.reason;
@@ -713,6 +924,7 @@ async function runDriver(env, argv) {
     failure = "AUTH_EXPIRED";
   }
   const facts = await gatherFacts({ base, runId, runsDir, evidenceDir: outDir, stages, events, flow, skipPreview: failure === "AUTH_EXPIRED" });
+  facts.synthesisApproved = synthesisApproved;
   facts.designReview = designReviewOutcome(stages, designReviewDecision, flow);
   const assessment = assessEvidence(facts);
   await copyEvidence(facts, outDir);

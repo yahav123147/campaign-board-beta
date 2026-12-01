@@ -105,7 +105,7 @@ function Get-PhaseLinuxName {
             return (New-PhaseResult 'ok' 'LINUX_NAME_SAVED')
         }
         return (New-PhaseResult 'need-user' 'LINUX_NAME_TAKEN')
-    } catch { return (New-PhaseResult 'fail' 'ENTRY_STATE') }
+    } catch { return (Get-PhaseReleaseFailure $_ 'ENTRY_STATE') }
 }
 
 function Resolve-PhaseName {
@@ -186,11 +186,12 @@ function Install-PhaseRootScript {
             return (New-PhaseResult 'fail' 'ROOT_SCRIPT_MISMATCH')
         }
         return (New-PhaseResult 'ok' 'ROOT_SCRIPT_READY')
-    } catch { return (New-PhaseResult 'fail' 'ROOT_SCRIPT_MISMATCH') }
+    } catch { return (Get-PhaseReleaseFailure $_ 'ROOT_SCRIPT_MISMATCH') }
 }
 
 function Get-PhaseReleaseFailure {
     param($ErrorRecord, [string]$Fallback)
+    if ($ErrorRecord.Exception.Message -ceq 'ADDTYPE_TEMP') { return (New-PhaseResult 'fail' 'ADDTYPE_TEMP') }
     if ($ErrorRecord.Exception.Message -ceq 'BOOT_RERUN') { return (New-PhaseResult 'need-user' 'BOOT_RERUN') }
     if ($ErrorRecord.Exception.Message -ceq 'ENTRY_STATE') { return (New-PhaseResult 'fail' 'ENTRY_STATE') }
     return (New-PhaseResult 'fail' $Fallback)
@@ -244,7 +245,7 @@ function Invoke-PhaseProvision {
             }
             return (Invoke-PhaseRootAction 'wslconf' $account.Name)
         }
-    } catch { return (New-PhaseResult 'fail' 'ENTRY_STATE') }
+    } catch { return (Get-PhaseReleaseFailure $_ 'ENTRY_STATE') }
 }
 
 function Test-PhaseSource {
@@ -280,7 +281,7 @@ function Copy-WslUserBytes {
         $readback = Invoke-Wsl -User $User -Home $LinuxHome -Arguments @('/usr/bin/sha256sum', $Target) -TimeoutMs (Get-PhaseTimeout $TimeoutMs)
         if ($readback.TimedOut -or $readback.Code -or $readback.StdoutTruncated -or $readback.ExitCode -ne 0) { return $false }
         return ($readback.Stdout -cmatch ('\A' + [regex]::Escape("$hash  $Target") + '(?:\r?\n)?\z'))
-    } catch { return $false }
+    } catch { if ($_.Exception.Message -ceq 'ADDTYPE_TEMP') { throw }; return $false }
 }
 
 function Invoke-PhaseClone {
@@ -311,7 +312,7 @@ function Invoke-PhaseClone {
         }
         $native = Invoke-Wsl -User $account.Name -Home $resolved.Home -Arguments @('/usr/bin/bash', '--norc', "$stage/clone.sh", $source.repository, $source.commit, $release.Commit) -TimeoutMs (Get-PhaseTimeout 900000)
         return (Convert-PhaseResult $native 'clone')
-    } catch { return (New-PhaseResult 'fail' 'ENTRY_STATE') }
+    } catch { return (Get-PhaseReleaseFailure $_ 'ENTRY_STATE') }
 }
 
 function Get-PhaseAnswersFile {
@@ -401,7 +402,7 @@ function Invoke-PhaseAnswersReady {
         if ($Replace) { return (New-PhaseResult 'need-user' 'ANSWERS_NONE') }
         $lock.Dispose(); $lock = $null
         return (Get-PhaseRetainedAnswers)
-    } catch { return (New-PhaseResult 'fail' 'ENTRY_STATE') }
+    } catch { return (Get-PhaseReleaseFailure $_ 'ENTRY_STATE') }
     finally { if ($lock) { $lock.Dispose() } }
 }
 
@@ -434,13 +435,13 @@ function Invoke-PhaseLinuxStep {
                     try {
                         Initialize-NativeAnswers
                         [void][BoardInstallAnswersV1]::DeleteIfMatches($answers, $sentHash, $null)
-                    } catch { }
+                    } catch { if ($_.Exception.Message -ceq 'ADDTYPE_TEMP') { throw } }
                 }
             } finally { $lock.Dispose() }
         }
         $native = Invoke-Wsl -User $account.Name -Home $resolved.Home -Arguments @('/usr/bin/bash', '--norc', ($resolved.Home.TrimEnd('/') + '/campaign-board/board.sh'), 'run', $Step) -TimeoutMs (Get-PhaseTimeout $timeouts[$Step])
         return (Convert-PhaseResult $native $Step)
-    } catch { return (New-PhaseResult 'fail' 'ENTRY_STATE') }
+    } catch { return (Get-PhaseReleaseFailure $_ 'ENTRY_STATE') }
 }
 
 function Invoke-PhaseClaudeLogin {
@@ -456,7 +457,7 @@ function Invoke-PhaseClaudeLogin {
         if (!(Test-WslHome $resolved.Home)) { return (New-PhaseResult 'fail' 'HOME_INVALID') }
         $status = Invoke-PhaseLinuxStep 'claude-status' $account.Name
         if ($status.Status -cne 'need-user' -or $status.Code -cne 'CLAUDE_LOGIN') { return $status }
-    } catch { return (New-PhaseResult 'fail' 'ENTRY_STATE') }
+    } catch { return (Get-PhaseReleaseFailure $_ 'ENTRY_STATE') }
     try {
         Start-WslWindow -User $account.Name -Home $resolved.Home
         return (New-PhaseResult 'need-user' 'CLAUDE_LOGIN_WINDOW')
@@ -512,7 +513,7 @@ function New-PhaseShortcutResult {
 function Initialize-PhaseShellLink {
     if ($null -ne ('BoardInstallShellLinkV1' -as [type])) { return }
     # Keep the COM vtable order and C# 5 syntax for Windows PowerShell 5.1.
-    Add-Type -TypeDefinition @'
+    Invoke-BoardAddType -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
@@ -612,7 +613,7 @@ function New-PhaseShortcutFailure {
             [IO.File]::WriteAllText($path, $text, (New-Object Text.UTF8Encoding $false))
         }
     } catch { }
-    return (New-PhaseResult 'fail' 'ENTRY_STATE')
+    return (Get-PhaseReleaseFailure $ErrorRecord 'ENTRY_STATE')
 }
 
 function Invoke-PhaseShortcut {
@@ -773,5 +774,5 @@ function Invoke-PhaseFirstStart {
         if ($ready.TimedOut -or $ready.Code -or $ready.ExitCode -ne 0) { return (New-PhaseResult 'need-user' 'FIRST_START_NOT_READY') }
         Start-WslWindow -User $account.Name -Home $resolved.Home -Script 'launch.sh' -WorkingDirectory (Get-PhaseShortcutProfile)
         return (New-PhaseResult 'ok' 'FIRST_START_OPENED')
-    } catch { return (New-PhaseResult 'fail' 'FIRST_START_FAILED') }
+    } catch { return (Get-PhaseReleaseFailure $_ 'FIRST_START_FAILED') }
 }

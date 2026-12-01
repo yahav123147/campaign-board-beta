@@ -908,7 +908,10 @@ This foreground elevation contract extends the generic worker record shape:
 `cancelled`, `ok`, `failed`), `features` (state names only, or `unknown`), and
 `output` (at most 4096 UTF-8 bytes, never printed). `exitCode` is the captured
 native installation exit code on completion, null on timeout or request, and
-10 for cancellation. `enable-wsl.current` holds the current attempt.
+10 for cancellation. Results also include `code`; an elevated compiler-folder
+failure records `ADDTYPE_TEMP` with exitCode 20, and the foreground preserves
+that failure even when a reboot is pending. Legacy results may omit `code`.
+`enable-wsl.current` holds the current attempt.
 `enable-wsl.request.json` separately retains `attempt`, integer UTC seconds
 `startedAtUnix`, `encodedCommand`, and optional fields `elevatedPid` and
 `elevatedCreatedUnix`, both initialized to null. Immediately after launch, the
@@ -938,9 +941,10 @@ Elevation outcomes:
 | `need-user/ADMIN_REQUIRED` | 10 | Sign in with an administrator account |
 | `need-user/UAC_CANCELLED` | 10 | Win32 error 1223; record cancelled |
 | `need-user/UAC_PENDING` | 10 | At least 15 minutes without completion and no elevated PID ever recorded |
-| `need-user/RESTART_REQUIRED` | 10 | Current result is ok or failed, and CBS RebootPending exists or a feature is EnablePending |
+| `need-user/RESTART_REQUIRED` | 10 | Current result is ok or failed (except ADDTYPE_TEMP), and CBS RebootPending exists or a feature is EnablePending |
 | `fail/WSL_INSTALL_LOST` | 20 | A recorded elevated process is gone without a final result, including before 15 minutes |
 | `fail/WSL_INSTALL_FAILED` | 20 | Native installation or elevation failed |
+| `fail/ADDTYPE_TEMP` | 20 | No safe compiler temporary folder is available; contact support |
 | `fail/ATTEMPT_MISMATCH` | 20 | Request, current attempt or result disagree |
 | `ok/WSL_ENABLED` | 0 | Recorded installation completed; re-check distro |
 
@@ -1980,7 +1984,10 @@ authorizes loss or replacement.
 It emits no console lines and never changes stream encodings. The phase body
 runs in the worker's foreground; native children use Invoke-Native or Invoke-Wsl
 with hidden child creation. Unexpected exceptions after ownership write
-fail/WORKER_FAILED (20) without exception text. The worker retains its exclusive
+fail/WORKER_FAILED (20) without exception text, except ADDTYPE_TEMP, which
+records fail/ADDTYPE_TEMP (20). Startup CIM and task fallback catches rethrow
+ADDTYPE_TEMP to board.ps1, whose existing catch prints fail/ADDTYPE_TEMP.
+Wait uses the same foreground catch and preserves terminal ADDTYPE_TEMP records. The worker retains its exclusive
 handle through final publication and closes it in finally.
 
 `selftest` is refused unless CAMPAIGN_BOARD_TEST=1, including in beta CI.
@@ -2064,6 +2071,80 @@ followed by the deps, python and browser steps, doctor, and first-start when `up
 Repairs have at most two attempts per failing id, then support. The agent never
 reads the support file or buyer content.
 
+## Windows compiler temporary folders
+
+Every `Add-Type -TypeDefinition` call in install/windows uses
+`Invoke-BoardAddType` in lib/native.ps1, including the native Job, network probe
+and IShellLinkW helpers. Assembly-only loading in bootstrap does not compile.
+PowerShell 7 uses its in-memory compiler unchanged. On Windows PowerShell 5.1,
+compilation is unchanged only when TEMP, TMP and `[IO.Path]::GetTempPath()` all
+contain only ASCII. Otherwise only the compilation call receives an ASCII TEMP
+and TMP, with both original values restored in finally on success or failure.
+The effective path matters: .NET Framework's GetTempPath expands ASCII 8.3
+aliases back to long names, which can reintroduce Unicode. The product does not
+use FSO or short paths; `AddTypeTrivialShortTemp` remains an A2 evidence-only
+comparison. After switching TEMP/TMP, require GetTempPath to equal the private
+folder using full paths, trailing directory separators removed, and an
+ordinal-ignore-case comparison. A mismatch returns `ADDTYPE_TEMP` before compilation.
+
+Use one persistent private ASCII folder per Windows user:
+`%ProgramData%\CampaignBoard-tmp-<random 32 hex>`. Its name is recorded in
+`Get-EntryRoot` as `addtype-temp.json` with `{version: 1, path}`. Use the existing
+private-file rules (Set-NetworkPrivateFile / Write-NetworkPrivateBytes): protect
+the record before reading, write bytes only after the temporary file is private,
+and publish by atomic move/replace. Refuse a foreign-owned or reparse record.
+A separate `addtype-temp.lock` serializes foreground/elevated acquisition for up
+to ten seconds, including initial creation. Native-only callers lazily load the
+entry and network libraries for these shared state/private-file functions.
+
+On each call, reuse the recorded folder only after full verification: its full
+path is ASCII, a direct child of the Windows CommonApplicationData known folder,
+and named `CampaignBoard-tmp-` plus 32 lowercase hex digits; neither it nor any
+ancestor is a reparse point; its owner is the current SID; and it has a protected
+DACL with exactly one inheritable FullControl Allow rule for that SID, with no
+propagation flags. Never read or write a SACL. A missing or malformed record,
+missing folder or failed folder verification causes creation and recording of a
+new random folder. Never repair, take ownership of, or delete the old folder.
+Reused folders need not be empty; their contents are never enumerated or removed.
+
+The direct ProgramData child avoids a shared intermediate directory owned by
+another account and needs no administrator-created parent. ProgramData must be
+ASCII with no reparse ancestors. Refuse an already existing random candidate.
+Build DirectorySecurity with the current SID as owner, a protected DACL and the
+single FullControl CI|OI Allow rule before creating anything. On PowerShell 5.1,
+use `[IO.Directory]::CreateDirectory($path, $security)` so the folder is private
+in the creation call, with no inherited Users-access window. PowerShell 7 direct
+Windows ACL tests use FileSystemAclExtensions.Create; its compiler bypasses this
+route. Verify the new folder's security and emptiness, then verify its path and
+security again immediately before compilation. A creation, record-write or final
+verification failure prevents compilation and leaves the folder untouched.
+
+Never delete the private parent or its contents after compilation, and perform
+no cleanup retries. Elevated CodeDom TempFileCollection finalization can revisit
+its high-integrity subdirectory later; removing the parent would let another
+account recreate that path before the elevated finalizer acts. CodeDom deletes
+its own temporary files. Leftover files stay private, and future compilations
+reuse the parent. Abandoned folders (failed verification, failed record writes)
+remain untouched; they can accumulate silently and are not publicly logged.
+
+Failure to acquire or verify the safe compiler folder returns
+`fail/ADDTYPE_TEMP` (exit 20) with the Hebrew support message. This can be returned
+by `enable-wsl`, `wait-enable-wsl` (from the elevated worker), `distro`, `network`,
+`ca`, `net-probe`, `linux-name`, `root-script`, `provision`, `clone`, the Linux
+steps (`node`, `python`, `claude-install`, `deps`, `browser`, `configure`, `doctor`,
+`claude-status`), `answers-ready`, `claude-login`, `login-wait`, `shortcut` and `first-start`.
+Initialize-NativeAnswers uses Invoke-BoardAddType, like the other three source
+compilers. Answers-ready maps compiler-folder failures through
+Get-PhaseReleaseFailure. Configure retains the Windows answers file if the
+conditional delete cannot run; ordinary deletion failures still allow configure
+to continue, but ADDTYPE_TEMP stops it with fail/ADDTYPE_TEMP. The already
+received Linux answers remain available for a later retry.
+The elevated worker stores `code=ADDTYPE_TEMP` and `exitCode=20` in its failed
+result, including the protocol line, instead of losing it as a generic native
+failure. The foreground maps that code to the Hebrew support message before
+considering a pending restart. Older results without `code` still use the
+existing state-based mapping.
+
 ## Windows filtered internet
 
 Run the foreground `board.ps1 network` command before any WSL work. It reads
@@ -2123,8 +2204,20 @@ membership and Windows trusted-root membership. `filter.pem` contains exactly
 one PEM certificate, with LF endings and 64-character base64 lines. Both files
 use a temporary file whose inherited ACLs are disabled and access is granted
 only to the current Windows user before any data is written. Existing destination
-files receive the same protected ACL before atomic replacement. A clean
-record removes the previous PEM. Failed observations do not replace a record.
+files receive the same protected ACL before atomic replacement. Private-file
+protection refuses reparse points and directories before reading security.
+It reads only the Owner section, then builds a fresh FileSecurity with a
+protected DACL containing only the current user's FullControl allow rule.
+An existing destination must already be owned by the current SID; another
+owner is refused without changing the ACL or bytes. Only the empty temporary
+file just opened with CreateNew is passed with `-NewFile`; its owner is set
+only if different (an elevated token can default to Administrators).
+The DACL is persisted through .NET FileInfo.SetAccessControl on PowerShell 5.1
+or FileSystemAclExtensions.SetAccessControl on PowerShell 7. An unchanged owner
+is never marked modified and no SACL is read or written, so protecting an
+existing standard-user-owned file does not request unnecessary owner/audit
+privileges. All ACL failures remain closed. A clean record removes the previous
+PEM. Failed observations do not replace a record.
 
 After `distro`, before package installation or any Linux download, call
 `Invoke-PhaseCa`. It re-observes every Windows endpoint, including when the saved
@@ -2350,6 +2443,14 @@ In test mode only (`CAMPAIGN_BOARD_TEST=1`), an absolute
 `CAMPAIGN_BOARD_ERROR_RECORD` path receives the caught exception's `ToString()`
 and `ScriptStackTrace` before a shortcut `ENTRY_STATE` result. Diagnostic writes
 are best effort and use UTF-8 without a BOM, as do the test launch records.
+
+Windows uninstall/cleanup FOLLOWUP (uninstall package remains gated): account
+for the persistent `addtype-temp.json` record, `addtype-temp.lock`, and its private
+`%ProgramData%\CampaignBoard-tmp-<random 32 hex>` folder, including abandoned
+folders. Design removal only after all compiler processes and deferred CodeDom
+finalizers are finished, with ownership, ACL and reparse verification. Do not
+remove or repair these folders during compilation. No uninstall implementation
+is included in this change.
 
 The future uninstall package must remove a shortcut only when `shortcut.json`
 matches its path, target, arguments, working directory, and current hash. Never
@@ -2582,11 +2683,13 @@ in `RUNNER_TEMP/job-a/distro-registered` for cleanup.
 
 The driver builds the release ZIP at `GITHUB_SHA` and runs the real bootstrap
 through a local fake-curl copy. Before enable-wsl, it runs production
-`board.ps1 network` without TEST and requires `ok/NET_CLEAN`. After `distro`,
-it runs `phase-test.ps1 ca` and requires `skip/NET_CLEAN`, before provisioning
-or any Linux downloads. Job A assumes a clean network and does not exercise a
-filtered network. It then exercises the foreground Windows entry and
-phase-test bodies with PowerShell 5.1: real WSL and Ubuntu provisioning,
+`board.ps1 network` without TEST and accepts `ok/NET_CLEAN` or
+`ok/NET_INSPECTED`. After `distro`, NET_INSPECTED runs production start/wait ca
+and requires `ok/CA_IMPORTED` or `skip/CA_PRESENT`. NET_CLEAN records the fixed
+`ca` result `skip/NET_CLEAN` without a product call. Blocked or failed network
+results stop the job. Clean hosted runners normally take the skip path.
+The driver exercises production Windows workers with PowerShell 5.1:
+real WSL and Ubuntu provisioning,
 public source clone, Linux tools including the official Claude installer,
 configuration, doctor and the real Desktop shortcut. The wsl.conf fixture is
 appended to the distro's shipped file, retaining its boot/systemd settings;
@@ -2602,19 +2705,67 @@ On a failed WSL install, Job A prints the recorded exit code, features and filte
 On `fail/CLONE_STAGE_FAILED` from net-probe or clone, Job A uses the product launcher with the saved Linux name and validated getent home to collect two mktemp runs, a stdin install and cleanup, prints bounded JSON-escaped output with Linux identity substitution and runner-home redaction, and records each probe as diagnostic only while keeping the job red.
 
 This does not prove the real release download (windows-release-check and beta
-testers cover that), a buyer's UAC prompt, Windows 11 compatibility, Claude
-login, or the background worker. Nothing in Job A reads
+testers cover that), a buyer's UAC prompt, Windows 11 compatibility, real Claude
+account authentication, or a successful worker launch on a buyer machine.
+A successful CI run now exercises the production background worker launch; A2
+runs that launch under its standard Hebrew account. Nothing in Job A reads
 `CAMPAIGN_BOARD_CI_RUNNER`: check-windows is not run, and doctor's resource
 checks run unsoftened inside WSL. Only bootstrap gets the fake-curl hooks;
 phase-test gets only the TEST gate, and every product call keeps CI_RUNNER.
 The driver sets WSL_UTF8 and WSLENV only on its own raw wsl.exe calls, never
-on product calls or the shortcut launch. No login credential is supplied:
+on product calls or the shortcut launch. Initially no login credential is supplied:
 claude-status must return `need-user/CLAUDE_LOGIN`. Doctor must append exactly
 one new doctor.log line after the run's baseline and report the existing
 `fail/DOCTOR_FAIL` result with only the missing OAuth check failing; stale,
-replaced or multiple new reports and other failures are red. Configure has
-a 34-minute outer bound, including the two-minute answers receive and the
-30-minute step plus margin.
+replaced or multiple new reports and other failures are red.
+
+Worker phases run `board.ps1 start <phase>` followed by repeated
+`board.ps1 wait <phase>` using the same Bash-tool payload as the buyer guide,
+without TEST or a Linux-name argument. Start accepts start/WORKER_STARTED (0),
+running/WORKER_RUNNING (30), or an already published accepted terminal result;
+wait repeats only on running/WORKER_RUNNING (30). Each phase has the exact
+Get-WorkerPhaseTimeout ceiling from the Windows background worker table,
+including start time. The worker's internal wait limit is 110000 ms. Each
+foreground call uses at most the guide's 600000 ms tool budget (or remaining
+phase time), leaving room for process startup around the internal wait.
+One-second pauses prevent busy polling; an additional ceiling of
+ceil(phase deadline / 1000) waits bounds even a stalled driver clock.
+Deadline or iteration exhaustion is CI_WORKER_TIMEOUT. A2's existing 54-minute
+controller and the workflows' 60-minute caps can stop earlier than the
+worst-case per-phase ceiling; these caps are unchanged.
+
+The shared sequence after distro/conditional CA is source, seed-wslconf,
+linux-name, provision, check-wslconf, net-probe, clone, node, python,
+claude-install, claude-status, deps, browser, answers-ready, answers, configure,
+answers-gone, doctor, shortcut/check, launch-gate, stand-in-login, login-wait, doctor,
+launch-board, stop-board. Linux-user is reread before and after provision.
+Provision, net-probe, clone, node, python, claude-install, deps, browser,
+configure, doctor and login-wait use start/wait; ca does too when inspected.
+Linux-name and claude-status retain phase-test.ps1, so that TEST-only file is
+still shipped and called for those two foreground checks. Source, network,
+distro, enable-wsl, shortcut and the launch checks retain their existing routes.
+
+The driver follows guide step 8 for a fresh installation: production
+answers-ready must return need-user/ANSWERS_NONE (exit 10) on the fresh runner;
+any other result fails the step (stale state or a fault). Only then the driver
+writes the fixed fixture JSON to <state-root>/answers.json and starts configure.
+After configure the driver requires that answers.json is gone (configure's
+receipt deletes the unchanged file; a leftover fails with CI_ANSWERS_LEFT, so a
+swallowed delete failure cannot leave buyer answers behind while CI is green).
+No answers appear on argv.
+Configure accepts ok/CONFIGURE_OK or ok/CONFIGURE_PRESENT.
+Each worker invocation emits exactly one safe evidence line:
+`@@ci worker step=<phase> start=<integer> waits=<integer> got=<status>/<CODE>`.
+The start field is -1 if no integer exit was captured. Unexpected parsed pairs
+are retained; parser, timeout or runner errors use fixed failure codes.
+All other terminal acceptance rules are unchanged, including the initial
+fail/DOCTOR_FAIL with only claude-oauth failing. After stand-in-login,
+login-wait requires ok/CLAUDE_READY and the second doctor requires ok/DOCTOR_OK.
+
+Before creating the shortcut, Job A redirects Desktop to a OneDrive folder
+with spaces and Hebrew names (`%USERPROFILE%\OneDrive - דוגמה\שולחן העבודה`). A fresh
+PowerShell process verifies the shell Desktop, and the shortcut must be there,
+with no duplicate in the original profile Desktop.
 
 The runner uses the exact shortcut command in a background process instead
 of first-start's visible independent console. Part 1 requires the launcher
@@ -2623,8 +2774,403 @@ capture bound, the exact release catalog message and no answer on ports
 4310..4319. Every launch-gate outcome emits the safe numeric evidence line
 `@@ci launch-gate exit=<int> doctor-text=<0|1> port-answered=<0|1>`; exit is -1
 when no integer exit code was captured, and flags record positive observations.
-Any other launch outcome is red; launcher stdout stays in a private file.
+Any other launch-gate outcome is red; launcher stdout stays in a private file.
+Only after proving that no-login gate, `stand-in-login` writes a fixed
+`.credentials.json` with `ci-stand-in-not-a-token` access and refresh tokens
+and Max subscription metadata. It contains no real secret and leaves the real
+CLI unchanged. The file is created privately in the board's Claude config
+directory, refusing an existing credentials file. `@@ci stand-in-login=ok`
+means the real CLI reported loggedIn and Max. The second doctor must return
+`ok/DOCTOR_OK` and append exactly one fresh report with no failed checks;
+OAuth and Max must both pass. `@@ci doctor-failures=` reports only check IDs.
+On 30.11.2026, live-network verification of `claude auth status --json` still
+reported loggedIn/max with exit 0. If a future CLI validates this stand-in
+online, authentication or doctor can fail and the run goes red.
+
+`launch-board` runs the same stored shortcut command. Windows probes ports
+4310..4319 concurrently with a five-minute deadline, then fetches the chosen
+board again; both responses must be HTTP 200 with the known board markers.
+An early launcher exit, including during the second fetch or browser wait,
+is red and emits `@@ci launch-board exit=<int>`. A launcher found exited when
+stop-board begins is also red (`CI_LAUNCH_EXITED`), never stop evidence.
+Success emits `@@ci board-port=<port>` and `@@ci browser=opened|url|none`.
+Browser evidence may take another 15 seconds and is not a pass condition.
+Once the launcher has been started, on completion or failure, `@@ci launch-board-text doctor=<0|1> timeout=<0|1>
+failed=<0|1> ports=<0|1> already_starting=<0|1> opened=<0|1> url=<0|1>
+keep_open=<0|1>` is one public line matching release catalog text privately.
+On `CI_HTTP_TIMEOUT`, one `@@ci board-probe 4310=<int> ... 4319=<int>` line
+records the last probe round's HTTP statuses (0 for no captured status).
+No launcher text, credentials, auth JSON or home paths are printed.
+
+`stop-board` records taskkill's exit code and polls the port for up to 30
+seconds even if killing fails. `@@ci stop-after-kill taskkill-exit=<int|-1>
+port-answered=<0|1>` is one line; -1 means no integer kill exit was captured.
+Any HTTP response counts as answered, even if discarding its body fails.
+A missing or invalid pid emits `@@ci stop-after-kill=skipped`; an unexpected
+stop action failure emits `@@ci stop-after-kill=failed` without a port claim.
+Stop evidence does not fail the job.
+
+Part 2b runs `preview-fixture` after `stop-board` and before cleanup. The
+driver starts a hidden, background `wsl.exe` as the saved Linux user with
+an empty Linux environment, sources the same saved environment as the
+stand-in login, reads `boardRoot` from install-state.json, and resolves the
+installed Node through `cb_tools_node_path`. It reads PREVIEW_PORT through
+`install/lib/finish.mjs preview` from the installed `.env.local` (default
+4322). NODE_OPTIONS and NODE_PATH are empty. A fixed ASCII TEST-only module
+is passed to that Node with `--input-type=module -e`, in the installed board
+root. No Windows path or buyer text is inserted in the module.
+
+The module uses doctor's `importTypeScriptModule`, `loadRelevantEnvironment`
+and the canonical `loadClientProfile` to obtain `landing.workspacePath`.
+It calls the product's `runLandingBuild` and `startPreviewServer` with that
+workspace as both source and dependency workspace. The build helpers live
+in `orchestrator/landingBuild.ts`, also used by the preview server, so the
+plain Node loader does not encounter the former stage-build/preview import
+cycle. `runStage5LpBuild.ts` retains its existing exports, and the client
+packager requires the new module. The build uses the
+product's offline bubblewrap sandbox, and the production preview uses its
+loopback-server namespace and relay. The fixture neither changes buyer
+landing capabilities nor writes platform-acceptance.json. Main already has
+`linuxLanding: true`. No new
+CAMPAIGN_BOARD_* hook is passed to any product command.
+
+Private complete lines record the Linux process PID (`@@fixture pid=<int>`),
+selected port, completed build, and completed server start. The fixed
+`@@fixture ready` line follows an in-Linux HTTP 200 from
+`http://127.0.0.1:<PREVIEW_PORT>/` (ten-second request timeout). The driver waits at most
+five minutes (four minutes for build/setup plus the server's 60 seconds),
+checking for an early process exit on every poll and reading stdout once
+more at the deadline. After Linux readiness, Windows polls
+`http://127.0.0.1:<PREVIEW_PORT>/` for up to 60 seconds, checking process
+liveness each round, with requests bounded by two seconds and the remaining
+budget and sleeps of at most one second. The first 200 with all markers
+is followed by a strict second fetch with a ten-second timeout.
+Both must return 200 with `<html`, `/_next/`, and the template's literal
+UTF-8 heading `סביבת דפי הנחיתה מוכנה`. Process exit during either response
+is red. Success emits `@@ci preview-port=<int>` and
+`@@ci preview-fixture=ok`.
+
+Any fixture failure emits one safe line:
+`@@ci preview-flags setup=<0|1> built=<0|1> started=<0|1> ready-line=<0|1> answered=<0|1> status=<int>`.
+Setup means the `@@fixture port=` line was seen. Built means the build completed, started
+means the preview start completed, ready-line means the full exact line
+was seen after Linux HTTP 200, and answered means the most recent Windows
+verification attempt received an HTTP response.
+Status is the most recent verification attempt's HTTP status, or 0 if none
+was captured for that attempt. A build failure therefore has built=0; a
+server start failure after a successful build has built=1 and started=0.
+All stdout, stderr, build output and sandbox profiles remain private;
+`diagnosticFiles` returns `[]` for this entire step, including stop calls.
+
+The module has a ten-minute total lifetime and calls `stopPreview` and the
+product child-process shutdown on SIGTERM. Its signal handlers register after
+childProcessRegistry imports: the registry waits on the shared shutdown promise
+first, so its exit code wins (143 for SIGTERM, 130 for SIGINT); the fixture
+handler still aborts the build and calls stopPreview synchronously.
+On success or failure, the driver sends
+`wsl.exe -d Ubuntu-24.04 -u <name> --exec /usr/bin/kill -TERM <pid>`
+when the reported Linux PID is validated as an integer from 2 through
+2147483647. This signals the Linux fixture and its product cleanup. It then
+taskkills the Windows wsl.exe host tree when its Windows PID is available;
+taskkill alone does not deliver Linux SIGTERM. Each stop command has a
+ten-second bound. It polls the known port from Windows for up to 30 seconds. `@@ci preview-stop port-answered=<0|1>` records only
+stop evidence; any HTTP response counts, even if discarding the body fails.
+Zero means no response was observed (also when no valid port was obtained),
+not proof that Linux descendants stopped. Distro cleanup remains the final
+backstop. Stop evidence does not change the fixture result. The workflow
+timeout remains 60 minutes.
+
 `RESTART_REQUIRED` is also a red installation finding because this runner
 cannot restart. Cleanup terminates only Ubuntu registered by this job, as
-recorded in the job folder, and never unregisters it. The driver switches to
-`board.ps1 start/wait` when the Windows worker merges.
+recorded in the job folder, and never unregisters it.
+
+### Windows A2 feasibility probe
+
+`windows-a2-probe.yml` is dispatch-only on public GitHub-hosted Windows runners.
+Its public output is limited to `@@a2 step=<fixed-name> ok=<0|1> code=<integer>`
+and one `@@a2 summary` line; raw output and credentials are never published.
+Codes -1, -2 and 124 mean unavailable evidence, a failed prerequisite and timeout.
+`groups-only-users` is a separate observation; enumeration failure does not
+invalidate account creation. `profile` observes an existing non-ASCII profile
+path separately from logon success. Early WSL checks are named
+`*-wsl-status-before-install`; a non-zero `*-wsl-list` is expected with no distros.
+
+Summary fields: `start-process` and `schtask` mean the corresponding logon
+returned the expected SID and usable LOCALAPPDATA; `wsl-status` means the chosen
+method's fresh `wsl --status` succeeded after runner export; `import` means the
+second user imported the successfully exported archive; `run` means import,
+`/usr/bin/true` and the exact printf output all succeeded. Failed export skips
+import, and failed import skips run/printf, with code -2. Observation failures do
+not fail the driver; driver/cleanup errors do. Step deadlines total 2420 seconds; timeout cleanup adds overhead and may exceed
+the controller cap. The 41-minute controller cap, five-second kill grace and
+25-second parallel cleanup bound the probe at 41:30, excluding setup overhead,
+within the 45-minute workflow budget.
+
+### Windows installation under a Hebrew account (Job A2)
+
+`windows-install-a2.yml` is dispatch-only, public-repository-only, uses the same
+pinned checkout/setup-node actions as Job A, and runs on `windows-2025` with a
+60-minute job timeout. Invoke `node scripts/ci-windows-install.mjs --a2`. Other
+argument combinations are refused. The driver requires Windows, GitHub Actions,
+a GitHub-hosted runner, valid repository/commit pins and fresh runner storage.
+It reuses Job A's orchestration, literal product commands, protocol parser,
+release builder, bootstrap fake-curl, shortcut validation and stand-in login.
+
+One long-lived PowerShell controller creates the real local account named
+`דנה כהן`, with membership in Users only. It generates a random SecureString
+password in process and retains the PSCredential there through cleanup. The controller uses no scheduled task or plaintext password conversion, and
+there is no password in Node, argv,
+environment, files or logs. Its request protocol consists only of an increasing
+integer ID, a fixed step name and an integer timeout. An ASCII stop marker asks
+for cleanup. Scripts are generated before startup; the account has read/execute
+access to them and write access only to shared capture files and its own profile.
+The controller owns request/result files, so the second user cannot replace
+commands or acknowledge requests. No caller-supplied command text is evaluated.
+Worker requests are fixed start-<phase> and wait-<phase> tokens. The generated
+per-user script stores Job A's exact productCommand text in a single-quoted
+PowerShell literal, converts it to UTF-16LE base64 with Text.Encoding.Unicode,
+and invokes PowerShell with -EncodedCommand. This preserves embedded double
+quotes across Windows PowerShell 5.1 native argv processing. The product's CIM
+launch and limited scheduled-task fallback are exercised as that standard user;
+this does not change the controller's credential handling.
+
+Every product command and per-user check starts through
+`Start-Process -Credential -LoadUserProfile`. Each worker checks its SID, actual
+Windows username, Hebrew profile path including the space, and LOCALAPPDATA under
+that profile. Before any product or compiler runs, it resolves USERPROFILE from
+HKLM ProfileList using the verified SID, derives HOMEDRIVE/HOMEPATH, reads
+LOCALAPPDATA/APPDATA from the loaded HKCU User Shell Folders key, and reads
+TEMP/TMP from HKCU Environment (falling back to that user's LocalAppData/Temp
+only when absent). Registry values are read without automatic expansion, then
+expanded after the corresponding profile variables have been corrected. Both
+temporary paths must resolve under the user's own profile and are created there;
+unresolved or external paths fail the fixture. The worker returns a numeric
+identity/environment result; Node validates it and prints only
+`@@ci a2-env temp-user=<0|1>`, requiring 1. The controller still uses
+`-LoadUserProfile`; no product inherits the controller's profile variables.
+The worker removes inherited installer hooks and applies exactly Job A's
+product hook allowlist: CI_RUNNER, TEST only for bootstrap/phase-test, and the two
+fake-curl settings only for bootstrap. No Windows-name override is used. WSL_UTF8
+and WSLENV are set only for the driver's raw WSL probes, never product commands.
+The account's own registry, state files, release directory, shell Desktop and
+WSL registration are used throughout; the product exercises its normal
+`\\wsl.localhost` transfers and Hebrew messages.
+
+A2 uses the same bounded start/wait loops and fixed worker evidence lines
+documented for Job A above. The sequence and accepted results are:
+
+1. Check identity and absence of Ubuntu-24.04 for both runner and account; build
+   and stage the pinned release under the account; bootstrap `ok/BOOT_OK`;
+   production network `ok/NET_CLEAN` or `ok/NET_INSPECTED` twice. The second call must return the same
+   accepted pair and exercises replacement of the existing private record;
+   any failure stops before import and retains the normal failure evidence.
+2. Runner install `wsl --install -d Ubuntu-24.04 --no-launch --web-download`,
+   runner export to an atomically published archive, then account import
+   `wsl --import Ubuntu-24.04 <its LOCALAPPDATA destination> <archive> --version 2`
+   and root `/usr/bin/true`. Each command must exit zero. Registrations stay
+   separate. Neither account may have the distro before this experiment.
+3. Product enable-wsl must return `skip/WSL_PRESENT`. With a usable registered
+   distro, `board.ps1` takes this branch before the administrator check. An
+   elevation attempt, WSL_ENABLED, ADMIN_REQUIRED or restart request is red.
+   Distro must return `ok/DISTRO_OK`; `need-user/DISTRO_FIRST_RUN` is accepted
+   for at most three retries, five seconds apart, with the fourth call requiring
+   DISTRO_OK. The product checks registration state 1, WSL version 2, Ubuntu 24.04
+   and a successful root probe. WSL_MISSING, WORKER_PENDING and all failures are red.
+4. On NET_CLEAN record CA `skip/NET_CLEAN`; on NET_INSPECTED run start/wait ca
+   accepting `ok/CA_IMPORTED` or `skip/CA_PRESENT`. Then source `ok/SOURCE_SAVED`; seed the shipped wsl.conf;
+   linux-name `ok/LINUX_NAME_SAVED`; provision `ok/WSLCONF_UPDATED` or
+   `skip/WSLCONF_PRESENT`; reread the selected Linux name and compare wsl.conf
+   bytes. Hebrew is not a valid Linux name, so the product's normal candidate
+   selection tries board, board2 through board9. This fresh-account fixture must
+   select exactly `board`, both before and after provision. An invalid token
+   exposes length only; any other name fails without being printed.
+5. net-probe `ok/NET_OK`; clone `ok/CLONE_OK` or `skip/CLONE_PRESENT`;
+   node `ok/NODE_OK` or `skip/NODE_PRESENT`; python `ok/PYTHON_OK` or
+   `skip/PYTHON_PRESENT`; claude-install `ok/CLAUDE_INSTALLED` or
+   `skip/CLAUDE_PRESENT`; claude-status `need-user/CLAUDE_LOGIN`;
+   deps `ok/DEPS_OK` or `skip/DEPS_PRESENT`; browser `ok/BROWSER_OK` or
+   `skip/BROWSER_PRESENT`; production answers-ready `need-user/ANSWERS_NONE`
+   (guide step 8 on a fresh account); then write fixture answers to the
+   account state root; configure `ok/CONFIGURE_OK` or `ok/CONFIGURE_PRESENT`;
+   then the account's answers.json must be gone (configure's receipt deletes
+   the unchanged file; worker token ANSWERS_LEFT, exit 118).
+6. Fresh doctor baseline; doctor `fail/DOCTOR_FAIL`, with exactly one appended
+   report whose only failed check is claude-oauth. Create and check the actual
+   unredirected `<account profile>/Desktop`; shortcut `ok/SHORTCUT_CREATED` or
+   `skip/SHORTCUT_PRESENT`, with the catalog filename and System32 wsl.exe target.
+7. Run the stored shortcut command as the account. Require exit 20 within five
+   minutes, the release's exact Hebrew doctor-gate message, and no HTTP answer
+   on ports 4310..4319 in that user's session. Then install the fixed stand-in
+   credentials, require the real CLI's loggedIn/Max result, run start/wait
+   login-wait for `ok/CLAUDE_READY`, and rerun doctor for
+   `ok/DOCTOR_OK` and one fresh report with OAuth/Max passing and no failures.
+8. Launch the stored shortcut as the account, preserving its PID and creation
+   time. Require a live launcher and two HTTP 200 responses with the board's
+   Hebrew/RTL root, font and Next.js markers. First allow five minutes for
+   Invoke-WebRequest in the account's session, with no redirects and the same
+   markers twice. Emit `@@ci a2-fetch-user=1` on success (0 on failure, which
+   fails the job). Only after that confirmation, probe from the runner for
+   30 seconds and require a second matching response. Emit the independent
+   `@@ci a2-fetch-runner=0|1` result and the verified user-session port. Runner
+   reachability is diagnostic; user-session reachability is required. A launcher
+   that exits before stopping the board fails the run. Release-catalog launcher
+   and browser text is matched privately and exposed only as fixed numeric
+   flags and opened/url/none. Stop evidence records taskkill's numeric exit and
+   whether the account's board ports still answer within 30 seconds. The optional preview
+   fixture is skipped (`@@ci a2-preview=skipped`) to reserve the 60-minute budget.
+9. Stop the board and clean up. Only registrations absent before this job's own
+   install/import attempt may be terminated, including partial registrations.
+   Never unregister anything. The runner registration remains the runner's;
+   the disposable account may remain. Final cleanup codes are numeric evidence.
+   Missing completion evidence, forced controller shutdown, or a nonzero
+   cleanup code fails the job even if installation succeeded.
+
+All product phase bounds remain Job A's bounds, capped by the aggregate budget.
+The controller accepts work for at most 52 minutes. User launches run in bounded
+in-process runspaces, so a blocked Start-Process can be cancelled without losing
+its credential. Worker PID cancellation prevents a late launch from doing work.
+PID-file cancellation validates the account SID, powershell.exe image and
+creation time before killing; skipped targets are recorded privately.
+Node has a 54-minute controller watchdog, a five-second taskkill bound and
+a further five seconds to confirm direct-kill fallback termination;
+normal close reserves up to 90 seconds for credential-owned cleanup (user cleanup
+45 seconds plus cancellation overhead, runner terminate 30 seconds). Controller
+shutdown does not wait on abandoned runspace threads. Workflow setup shares the
+remaining six minutes. Exhausting any bound is a failure, not a skipped phase.
+
+Public driver output is only fixed `@@ci` words/codes and integers, plus the
+fixed Linux-name token `board`. Strictly parsed unexpected phase pairs are
+reported as `result=unexpected/<status>/<CODE>` before failure; worker failures
+use numeric exits (101-118 for fixed worker tokens, 124 for timeout/cancel,
+125 for an unclassified failure). Raw product `@@board` lines, host lists,
+usernames, paths and Hebrew text are never forwarded. A2 disables raw-tail
+diagnostics instead of extending Job A's runner-home redactor to another home. No raw log,
+artifact or second-account summary is published. Test coverage exercises the
+injected orchestration/controller, generated PowerShell boundaries, workflow
+pins and archive privacy scanner; actual secondary logon, ACL inheritance,
+import and cross-session forwarding still require a real public Windows run.
+
+
+#### A2 unexpected-failure evidence
+
+Immediately after a parsed product `fail/<CODE>` that is not accepted for that
+call (including `fail/ENTRY_STATE`), A2 requests `a2-evidence` before cleanup.
+The expected first `fail/DOCTOR_FAIL` does not trigger it. Successful calls,
+need-user results, action failures and malformed protocol output do not trigger
+it. The original result remains red even if evidence succeeds, fails or times
+out. At most one pair of evidence runs is allowed per installation, guarded by
+both the driver and controller. Each process is capped at 120 seconds within
+the existing aggregate budget; cancellation and cleanup retain their existing
+bounds. A failed user probe still permits the runner comparison.
+
+The fixed ASCII `evidence.ps1` is installed before the controller starts. Fixed
+`evidence-<phase>` requests launch the usual worker through the controller's
+`Start-Process -Credential -LoadUserProfile`, preserving profile resolution and
+product environment rules. `runner-evidence-<phase>` launches the same script
+under the runner token with `-Runner`. Before the controller starts, Node checks
+that GITHUB_WORKSPACE's HEAD equals GITHUB_SHA and stages committed library,
+message catalog, endpoint and root-certificate blobs from that commit into
+`runner-evidence/CampaignBoard` beneath the controller directory. The controller's
+ACL grants only the runner, Administrators and SYSTEM write access before any
+worker request. A generated current.json and hashed manifest describe this
+minimal snapshot; zipSha256 is a syntax-only zero placeholder, since no archive
+is consumed. The runner pins library selection to GITHUB_SHA and uses this
+protected state, retaining its own profile, TEMP and certificate stores. It never
+loads the second account's code or state. This is an isolated administrator
+baseline, not a reproduction of the user's existing state or parent ACL.
+The user probe continues to load its own CURRENT release and installed state.
+
+Both probes dot-source native.ps1, entry.ps1, phases.ps1 and network.ps1 in
+board.ps1 order. Separate try/catch steps expose state-root resolution and pointer
+read/validation. No supplemental entry lock is opened: network completes before
+the lock preamble, and other phases must not mutate the real phases folder.
+Token facts use GroupSid and DenyOnlySid claims (WindowsIdentity.Groups omits
+deny-only groups on .NET Framework). `admin` includes filtered administrators;
+`elevated` is enabled Administrators membership via WindowsPrincipal.IsInRole.
+Together these distinguish standard users, filtered admins and elevated admins;
+`elevated` is not a general TokenElevation query for arbitrary non-admin tokens.
+The owner of a fresh temporary file directly in the state root is classified
+relative to the executing identity as user, admins or other. Facts require no
+Add-Type and print before compilation. Independent `AddTypeTrivial`,
+`AddTypeNetworkProbe` and `AddTypeNative` steps then compile a trivial C# type
+and call the product Initialize-NetworkProbe and Initialize-NativeJob functions.
+These run for every failed phase, under both user and runner identities, before
+phase-specific mutation checks. Each call has its own catch and a child-scope
+Add-Type wrapper calling the qualified cmdlet with the original source/defaults,
+`-ErrorVariable` and suppressed error output. One failed compilation does not
+prevent the others. The wrapper is discarded after each call; no product source
+or installed function is changed.
+
+Each compilation also emits compiler numbers and TEMP facts. CodeDOM ErrorNumber
+fields and compiler diagnostic numbers extracted locally from error text are
+allowlisted by `^CS[0-9]{4}$`, deduplicated, capped at five, and joined with commas;
+`none` means no allowed number was captured, not compilation success. TEMP facts
+report whether a unique file could be created and written in GetTempPath, whether
+that resolved path is ASCII, and whether it is under the executing account's
+profile. Scratch files are deleted in finally. The runner keeps its own compiler
+TEMP, even while LOCALAPPDATA is redirected to the protected evidence snapshot.
+Paths, source and compiler messages are never printed.
+
+The user probe additionally runs `AddTypeTrivialShortTemp`,
+`AddTypeTrivialAsciiTemp` and `AddTypeViaProductHelper`, each with a distinct
+trivial type name. The first uses the existing TEMP folder's FSO ShortPath only
+when ASCII and present. The second creates a fresh ASCII folder under the
+probe's writable `shared` scratch area. Each restores TEMP/TMP in finally;
+only its own scratch files and empty directory are removed, without recursion.
+The third calls the product Invoke-BoardAddType with the original user TEMP.
+Each emits `ok`, `short-ascii` and `short-exists` as 0 or 1 alongside the compiler
+facts. Short-path facts describe the original TEMP alias for all three variants.
+Missing prerequisites report ok=0. The runner does not run these variants or
+access the user's writable compiler scratch. None of the probes changes the
+product's installed files or its subsequent environment.
+
+For network the probe checks Get-PhaseReleaseData, Get-NetworkHosts,
+Initialize-NetworkProbe, Get-NetworkObservation and Get-NetworkDecision. Separate
+`GetEntryOptionalField` and `GetBoardMessage` steps reproduce Complete-Board's
+Hosts extraction and message formatting for the resulting code; a separate
+`GetBoardErrorMessage` checks ENTRY_STATE formatting. Returned messages are
+suppressed. It then
+creates a unique `a2-evidence-test-<guid>` scratch directory under the state root
+and tests create, Set-NetworkPrivateFile, WriteAllBytes, Move, replacement-file
+creation/ACL/write, destination ACL and Replace individually. ACL failure does
+not hide later independent filesystem results. It also calls the actual
+Write-NetworkPrivateBytes twice to exercise its Move and Replace branches.
+One additional `WriteNetworkPrivateBytesStateRoot` probe writes a unique
+`.a2-evidence-TEST-<guid>.bin` directly in the state root and deletes it in finally.
+Save-NetworkRecord receives the observed data only after a successful decision;
+existing network.json/filter.pem are copied into scratch, and a child-scope
+Get-EntryRoot redirects that call exclusively to the scratch records directory.
+Missing observation or unsuccessful decision emits a fixed
+`SaveNetworkRecordSkippedObservation` or `SaveNetworkRecordSkippedDecision`
+step. Other failed phases receive the shared state/release/token checks and
+`SkippedMutating ok=1`, indicating an intentional omission of installation mutations.
+Scratch deletion is attempted in finally; timeouts may leave private scratch
+files on the disposable runner. Installed network.json/filter.pem are untouched.
+
+Only these public evidence forms are permitted (runner adds ` runner=1`):
+
+```text
+@@ci a2-evidence step=<phase> fn=<fixed-name> ok=<0|1> type=<type-or-none> hresult=<int> line=<int> file=<native|entry|phases|network|board|evidence|other>[ fqid=<id>][ runner=1]
+@@ci a2-evidence admin=<0|1> elevated=<0|1> default-owner=<user|admins|other>[ runner=1]
+@@ci a2-compiler step=<phase> fn=<AddTypeTrivial|AddTypeNetworkProbe|AddTypeNative> cs=<none|CSdddd[,CSdddd...]> temp-writable=<0|1> temp-ascii=<0|1> temp-under-profile=<0|1>[ runner=1]
+@@ci a2-compiler step=<phase> fn=<AddTypeTrivialShortTemp|AddTypeTrivialAsciiTemp|AddTypeViaProductHelper> cs=<none|CSdddd[,CSdddd...]> temp-writable=<0|1> temp-ascii=<0|1> temp-under-profile=<0|1> ok=<0|1> short-ascii=<0|1> short-exists=<0|1>
+@@ci a2-evidence truncated=1
+```
+
+Exception type is the innermost .NET full name, allowed only by
+`^[A-Za-z0-9_.]{1,120}$`, otherwise `none`. FullyQualifiedErrorId is included
+only if it matches `^[A-Za-z0-9_.,]{1,120}$`. HRESULT is a signed Int32; line is
+the ErrorRecord's nonnegative script line number. `file` maps InvocationInfo.ScriptName
+by fixed basename only (native.ps1, entry.ps1, phases.ps1, network.ps1, board.ps1,
+evidence.ps1), with `other` for unknown or absent names. For product
+`throw '<CODE>'`, fqid equals that thrown code; arbitrary exception messages
+are never copied. No message, stack trace,
+source text, path, host list or username is emitted. Missing prerequisites and
+failure-dependent skips use `ok=0 type=none hresult=0 line=0 file=other`; they are not successful
+probes. Token facts are omitted if unavailable and TokenFacts records the error.
+Node independently validates whole lines, fixed function names, phase and runner
+identity before reconstructing output. Each run accepts at most 60 capture lines
+(including token and compiler facts), discards additional accepted lines and emits exactly one
+`@@ci a2-evidence truncated=1` marker when that cap is exceeded. Invalid lines do
+not consume this budget. EvidenceProcess reports bounded process
+completion, not success of every probe. Raw captures remain private.

@@ -2,6 +2,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { landingBuildFailureMessage } from "@/orchestrator/runStage5LpBuild";
+import * as stageBuild from "@/orchestrator/runStage5LpBuild";
+import * as landingBuild from "@/orchestrator/landingBuild";
+
+it("preserves the stage build exports through the shared build module", () => {
+  expect(stageBuild.resolveNextCli).toBe(landingBuild.resolveNextCli);
+  expect(stageBuild.landingBuildFailureMessage).toBe(landingBuild.landingBuildFailureMessage);
+  expect(stageBuild.runLandingBuild).toBe(landingBuild.runLandingBuild);
+});
 
 describe("landingBuildFailureMessage", () => {
   const output = [

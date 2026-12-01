@@ -121,9 +121,110 @@ for (const shell of powershells.length ? powershells : ["unavailable"])
   describe.skipIf(!powershells.length || process.platform !== "win32")(`Windows network (${shell})`, { timeout: 120000 }, () => {
   it("compiles the native TLS helper on the selected PowerShell", async () => {
     const dir = await directory();
-    const r = await run(shell, ["-NoProfile", "-NonInteractive", "-Command", ". $env:NETWORK_LIBRARY; Initialize-NetworkProbe; [CampaignBoardNetworkProbe]::Fingerprint([byte[]](1,2,3))"], dir,
+    const r = await run(shell, ["-NoProfile", "-NonInteractive", "-Command", ". (Join-Path (Split-Path $env:NETWORK_LIBRARY) 'native.ps1'); . $env:NETWORK_LIBRARY; Initialize-NetworkProbe; [CampaignBoardNetworkProbe]::Fingerprint([byte[]](1,2,3))"], dir,
       { ...process.env, NETWORK_LIBRARY: path.join(root, "install/windows/lib/network.ps1") });
     expect(r.stderr).toBe(""); expect(r.code).toBe(0); expect(r.stdout.trim()).toBe(hash(Buffer.from([1, 2, 3])));
+  });
+  it.each([false, true])("protects a new file and an existing user-owned file (existing: %s)", async existing => {
+    const dir = await directory(), target = path.join(dir, "private file's.bin");
+    const script = `
+$ErrorActionPreference = 'Stop'
+. $env:NETWORK_LIBRARY
+$target = $env:TARGET
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+Write-NetworkPrivateBytes $target ([byte[]]@(1))
+if ($env:EXISTING -eq '1') {
+    # Deliberately loosen the DACL, then exercise the real Replace path.
+    $acl = Get-Acl -LiteralPath $target
+    $everyone = New-Object Security.Principal.SecurityIdentifier 'S-1-1-0'
+    $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule $everyone, 'Read', 'Allow'))
+    if ($PSVersionTable.PSEdition -eq 'Core') { [IO.FileSystemAclExtensions]::SetAccessControl((Get-Item -LiteralPath $target), $acl) }
+    else { (Get-Item -LiteralPath $target).SetAccessControl($acl) }
+    Write-NetworkPrivateBytes $target ([byte[]]@(2, 3))
+    Set-NetworkPrivateFile $target
+}
+$acl = Get-Acl -LiteralPath $target
+$rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+if (!$acl.GetOwner([Security.Principal.SecurityIdentifier]).Equals($sid)) { throw 'OWNER' }
+if (!$acl.AreAccessRulesProtected -or $rules.Count -ne 1 -or $rules[0].IsInherited -or
+    !$rules[0].IdentityReference.Equals($sid) -or $rules[0].AccessControlType -ne 'Allow' -or
+    $rules[0].FileSystemRights -ne 'FullControl') { throw 'DACL' }
+`;
+    const r = await run(shell, ["-NoProfile", "-NonInteractive", "-Command", script], dir,
+      { ...process.env, TARGET: target, EXISTING: existing ? "1" : "0", NETWORK_LIBRARY: path.join(root, "install/windows/lib/network.ps1") });
+    expect(r.stderr).toBe(""); expect(r.code, r.stdout).toBe(0);
+    expect(await fs.readFile(target)).toEqual(Buffer.from(existing ? [2, 3] : [1]));
+    expect((await fs.readdir(dir)).filter(name => name.endsWith(".tmp"))).toEqual([]);
+  });
+  it("refuses an existing file owned by another SID without changing its ACL or bytes", async context => {
+    const dir = await directory(), target = path.join(dir, "foreign.bin");
+    const script = `
+$ErrorActionPreference = 'Stop'
+. $env:NETWORK_LIBRARY
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$principal = New-Object Security.Principal.WindowsPrincipal $identity
+# Creating a real foreign-owner fixture needs elevation; A2 covers the standard owner.
+if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 77 }
+[IO.File]::WriteAllBytes($env:TARGET, [byte[]]@(7))
+$acl = New-Object Security.AccessControl.FileSecurity
+$acl.SetOwner((New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-544'))
+if ($PSVersionTable.PSEdition -eq 'Core') { [IO.FileSystemAclExtensions]::SetAccessControl((Get-Item -LiteralPath $env:TARGET), $acl) }
+else { (Get-Item -LiteralPath $env:TARGET).SetAccessControl($acl) }
+$before = (Get-Acl -LiteralPath $env:TARGET).Sddl
+foreach ($replace in @($false, $true)) {
+    $refused = $false
+    try {
+        if ($replace) { Write-NetworkPrivateBytes $env:TARGET ([byte[]]@(9)) }
+        else { Set-NetworkPrivateFile $env:TARGET }
+    } catch { if ($_.Exception.Message -cne 'ENTRY_STATE') { throw }; $refused = $true }
+    if (!$refused -or (Get-Acl -LiteralPath $env:TARGET).Sddl -cne $before) { throw 'NOT_REFUSED' }
+}
+exit 0
+`;
+    const r = await run(shell, ["-NoProfile", "-NonInteractive", "-Command", script], dir,
+      { ...process.env, TARGET: target, NETWORK_LIBRARY: path.join(root, "install/windows/lib/network.ps1") });
+    if (r.code === 77) { context.skip(); return; }
+    expect(r.stderr).toBe(""); expect(r.code, r.stdout).toBe(0);
+    expect(await fs.readFile(target)).toEqual(Buffer.from([7]));
+    expect(await fs.readdir(dir)).toEqual(["foreign.bin"]);
+  });
+  it("refuses file reparse points even for new-file protection without changing the target", async context => {
+    const dir = await directory();
+    const script = `
+$ErrorActionPreference = 'Stop'
+. $env:NETWORK_LIBRARY
+$target = Join-Path $env:FIXTURE 'target'
+$link = Join-Path $env:FIXTURE 'link'
+[IO.File]::WriteAllBytes($target, [byte[]]@(7))
+try { $null = New-Item -ItemType SymbolicLink -Path $link -Target $target }
+catch {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object Security.Principal.WindowsPrincipal $identity
+    if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 77 }
+    throw
+}
+try {
+    if (!((Get-Item -LiteralPath $link -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'FIXTURE' }
+    $before = (Get-Acl -LiteralPath $target).Sddl
+    foreach ($fresh in @($false, $true)) {
+        $refused = $false
+        try { Set-NetworkPrivateFile $link -NewFile:$fresh }
+        catch { if ($_.Exception.Message -cne 'ENTRY_STATE') { throw }; $refused = $true }
+        if (!$refused -or (Get-Acl -LiteralPath $target).Sddl -cne $before) { throw 'NOT_REFUSED' }
+    }
+    $refused = $false
+    try { Write-NetworkPrivateBytes $link ([byte[]]@(9)) }
+    catch { if ($_.Exception.Message -cne 'ENTRY_STATE') { throw }; $refused = $true }
+    if (!$refused -or (Get-Acl -LiteralPath $target).Sddl -cne $before) { throw 'NOT_REFUSED' }
+} finally { [IO.File]::Delete($link) }
+exit 0
+`;
+    const r = await run(shell, ["-NoProfile", "-NonInteractive", "-Command", script], dir,
+      { ...process.env, FIXTURE: dir, NETWORK_LIBRARY: path.join(root, "install/windows/lib/network.ps1") });
+    if (r.code === 77) { context.skip(); return; }
+    expect(r.stderr).toBe(""); expect(r.code, r.stdout).toBe(0);
+    expect(await fs.readFile(path.join(dir, "target"))).toEqual(Buffer.from([7]));
+    expect(await fs.readdir(dir)).toEqual(["target"]);
   });
   it("records a clean Mozilla chain atomically and skips CA without WSL", async () => {
     const f = await windowsFixture(true, shell); result(await f.invoke("network"), "network", "ok", "NET_CLEAN", 0);
@@ -187,10 +288,12 @@ for (const shell of powershells.length ? powershells : ["unavailable"])
   });
   it("protects private files even when the OS environment variable is spoofed", async () => {
     const dir = await directory(), target = path.join(dir, "private file's.tmp");
-    await fs.writeFile(target, "unchanged");
+    await fs.writeFile(target, "");
     const script = `
 $ErrorActionPreference = 'Stop'
 . $env:NETWORK_LIBRARY
+Set-NetworkPrivateFile $env:TARGET -NewFile
+[IO.File]::WriteAllText($env:TARGET, 'unchanged')
 Set-NetworkPrivateFile $env:TARGET
 $acl = Get-Acl -LiteralPath $env:TARGET
 if (!$acl.AreAccessRulesProtected -or @($acl.Access | Where-Object IsInherited).Count) { exit 1 }
@@ -211,6 +314,7 @@ if (!$acl.AreAccessRulesProtected -or @($acl.Access | Where-Object IsInherited).
     const dir = await directory();
     const script = `
 $ErrorActionPreference = 'Stop'
+. (Join-Path (Split-Path $env:NETWORK_LIBRARY) 'native.ps1')
 . $env:NETWORK_LIBRARY
 Initialize-NetworkProbe
 foreach ($name in @('issuer-cross', 'issuer-cross-no-key', 'copied-ski-root')) {
@@ -264,10 +368,10 @@ foreach ($name in @('native', 'entry', 'phases', 'network')) { . (Join-Path $env
 $originalPrivate = (Get-Command Set-NetworkPrivateFile).ScriptBlock
 $script:protectedPaths = @()
 function Set-NetworkPrivateFile {
-    param([string]$Path)
+    param([string]$Path, [switch]$NewFile)
     if ($Path.EndsWith('.tmp') -and (Get-Item -LiteralPath $Path -Force).Length -ne 0) { throw 'data before privacy' }
     $script:protectedPaths += $Path
-    & $originalPrivate $Path
+    & $originalPrivate $Path -NewFile:$NewFile
 }
 for ($round = 0; $round -lt 2; $round++) {
     $script:protectedPaths = @()
@@ -458,7 +562,7 @@ it("keeps observation hooks gated, scripts ASCII and shell HOME unread", async (
 it("keeps Add-Type within the check helper's PowerShell 5.1 framework types", async () => {
   const network = await fs.readFile("install/windows/lib/network.ps1", "utf8");
   const check = await fs.readFile("install/check/check-windows.template.ps1", "utf8");
-  const source = network.match(/Add-Type -TypeDefinition @'\r?\n([\s\S]*?)\r?\n'@/)![1];
+  const source = network.match(/Invoke-BoardAddType -TypeDefinition @'\r?\n([\s\S]*?)\r?\n'@/)![1];
   const baseline = check.slice(check.indexOf("public sealed class BoardTlsProbe"), check.indexOf("function Complete-Network"));
   expect(source).not.toMatch(/\bHashSet\b|\bLinq\b/);
   expect(network).not.toMatch(/-ReferencedAssemblies/i);

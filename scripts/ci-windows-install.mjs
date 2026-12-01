@@ -11,24 +11,32 @@ const PS_ARGS = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command'];
 const CURRENT = "$current = Get-Content -LiteralPath (Join-Path $env:LOCALAPPDATA 'CampaignBoard/current.json') -Raw -Encoding UTF8 | ConvertFrom-Json; ";
 const RELEASE = "(Join-Path (Join-Path $env:LOCALAPPDATA 'CampaignBoard/releases') $current.commit)";
 export const BOARD_MARKER = '<html lang="he" dir="rtl">'; // app/layout.tsx root layout.
+export const PREVIEW_MARKER = '\u05e1\u05d1\u05d9\u05d1\u05ea \u05d3\u05e4\u05d9 \u05d4\u05e0\u05d7\u05d9\u05ea\u05d4 \u05de\u05d5\u05db\u05e0\u05d4';
 export const WSL_CONF = '# Job A preserves this comment byte-for-byte\n[automount]\nenabled=true\n';
 export const ANSWERS = { name: 'Example Paper Kites', fact: 'A fictional shop making paper kites for workshops.' };
-// PROTOCOL phase bounds plus two minutes. Provision includes script install/readback
-// (5 + 5), packages (30), user (5), wslconf (5). No aggregate phase bound is
-// documented for linux-name or shortcut; use a conservative 40 and 15 minutes.
-export const PHASE_MINUTES = Object.freeze({ 'linux-name': 42, provision: 52, network: 4, ca: 7,
-  clone: 17, node: 17, python: 17, 'claude-install': 22, 'claude-status': 4,
-  deps: 32, browser: 32, configure: 34, doctor: 7, shortcut: 17 });
+// Retained foreground bounds, including the existing two-minute margin.
+export const PHASE_MINUTES = Object.freeze({ 'linux-name': 42, network: 4,
+  'claude-status': 4, shortcut: 17 });
+// Production worker ceilings include setup, cleanup and publication. Tests tie
+// these values to Get-WorkerPhaseTimeout and the protocol table.
+export const WORKER_TIMEOUT_MS = Object.freeze({ ca: 1215000, provision: 9300000,
+  'net-probe': 5300000, clone: 5880000, node: 5040000, python: 5040000,
+  'claude-install': 5340000, deps: 5940000, browser: 5940000, configure: 6060000,
+  doctor: 4440000, 'login-wait': 900000 });
+const WORKER_CALL_MS = 600000; // Buyer's maximum tool timeout, including startup.
+const WORKER_POLL_MS = 1000;
 const EXPECTED = {
   bootstrap: ['ok/BOOT_OK'], 'enable-wsl': ['ok/WSL_ENABLED', 'skip/WSL_PRESENT', 'running/UAC_STARTED'],
   'wait-enable-wsl': ['ok/WSL_ENABLED', 'running/WSL_INSTALLING', 'running/UAC_WAITING'],
   distro: ['ok/DISTRO_OK', 'need-user/DISTRO_FIRST_RUN'], source: ['ok/SOURCE_SAVED'],
   'linux-name': ['ok/LINUX_NAME_SAVED'], provision: ['ok/WSLCONF_UPDATED', 'skip/WSLCONF_PRESENT'],
-  network: ['ok/NET_CLEAN'], ca: ['skip/NET_CLEAN'], 'net-probe': ['ok/NET_OK'], clone: ['ok/CLONE_OK', 'skip/CLONE_PRESENT'],
+  network: ['ok/NET_CLEAN', 'ok/NET_INSPECTED'], ca: ['ok/CA_IMPORTED', 'skip/CA_PRESENT'], 'net-probe': ['ok/NET_OK'], clone: ['ok/CLONE_OK', 'skip/CLONE_PRESENT'],
   node: ['ok/NODE_OK', 'skip/NODE_PRESENT'], python: ['ok/PYTHON_OK', 'skip/PYTHON_PRESENT'],
   'claude-install': ['ok/CLAUDE_INSTALLED', 'skip/CLAUDE_PRESENT'], 'claude-status': ['need-user/CLAUDE_LOGIN'],
   deps: ['ok/DEPS_OK', 'skip/DEPS_PRESENT'], browser: ['ok/BROWSER_OK', 'skip/BROWSER_PRESENT'],
   configure: ['ok/CONFIGURE_OK', 'ok/CONFIGURE_PRESENT'],
+  'answers-ready': ['need-user/ANSWERS_NONE'],
+  'login-wait': ['ok/CLAUDE_READY'],
   // PROTOCOL Linux core uses the shared doctor contract: DOCTOR_OK or DOCTOR_FAIL,
   // never need-user. scripts/doctor.mjs fails claude-oauth without login. Accept
   // only DOCTOR_FAIL here, then require its report to contain only that failure.
@@ -50,7 +58,7 @@ export function refusal(platform, env) {
   return '';
 }
 export function productCommand(kind, step, args = []) {
-  ensure(['bootstrap', 'board', 'phase'].includes(kind) && Object.hasOwn(EXPECTED, step), 'CI_COMMAND_INVALID');
+  ensure(['bootstrap', 'board', 'phase'].includes(kind) && (Object.hasOwn(EXPECTED, step) || (kind === 'board' && ['start', 'wait'].includes(step) && args.length === 1 && Object.hasOwn(WORKER_TIMEOUT_MS, args[0]))), 'CI_COMMAND_INVALID');
   for (const arg of args) ensure(full(/^[A-Za-z0-9_./-]+$/, arg) && !arg.includes('..'), 'CI_ARGUMENT_INVALID');
   const prefix = '$ProgressPreference="SilentlyContinue"; $ErrorActionPreference="Stop"; ';
   const command = prefix + (kind === 'bootstrap'
@@ -82,20 +90,22 @@ export function assertProductEnvironment(env, kind) {
     }
   }
 }
-export function parseProtocol(result, step) {
+export function parseProtocol(result, step, operation = '') {
   ensure(!result.timedOut, 'CI_STEP_TIMEOUT');
   ensure(!result.truncated, 'PROTOCOL_ERROR');
   const lines = result.stdout.split(/\r?\n/).filter(line => line.trim() !== '');
   const boards = lines.filter(line => line.includes('@@board'));
   ensure(boards.length === 1 && boards[0] === lines.at(-1), 'PROTOCOL_ERROR');
   const line = boards[0];
-  const match = /^@@board step=([a-z0-9][a-z0-9-]{0,39}) status=(ok|skip|need-user|fail|running) code=([A-Z][A-Z0-9_]{0,39})(?: attempt=([a-f0-9]{32}))?(?: hosts=([a-z0-9.-]+(?:,[a-z0-9.-]+)*))?$/.exec(line);
+  const match = /^@@board step=([a-z0-9][a-z0-9-]{0,39}) status=(ok|skip|need-user|fail|running|start) code=([A-Z][A-Z0-9_]{0,39})(?: attempt=([a-f0-9]{32}))?(?: hosts=([a-z0-9.-]+(?:,[a-z0-9.-]+)*))?$/.exec(line);
   ensure(match && match[1] === step, 'PROTOCOL_ERROR');
   const [, , status, code, attempt, hosts] = match;
-  ensure(!attempt || ['enable-wsl', 'wait-enable-wsl'].includes(step), 'PROTOCOL_ERROR');
+  const worker = ['start', 'wait'].includes(operation) && Object.hasOwn(WORKER_TIMEOUT_MS, step);
+  ensure(status !== 'start' || (worker && operation === 'start' && code === 'WORKER_STARTED'), 'PROTOCOL_ERROR');
+  ensure(!attempt || worker || ['enable-wsl', 'wait-enable-wsl'].includes(step), 'PROTOCOL_ERROR');
   ensure(!hosts || (['network', 'net-probe'].includes(step) && status === 'need-user' && code === 'NET_BLOCKED'), 'PROTOCOL_ERROR');
-  ensure(status !== 'running' || ['enable-wsl', 'wait-enable-wsl'].includes(step), 'PROTOCOL_ERROR');
-  ensure(({ ok: 0, skip: 0, 'need-user': 10, fail: 20, running: 30 })[status] === result.exitCode, 'PROTOCOL_ERROR');
+  ensure(status !== 'running' || (worker && code === 'WORKER_RUNNING') || ['enable-wsl', 'wait-enable-wsl'].includes(step), 'PROTOCOL_ERROR');
+  ensure(({ start: 0, ok: 0, skip: 0, 'need-user': 10, fail: 20, running: 30 })[status] === result.exitCode, 'PROTOCOL_ERROR');
   return { line, status, code, pair: `${status}/${code}` };
 }
 export function stageBootstrap(template, { url, sha256, commit }) {
@@ -151,6 +161,121 @@ export function doctorWithoutLogin(report) {
   const failed = report.checks.filter(check => check.status === 'fail');
   return failed.length === 1 && failed[0].id === 'claude-oauth';
 }
+export function doctorAllPass(report) {
+  const checks = report?.checks;
+  return Array.isArray(checks) && checks.length > 0
+    && checks.every(check => full(/^[a-z0-9-]{1,40}$/, check.id) && ['pass', 'warn'].includes(check.status))
+    && ['claude-oauth', 'claude-max-subscription'].every(id => checks.some(check => check.id === id && check.status === 'pass'));
+}
+export const STAND_IN_CREDENTIALS = JSON.stringify({ claudeAiOauth: {
+  accessToken: 'ci-stand-in-not-a-token', refreshToken: 'ci-stand-in-not-a-token', expiresAt: 4102444800000,
+  scopes: ['user:inference', 'user:profile'], subscriptionType: 'max', rateLimitTier: 'default_claude_max_20x',
+} });
+export function standInLoginCommand(name) {
+  ensure(full(/^[a-z_][a-z0-9_-]{0,31}$/, name), 'CI_LINUX_NAME_INVALID');
+  // The saved environment is the same file cb_tools_linux_env sources. Nothing
+  // inherited from Windows chooses the account, config directory or executable.
+  const script = `set -euo pipefail
+umask 077
+account=$(/usr/bin/id -un)
+home=$(/usr/bin/getent passwd "$account" | /usr/bin/cut -d: -f6)
+[ -n "$home" ] && [ -f "$home/.campaign-board/env" ] && [ ! -L "$home/.campaign-board/env" ] || exit 1
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+source "$home/.campaign-board/env"
+export HOME="$home"
+config=\${CLAUDE_CONFIG_DIR:-$HOME/.claude}
+case "$config" in /*) ;; *) exit 1;; esac
+[ ! -L "$config" ]
+/usr/bin/mkdir -p -- "$config"
+/bin/chmod 700 -- "$config"
+set -C
+printf '%s\\n' '${STAND_IN_CREDENTIALS}' > "$config/.credentials.json"
+/bin/chmod 600 -- "$config/.credentials.json"
+case "\${CAMPAIGN_COUNCIL_CLAUDE_BIN-}" in /*) ;; *) exit 1;; esac
+export DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+"$CAMPAIGN_COUNCIL_CLAUDE_BIN" auth status --json | /usr/bin/python3 -I -c 'import json,sys; r=json.load(sys.stdin); sys.exit(0 if r.get("loggedIn") is True and r.get("subscriptionType")=="max" else 1)'
+`;
+  return ['-d', 'Ubuntu-24.04', '-u', name, '--exec', '/usr/bin/env', '-i', '/usr/bin/bash', '--norc', '-c', script];
+}
+
+// TEST-only fixed module, run solely by this hosted-runner driver. No product
+// hook, profile edit or acceptance-file write enables it for buyer launches.
+export const PREVIEW_FIXTURE_SCRIPT = String.raw`
+const root = process.cwd();
+const controller = new AbortController();
+let stopPreview = () => {};
+let shutdownTrackedChildren = async () => {};
+let closing = false;
+const stop = async (code) => {
+  if (closing) return;
+  closing = true;
+  clearTimeout(lifetime);
+  controller.abort();
+  stopPreview();
+  await shutdownTrackedChildren();
+  process.exit(code);
+};
+const lifetime = setTimeout(() => { void stop(1); }, 10 * 60_000);
+try {
+  const { pathToFileURL } = await import("node:url");
+  const fs = await import("node:fs/promises");
+  const path = await import("node:path");
+  const { importTypeScriptModule, loadRelevantEnvironment } = await import(pathToFileURL(root + "/scripts/doctor.mjs"));
+  const { loadClientProfile } = await importTypeScriptModule(root, "config/clientProfile");
+  const profile = await loadClientProfile({ env: await loadRelevantEnvironment(root), cwd: root });
+  const workspace = profile.landing?.workspacePath;
+  if (!workspace || !path.isAbsolute(workspace)) throw new Error("CI_PREVIEW_WORKSPACE");
+  const log = path.join(process.env.HOME, ".campaign-board/logs/preview-fixture.log");
+  await fs.mkdir(path.dirname(log), { recursive: true, mode: 0o700 });
+  await fs.writeFile(log, "", { flag: "wx", mode: 0o600 });
+  ({ shutdownTrackedChildren } = await importTypeScriptModule(root, "orchestrator/childProcessRegistry"));
+  // Register after the registry: its shared shutdown promise exits first
+  // (143 for SIGTERM, 130 for SIGINT); our handler still stops the preview.
+  process.once("SIGTERM", () => { void stop(0); });
+  process.once("SIGINT", () => { void stop(0); });
+  process.stdout.write("@@fixture pid=" + process.pid + "\n");
+  const { runLandingBuild } = await importTypeScriptModule(root, "orchestrator/landingBuild");
+  const preview = await importTypeScriptModule(root, "orchestrator/previewServer");
+  ({ stopPreview } = preview);
+  process.stdout.write("@@fixture port=" + preview.PREVIEW_PORT + "\n");
+  await fs.appendFile(log, await runLandingBuild(workspace, workspace, controller.signal, log));
+  process.stdout.write("@@fixture built\n");
+  await preview.startPreviewServer(log, workspace, workspace);
+  process.stdout.write("@@fixture started\n");
+  const response = await fetch("http://127.0.0.1:" + preview.PREVIEW_PORT + "/", { signal: AbortSignal.timeout(10000) });
+  await response.body?.cancel();
+  if (response.status !== 200) throw new Error("CI_PREVIEW_LINUX_HTTP");
+  process.stdout.write("@@fixture ready\n");
+} catch {
+  await stop(1);
+}
+`;
+
+export function previewFixtureCommand(name) {
+  ensure(full(/^[a-z_][a-z0-9_-]{0,31}$/, name), 'CI_LINUX_NAME_INVALID');
+  const script = `set -euo pipefail
+umask 077
+account=$(/usr/bin/id -un)
+[ "$(/usr/bin/id -u)" != 0 ] || exit 1
+home=$(/usr/bin/getent passwd "$account" | /usr/bin/cut -d: -f6)
+[ -n "$home" ] && [ -f "$home/.campaign-board/env" ] && [ ! -L "$home/.campaign-board/env" ] || exit 1
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+source "$home/.campaign-board/env"
+export HOME="$home"
+cb_board_root=$(/usr/bin/python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["boardRoot"])' "$home/.campaign-board/install-state.json")
+case "$cb_board_root" in /*) ;; *) exit 1;; esac
+source "$cb_board_root/install/lib/tools.sh"
+cb_tools="$home/.campaign-board/tools"
+cb_tools_node_path
+[ -x "$cb_node_dir/bin/node" ] || exit 1
+export NODE_OPTIONS= NODE_PATH=
+cd -- "$cb_board_root"
+PREVIEW_PORT=$("$cb_node_dir/bin/node" "$cb_board_root/install/lib/finish.mjs" preview "$cb_board_root/.env.local")
+export PREVIEW_PORT
+exec "$cb_node_dir/bin/node" --input-type=module -e '${PREVIEW_FIXTURE_SCRIPT}'
+`;
+  return ['-d', 'Ubuntu-24.04', '-u', name, '--exec', '/usr/bin/env', '-i', '/usr/bin/bash', '--norc', '-c', script];
+}
 export function redactTail(text, runnerHome) {
   // Hygiene only. Every check runs on the whole physical line (split on LF or
   // CRLF only), so a carriage return or Unicode line separator can never split
@@ -182,7 +307,7 @@ export function redactTail(text, runnerHome) {
   }).join('\n');
 }
 export function diagnosticFiles(step, result, last) {
-  if (step === 'launch-gate') return []; // Launcher stdout is always private.
+  if (['launch-gate', 'launch-board', 'stand-in-login', 'stop-board', 'preview-fixture'].includes(step)) return []; // Launcher and fixture output stay private.
   const captured = result ?? (last?.step === step ? last : undefined);
   return [captured?.stderrFile, captured?.stdoutFile].filter(Boolean);
 }
@@ -342,12 +467,14 @@ export function summaryRow({ step, expected, got, seconds }) {
   return `| ${cell(step)} | ${cell(expected)} | ${cell(got)} | ${Number(seconds).toFixed(2)} |\n`;
 }
 
-// Part 2 uses probeBoard with a stand-in login; part 1 does not call it.
+// Probe from the Windows driver, with all ports sharing one explicit budget.
 /** The request, clock and evidence sink are injectable; tests never fetch. */
-export async function probeBoard({ request, clock, log }) {
-  const deadline = clock.now() + 3 * MINUTE;
-  // Concurrent ports keep a silent server from multiplying the 3-minute bound.
+export async function probeBoard({ request, clock, log, deadlineMs, checkLauncher = async () => {} }) {
+  ensure(Number.isFinite(deadlineMs) && deadlineMs > 0, 'CI_HTTP_BUDGET');
+  const deadline = clock.now() + deadlineMs;
+  // Concurrent ports keep a silent server from multiplying the deadline.
   while (clock.now() < deadline) {
+    await checkLauncher();
     const responses = await Promise.all(Array.from({ length: 10 }, async (_, offset) => {
       const port = 4310 + offset;
       try {
@@ -359,6 +486,7 @@ export async function probeBoard({ request, clock, log }) {
       } catch { return { port, status: 0, board: false }; }
     }));
     await log(responses);
+    await checkLauncher();
     const found = responses.find(response => response.status === 200 && response.board);
     if (found) return found.port;
     await clock.sleep(Math.min(1000, Math.max(0, deadline - clock.now())));
@@ -367,31 +495,46 @@ export async function probeBoard({ request, clock, log }) {
 }
 
 /** Pure orchestration. All effects, including time, are injected. @param {any} options */
-export async function runInstallation({ platform, env, runner, actions, clock, emit, record, diagnose }) {
+export async function runInstallation({ platform, env, runner, actions, clock, emit, record, diagnose, mode = 'a' }) {
+  const a2 = mode === 'a2';
+  if (!['a', 'a2'].includes(mode)) { emit('@@ci a2-refused=1'); return 2; }
   const reason = refusal(platform, env);
-  if (reason) { emit(reason); return 2; }
+  if (reason) { emit(a2 ? '@@ci a2-refused=1' : reason); return 2; }
   let context;
-  try { context = validPins(env); } catch { emit('Job A requires a valid GITHUB_REPOSITORY and GITHUB_SHA.'); return 2; }
+  try { context = validPins(env); } catch { emit(a2 ? '@@ci a2-refused=1' : 'Job A requires a valid GITHUB_REPOSITORY and GITHUB_SHA.'); return 2; }
   let active = '', expected = '', started = 0, result, recorded = false;
   const begin = (step, expectation) => { active = step; expected = expectation; started = clock.now(); result = undefined; recorded = false; };
   const report = async got => {
     const seconds = (clock.now() - started) / 1000;
     await record({ step: active, expected, got, seconds }); recorded = true;
-    emit(`@@ci step=${active} got=${got} seconds=${seconds.toFixed(2)}`);
+    emit(a2 ? `@@ci step=${active} result=${got} seconds=${Math.ceil(seconds)}`
+      : `@@ci step=${active} got=${got} seconds=${seconds.toFixed(2)}`);
   };
   const effect = async (name, expectation = 'ok') => {
     begin(name, expectation);
     const value = await actions(name, context);
     await report('ok'); return value;
   };
-  const product = async (kind, step, args = [], timeoutMs, accepted = EXPECTED[step]) => {
-    begin(step, accepted.join(', '));
+  const product = async (kind, step, args = [], timeoutMs, accepted = EXPECTED[step], operation = '') => {
+    if (!operation) begin(step, accepted.join(', '));
     const extra = kind === 'bootstrap' ? { CAMPAIGN_BOARD_CURL_EXE: process.execPath, CAMPAIGN_BOARD_CURL_PREFIX: context.curlPrefix } : {};
-    const spec = { ...productCommand(kind, step, args), timeoutMs, env: productEnvironment(env, kind, extra) };
+    const spec = { ...productCommand(kind, operation || step, operation ? [step] : args), step, operation, timeoutMs, env: productEnvironment(env, kind, extra) };
     // Assert the actual environment handed to the runner, not just a template.
     assertProductEnvironment(spec.env, kind);
+    result = undefined;
     result = await runner(spec);
-    const parsed = parseProtocol(result, step);
+    const parsed = parseProtocol(result, step, operation);
+    if (operation && accepted.includes(parsed.pair) && (operation === 'start' || parsed.status === 'running')) return parsed;
+    // A2 exposes strictly parsed pairs, never arbitrary protocol extras.
+    if (a2) {
+      await report(accepted.includes(parsed.pair) ? parsed.pair : `unexpected/${parsed.pair}`);
+      if (parsed.status === 'fail' && !accepted.includes(parsed.pair)) {
+        // Evidence is diagnostic only and must finish before credential cleanup.
+        try { await actions('a2-evidence', { ...context, failedPhase: step }); } catch {}
+      }
+      ensure(accepted.includes(parsed.pair), 'CI_UNEXPECTED_RESULT');
+      return parsed;
+    }
     emit(parsed.line);
     await report(parsed.pair);
     if (parsed.code === 'RESTART_REQUIRED') emit('@@ci RESTART_REQUIRED: runner cannot restart; this is an installation finding.');
@@ -405,15 +548,53 @@ export async function runInstallation({ platform, env, runner, actions, clock, e
     ensure(accepted.includes(parsed.pair), 'CI_UNEXPECTED_RESULT');
     return parsed;
   };
-  const phase = (step, withName = true) => product('phase', step, withName ? [context.name] : [],
-    (step === 'net-probe' ? (context.hostCount ?? 13) * 20 / 60 + 0.5 + 2 : PHASE_MINUTES[step]) * MINUTE);
+  const phase = (step, withName = true, accepted = EXPECTED[step]) => product('phase', step, withName ? [context.name] : [],
+    PHASE_MINUTES[step] * MINUTE, accepted);
+  const worker = async (step, accepted = EXPECTED[step]) => {
+    begin(step, accepted.join(', '));
+    const deadline = clock.now() + WORKER_TIMEOUT_MS[step];
+    // An iteration bound also protects against an incorrectly stalled clock.
+    const maxWaits = Math.ceil(WORKER_TIMEOUT_MS[step] / WORKER_POLL_MS);
+    let startExit = -1, waits = 0, got = 'fail/CI_WORKER_FAILED';
+    try {
+      const launch = await product('board', step, [], Math.min(WORKER_CALL_MS, deadline - clock.now()),
+        ['start/WORKER_STARTED', 'running/WORKER_RUNNING', ...accepted], 'start');
+      startExit = result.exitCode;
+      got = launch.pair;
+      while (waits < maxWaits) {
+        const remaining = deadline - clock.now();
+        ensure(remaining > 0, 'CI_WORKER_TIMEOUT');
+        waits++;
+        const terminal = await product('board', step, [], Math.min(WORKER_CALL_MS, remaining),
+          [...accepted, 'running/WORKER_RUNNING'], 'wait');
+        got = terminal.pair;
+        if (terminal.status !== 'running') return terminal;
+        await clock.sleep(Math.min(WORKER_POLL_MS, Math.max(0, deadline - clock.now())));
+      }
+      throw new Error('CI_WORKER_TIMEOUT');
+    } catch (error) {
+      if (startExit === -1 && Number.isInteger(result?.exitCode)) startExit = result.exitCode;
+      got = 'fail/' + (/^(?:CI_[A-Z0-9_]+|PROTOCOL_ERROR)$/.test(error.message) ? error.message : 'CI_WORKER_FAILED');
+      if (error.message === 'CI_UNEXPECTED_RESULT' && result) {
+        got = parseProtocol(result, step, waits ? 'wait' : 'start').pair;
+      }
+      throw error;
+    } finally {
+      emit(`@@ci worker step=${step} start=${startExit} waits=${waits} got=${got}`);
+    }
+  };
   try {
     await effect('preflight', 'Ubuntu-24.04 absent');
     Object.assign(context, await effect('release'));
     await product('bootstrap', 'bootstrap', [], 17 * MINUTE);
-    await product('board', 'network', [], PHASE_MINUTES.network * MINUTE);
+    const network = await product('board', 'network', [], PHASE_MINUTES.network * MINUTE);
+    if (a2) {
+      // The second call must replace the existing private network record.
+      await product('board', 'network', [], PHASE_MINUTES.network * MINUTE, [network.pair]);
+      await effect('a2-import', 'runner export and per-user import');
+    }
     const deadline = clock.now() + 30 * MINUTE;
-    let enabled = await product('board', 'enable-wsl', [], 10 * MINUTE);
+    let enabled = await product('board', 'enable-wsl', [], 10 * MINUTE, a2 ? ['skip/WSL_PRESENT'] : EXPECTED['enable-wsl']);
     // Final ok/skip needs no polling. wait-enable-wsl requires an elevation request.
     while (enabled.status === 'running') {
       begin('wait-enable-wsl', 'ok/WSL_ENABLED within 30 minutes');
@@ -428,31 +609,54 @@ export async function runInstallation({ platform, env, runner, actions, clock, e
       if (distro.code !== 'DISTRO_FIRST_RUN') break;
       await clock.sleep(5000);
     }
-    await phase('ca', false);
+    if (network.code === 'NET_INSPECTED') await worker('ca');
+    else { begin('ca', 'skip/NET_CLEAN'); await report('skip/NET_CLEAN'); }
     await product('board', 'source', [context.repository, context.commit], 2 * MINUTE);
     await effect('seed-wslconf');
     await phase('linux-name', false);
     context.name = await effect('linux-user');
-    await phase('provision');
+    await worker('provision');
     // Provision may resolve a creation race by selecting a different owned name.
     context.name = await effect('linux-user');
     await effect('check-wslconf');
-    for (const step of ['net-probe', 'clone', 'node', 'python', 'claude-install', 'claude-status', 'deps', 'browser']) await phase(step);
-    await effect('answers'); await phase('configure');
-    await effect('doctor-baseline'); await phase('doctor');
+    for (const step of ['net-probe', 'clone', 'node', 'python', 'claude-install']) await worker(step);
+    await phase('claude-status');
+    for (const step of ['deps', 'browser']) await worker(step);
+    // Guide step 8 on a fresh install: answers-ready reports none, the answers
+    // are written to the state root (never on argv), then configure runs.
+    await product('board', 'answers-ready', [], WORKER_CALL_MS);
+    await effect('answers');
+    await worker('configure');
+    // Configure's receipt deletes the unchanged Windows answers file (buyer data).
+    await effect('answers-gone', 'state-root answers.json removed after configure');
+    await effect('doctor-baseline'); await worker('doctor');
     await effect('doctor-report', 'only claude-oauth fails without login');
+    await effect(a2 ? 'native-desktop' : 'onedrive-desktop');
     await product('board', 'shortcut', [context.name], PHASE_MINUTES.shortcut * MINUTE); await effect('check-shortcut', 'real Desktop link targeting System32 wsl.exe');
     // PROTOCOL first-start opens an independent visible console. Hosted runners
     // instead run the exact stored shortcut command in the background. launch.sh
     // still enforces doctor, which must stop this no-login launch.
     await effect('launch-gate', 'launcher stops at the doctor gate (no login in part 1)');
+    await effect('stand-in-login');
+    context.standInLogin = true;
+    await worker('login-wait');
+    await effect('doctor-baseline'); await worker('doctor', ['ok/DOCTOR_OK']);
+    await effect('doctor-report', 'all checks pass or warn; OAuth and Max pass');
+    await effect('launch-board', 'Windows HTTP 200 with board marker twice');
+    try { await effect('stop-board', 'diagnostic only'); }
+    catch (error) {
+      if (error?.message === 'CI_LAUNCH_EXITED') throw error;
+      emit(a2 ? '@@ci a2-stop=failed' : '@@ci stop-after-kill=failed');
+    }
+    if (a2) emit('@@ci a2-preview=skipped');
+    else await effect('preview-fixture', 'Windows HTTP 200 with landing fixture marker twice');
     return 0;
   } catch (error) {
-    if (!recorded) await report(/^(?:CI_[A-Z_]+|PROTOCOL_ERROR)$/.test(error.message) ? error.message : 'CI_DRIVER_FAILED');
-    await diagnose(active, result);
+    if (!recorded) await report((a2 ? /^(?:CI_[A-Z0-9_]+|PROTOCOL_ERROR)$/ : /^(?:CI_[A-Z_]+|PROTOCOL_ERROR)$/).test(error.message) ? error.message : a2 ? 'CI_A2_FAILED' : 'CI_DRIVER_FAILED');
+    if (!a2) await diagnose(active, result);
     return 1;
   } finally {
-    try { await actions('cleanup', context); } catch { emit('@@ci cleanup=failed (diagnostic only)'); }
+    try { await actions('cleanup', context); } catch { emit(a2 ? '@@ci a2-cleanup=failed' : '@@ci cleanup=failed (diagnostic only)'); }
   }
 }
 
@@ -508,13 +712,40 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const quotePS = value => "'" + value.replaceAll("'", "''") + "'";
 const ROOT_ARGS = ['-d', 'Ubuntu-24.04', '-u', 'root', '--exec', '/usr/bin/env', '-i', '/usr/bin/bash', '--norc', '-c'];
 
-export function createActions({ root, directory, env, capture, emit, request = fetch }) {
+// ASCII payload builds Hebrew shell folder names without PowerShell argv quoting.
+export const ONEDRIVE_PATH = "$word = -join ([char[]]@(0x5d3,0x5d5,0x5d2,0x5de,0x5d4)); " +
+  "$folder = -join ([char[]]@(0x5e9,0x5d5,0x5dc,0x5d7,0x5df,0x20,0x5d4,0x5e2,0x5d1,0x5d5,0x5d3,0x5d4)); " +
+  String.raw`$unexpanded = '%USERPROFILE%\OneDrive - ' + $word + '\' + $folder; $desktop = [Environment]::ExpandEnvironmentVariables($unexpanded); `;
+
+async function startBackground({ executable, args, env, directory, stem = 'launch-supervisor' }) {
+  const out = await fs.open(path.join(directory, stem + '.stdout.log'), 'wx');
+  const err = await fs.open(path.join(directory, stem + '.stderr.log'), 'wx');
+  const state = { exitCode: null };
+  try {
+    const child = spawn(executable, args, { env, windowsHide: true, stdio: ['ignore', out.fd, err.fd] });
+    child.on('error', () => { state.exitCode = -1; });
+    child.on('exit', code => { state.exitCode = code ?? -1; });
+    state.pid = child.pid;
+    child.unref();
+    return state;
+  } finally { await out.close(); await err.close(); }
+}
+
+export const SHORTCUT_CHECK = `${CURRENT}. (Join-Path ${RELEASE} 'install/windows/lib/native.ps1'); . (Join-Path ${RELEASE} 'install/windows/lib/entry.ps1'); . (Join-Path ${RELEASE} 'install/windows/lib/phases.ps1');
+Initialize-PhaseShellLink;
+$record = Get-Content -LiteralPath (Join-Path $env:LOCALAPPDATA 'CampaignBoard/shortcut.json') -Raw -Encoding UTF8 | ConvertFrom-Json;
+if (!(Test-Path -LiteralPath $record.Path -PathType Leaf) -or [IO.Path]::GetDirectoryName($record.Path) -ine [Environment]::GetFolderPath('Desktop') -or [IO.Path]::GetExtension($record.Path) -ine '.lnk') { throw 'CI_SHORTCUT_PATH' };
+$link = [BoardInstallShellLinkV1]::Read($record.Path);
+if ($link.TargetPath -ine (Join-Path ([Environment]::SystemDirectory) 'wsl.exe') -or $link.TargetPath -ine $record.TargetPath -or $link.Arguments -cne $record.Arguments -or $link.WorkingDirectory -ine $record.WorkingDirectory) { throw 'CI_SHORTCUT_TARGET' };`;
+
+/** Effects are injectable for tests (fetch, background starts, clock). @param {any} options */
+export function createActions({ root, directory, env, capture, emit, request = fetch, background = startBackground, clock = { now: Date.now, sleep } }) {
   const clean = productEnvironment(env, 'board');
   const wslEnv = { ...clean, WSL_UTF8: '1', WSLENV: '' };
   const state = path.join(env.LOCALAPPDATA, 'CampaignBoard');
   const distroMarker = path.join(directory, 'distro-registered');
   const registered = "if (Test-Path -LiteralPath 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss') { [int](@(Get-ChildItem -LiteralPath 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss' | Get-ItemProperty | Where-Object { $_.DistributionName -ceq 'Ubuntu-24.04' }).Count -gt 0) } else { 0 }";
-  let distroAbsent = false, doctorBaseline;
+  let distroAbsent = false, doctorBaseline, launcher, boardPort;
   const powershell = (step, body, timeoutMs = 2 * MINUTE) => capture({ step, executable: 'powershell.exe',
     args: [...PS_ARGS, "$ErrorActionPreference='Stop'; " + body], timeoutMs, env: clean });
   const raw = async (step, executable, args, timeoutMs = 2 * MINUTE) => {
@@ -530,12 +761,7 @@ export function createActions({ root, directory, env, capture, emit, request = f
     const result = await powershell(step, body, timeoutMs);
     ensure(!result.timedOut && result.exitCode === 0 && !result.truncated, 'CI_CHECK_FAILED'); return result.stdout;
   };
-  const shortcut = `${CURRENT}. (Join-Path ${RELEASE} 'install/windows/lib/native.ps1'); . (Join-Path ${RELEASE} 'install/windows/lib/entry.ps1'); . (Join-Path ${RELEASE} 'install/windows/lib/phases.ps1');
-Initialize-PhaseShellLink;
-$record = Get-Content -LiteralPath (Join-Path $env:LOCALAPPDATA 'CampaignBoard/shortcut.json') -Raw -Encoding UTF8 | ConvertFrom-Json;
-if (!(Test-Path -LiteralPath $record.Path -PathType Leaf) -or [IO.Path]::GetDirectoryName($record.Path) -ine [Environment]::GetFolderPath('Desktop') -or [IO.Path]::GetExtension($record.Path) -ine '.lnk') { throw 'CI_SHORTCUT_PATH' };
-$link = [BoardInstallShellLinkV1]::Read($record.Path);
-if ($link.TargetPath -ine (Join-Path ([Environment]::SystemDirectory) 'wsl.exe') -or $link.TargetPath -ine $record.TargetPath -or $link.Arguments -cne $record.Arguments -or $link.WorkingDirectory -ine $record.WorkingDirectory) { throw 'CI_SHORTCUT_TARGET' };`;
+  const shortcut = SHORTCUT_CHECK;
   return async (action, context) => {
     switch (action) {
       case 'wsl-install-evidence': {
@@ -631,6 +857,9 @@ if ($link.TargetPath -ine (Join-Path ([Environment]::SystemDirectory) 'wsl.exe')
         ensure(verifyWslConf(contents, context.name, original), 'CI_WSLCONF_CHANGED'); return;
       }
       case 'answers': await fs.writeFile(path.join(state, 'answers.json'), JSON.stringify(ANSWERS) + '\n'); return;
+      case 'answers-gone': ensure(!(await fs.stat(path.join(state, 'answers.json')).then(() => true, error => {
+        if (error?.code === 'ENOENT') return false; throw error;
+      })), 'CI_ANSWERS_LEFT'); return;
       case 'doctor-baseline': {
         doctorBaseline = undefined;
         const log = await doctorLog(action, context.name);
@@ -647,9 +876,26 @@ if ($link.TargetPath -ine (Join-Path ([Environment]::SystemDirectory) 'wsl.exe')
         const report = JSON.parse(added);
         const ids = report?.checks?.filter(check => check.status === 'fail').map(check => check.id);
         if (Array.isArray(ids) && ids.every(id => full(/^[a-z0-9-]{1,40}$/, id))) emit('@@ci doctor-failures=' + ids.join(','));
-        ensure(doctorWithoutLogin(report), 'CI_DOCTOR_UNEXPECTED_FAILURE'); return;
+        ensure((context.standInLogin ? doctorAllPass : doctorWithoutLogin)(report), 'CI_DOCTOR_UNEXPECTED_FAILURE'); return;
       }
-      case 'check-shortcut': await checkedPS(action, shortcut); return;
+      case 'stand-in-login': {
+        await raw(action, 'wsl.exe', standInLoginCommand(context.name));
+        emit('@@ci stand-in-login=ok'); return;
+      }
+      case 'onedrive-desktop': {
+        await checkedPS(action, ONEDRIVE_PATH + String.raw`
+$base = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\';
+$null = New-ItemProperty -LiteralPath ($base + 'User Shell Folders') -Name Desktop -Value $unexpanded -PropertyType ExpandString -Force;
+$null = New-ItemProperty -LiteralPath ($base + 'Shell Folders') -Name Desktop -Value $desktop -PropertyType String -Force;
+$null = [IO.Directory]::CreateDirectory($desktop);`);
+        // A fresh process must see the redirected shell folder.
+        await checkedPS(action, ONEDRIVE_PATH + "if ([Environment]::GetFolderPath('Desktop') -ine $desktop) { throw 'CI_DESKTOP_PATH' }");
+        return;
+      }
+      case 'check-shortcut': await checkedPS(action, shortcut + ONEDRIVE_PATH + `
+if ([IO.Path]::GetDirectoryName($record.Path) -ine $desktop) { throw 'CI_SHORTCUT_PATH' };
+$nameText = Get-BoardMessage 'SHORTCUT_NAME';
+if ([IO.Path]::GetFileName($record.Path) -cne ($nameText + '.lnk') -or (Test-Path -LiteralPath (Join-Path (Join-Path $env:USERPROFILE 'Desktop') ($nameText + '.lnk')))) { throw 'CI_SHORTCUT_PATH' };`); return;
       case 'launch-gate': {
         let exitCode = -1, doctorSeen = false, portAnswered = false;
         try {
@@ -690,6 +936,205 @@ exit $p.ExitCode;`, 6 * MINUTE);
           emit(`@@ci launch-gate exit=${exitCode} doctor-text=${Number(doctorSeen)} port-answered=${Number(portAnswered)}`);
         }
       }
+      case 'launch-board': {
+        const stdout = path.join(directory, 'launch-board.stdout.log');
+        const stderr = path.join(directory, 'launch-board.stderr.log');
+        const pidFile = path.join(directory, 'launch-board.pid');
+        const current = JSON.parse(await fs.readFile(path.join(state, 'current.json'), 'utf8'));
+        ensure(full(/^[0-9a-f]{40}$/, current.commit), 'CI_LAUNCH_UNEXPECTED');
+        const catalog = JSON.parse(await fs.readFile(path.join(state, 'releases', current.commit, 'install/messages-he.json'), 'utf8'));
+        const texts = Object.fromEntries(['doctor', 'timeout', 'failed', 'ports', 'already_starting', 'win.opened', 'win.url', 'win.keep_open'].map(key => {
+          const value = catalog['launcher.' + key];
+          ensure(typeof value === 'string' && value.split('{')[0].length > 0, 'CI_LAUNCH_UNEXPECTED');
+          return [key.replace('win.', ''), value.split('{')[0]];
+        }));
+        let lastRound = [];
+        try {
+          launcher = await background({ executable: 'powershell.exe', env: clean,
+            args: [...PS_ARGS, "$ErrorActionPreference='Stop'; " + shortcut + `
+$p = Start-Process -FilePath $link.TargetPath -ArgumentList $link.Arguments -WorkingDirectory $link.WorkingDirectory -WindowStyle Hidden -RedirectStandardOutput ${quotePS(stdout)} -RedirectStandardError ${quotePS(stderr)} -PassThru;
+$null = $p.Handle;
+$p.Id | Set-Content -LiteralPath ${quotePS(pidFile)} -Encoding ASCII;
+$p.WaitForExit();
+if ($null -eq $p.ExitCode) { exit 125 };
+exit $p.ExitCode;`], directory });
+          const checkLauncher = async () => {
+            if (launcher.exitCode !== null) {
+              emit(`@@ci launch-board exit=${Number.isInteger(launcher.exitCode) ? launcher.exitCode : -1}`);
+              throw new Error('CI_LAUNCH_UNEXPECTED');
+            }
+          };
+          // launch.sh: up to 90s doctor + 120s HTTP + setup/browser margin.
+          boardPort = await probeBoard({ request, clock, log: async round => { lastRound = round; }, deadlineMs: 5 * MINUTE, checkLauncher });
+          try {
+            await checkLauncher();
+            const response = await request(`http://127.0.0.1:${boardPort}`, { redirect: 'error', signal: AbortSignal.timeout(10000) });
+            await checkLauncher();
+            const html = await response.text();
+            await checkLauncher();
+            ensure(response.status === 200 && html.includes(BOARD_MARKER) && html.includes('--font-heebo') && html.includes('/_next/'), 'CI_HTTP_UNSTABLE');
+          } catch (error) {
+            if (error.message === 'CI_LAUNCH_UNEXPECTED') throw error;
+            await checkLauncher();
+            throw new Error('CI_HTTP_UNSTABLE');
+          }
+          emit(`@@ci board-port=${boardPort}`);
+          // The launcher's own HTTP and browser attempts can finish after ours.
+          let browser = 'none';
+          const deadline = clock.now() + 15000;
+          do {
+            await checkLauncher();
+            const output = await fs.readFile(stdout, 'utf8').catch(() => '');
+            for (const kind of ['opened', 'url']) {
+              const text = texts[kind];
+              if (text && output.includes(text)) browser = kind;
+            }
+            if (browser !== 'none') break;
+            await clock.sleep(500);
+          } while (clock.now() < deadline);
+          await checkLauncher();
+          emit(`@@ci browser=${browser}`); return;
+        } catch (error) {
+          if (error.message === 'CI_HTTP_TIMEOUT') {
+            emit('@@ci board-probe ' + Array.from({ length: 10 }, (_, offset) => {
+              const port = 4310 + offset;
+              const status = lastRound.find(result => result.port === port)?.status;
+              return `${port}=${Number.isInteger(status) ? status : 0}`;
+            }).join(' '));
+          }
+          throw error;
+        } finally {
+          const output = await fs.readFile(stdout, 'utf8').catch(() => '');
+          emit('@@ci launch-board-text ' + Object.entries(texts).map(([key, text]) => `${key}=${Number(output.includes(text))}`).join(' '));
+        }
+      }
+      case 'stop-board': {
+        let kill = 'skipped';
+        const pid = (await fs.readFile(path.join(directory, 'launch-board.pid'), 'utf8').catch(() => '')).trim();
+        // The board must still be running when we stop it: an exit after
+        // launch-board's last check (its evidence reads, the summary write, this
+        // pid read) is a launch failure, never swallowed as stop evidence.
+        if (launcher && launcher.exitCode !== null) {
+          emit(`@@ci launch-board exit=${Number.isInteger(launcher.exitCode) ? launcher.exitCode : -1}`);
+          throw new Error('CI_LAUNCH_EXITED');
+        }
+        if (full(/^[1-9][0-9]*$/, pid)) {
+          kill = -1;
+          try {
+            const result = await capture({ step: action, executable: 'taskkill.exe', args: ['/PID', pid, '/T', '/F'], timeoutMs: 10000, env: clean });
+            if (Number.isInteger(result.exitCode)) kill = result.exitCode;
+          } catch { /* Still probe after a failed kill. */ }
+        }
+        if (kill === 'skipped') { emit('@@ci stop-after-kill=skipped'); return; }
+        let answered = false;
+        const deadline = clock.now() + 30000;
+        while (clock.now() < deadline) {
+          let response;
+          try {
+            response = await request(`http://127.0.0.1:${boardPort}`, { redirect: 'manual', signal: AbortSignal.timeout(Math.max(1, Math.min(2000, Math.ceil(deadline - clock.now())))) });
+            answered = true;
+          } catch { answered = false; break; }
+          try { await response.body?.cancel(); } catch { /* HTTP already answered. */ }
+          await clock.sleep(Math.min(1000, Math.max(0, deadline - clock.now())));
+        }
+        emit(`@@ci stop-after-kill taskkill-exit=${kill} port-answered=${Number(answered)}`); return;
+      }
+      case 'preview-fixture': {
+        let fixture, port, linuxPid, setup = false, built = false, started = false, ready = false, answered = false, status = 0;
+        const checkAlive = () => ensure(fixture?.exitCode === null, 'CI_PREVIEW_EXITED');
+        try {
+          // A direct, hidden wsl.exe child avoids another PowerShell quoting
+          // boundary. Its stdout/stderr stay in private, separate files.
+          fixture = await background({ executable: 'wsl.exe', args: previewFixtureCommand(context.name),
+            env: wslEnv, directory, stem: 'preview-fixture' });
+          // Four minutes for the build/setup plus the product server's 60s wait.
+          const deadline = clock.now() + 5 * MINUTE;
+          while (true) {
+            const output = await fs.readFile(path.join(directory, 'preview-fixture.stdout.log'), 'utf8').catch(() => '');
+            // Only complete, exact lines count. Partial writes cannot announce readiness.
+            const lines = output.split(/\r?\n/).slice(0, -1);
+            built = lines.includes('@@fixture built');
+            started = lines.includes('@@fixture started');
+            ready = lines.includes('@@fixture ready');
+            const pids = lines.filter(line => line.startsWith('@@fixture pid='));
+            if (pids.length) {
+              ensure(pids.length === 1 && /^@@fixture pid=[1-9][0-9]*$/.test(pids[0]), 'CI_PREVIEW_PID');
+              const value = Number(pids[0].slice('@@fixture pid='.length));
+              ensure(Number.isSafeInteger(value) && value > 1 && value <= 2147483647, 'CI_PREVIEW_PID');
+              linuxPid = value;
+            }
+            const ports = lines.filter(line => line.startsWith('@@fixture port='));
+            setup = ports.length > 0;
+            if (ports.length) {
+              ensure(ports.length === 1 && /^@@fixture port=[0-9]{4,5}$/.test(ports[0]), 'CI_PREVIEW_PORT');
+              const value = Number(ports[0].slice('@@fixture port='.length));
+              ensure(Number.isInteger(value) && value >= 1024 && value <= 65535, 'CI_PREVIEW_PORT');
+              port = value;
+            }
+            checkAlive();
+            if (ready || clock.now() >= deadline) break;
+            await clock.sleep(Math.min(1000, Math.max(0, deadline - clock.now())));
+          }
+          ensure(ready, 'CI_PREVIEW_TIMEOUT');
+          ensure(built && started && port, 'CI_PREVIEW_READY');
+          const fetchPreview = async (timeoutMs) => {
+            checkAlive();
+            answered = false;
+            status = 0;
+            const response = await request(`http://127.0.0.1:${port}/`, { redirect: 'error', signal: AbortSignal.timeout(timeoutMs) });
+            answered = true;
+            status = Number.isInteger(response.status) && response.status >= 100 && response.status <= 599 ? response.status : 0;
+            checkAlive();
+            const html = await response.text();
+            checkAlive();
+            return status === 200 && html.includes('<html') && html.includes('/_next/') && html.includes(PREVIEW_MARKER);
+          };
+          // WSL discovers localhost listeners asynchronously after Linux readiness.
+          const httpDeadline = clock.now() + MINUTE;
+          let reachable = false;
+          while (clock.now() < httpDeadline) {
+            checkAlive();
+            try { reachable = await fetchPreview(Math.max(1, Math.min(2000, Math.ceil(httpDeadline - clock.now())))); }
+            catch { checkAlive(); }
+            if (reachable) break;
+            await clock.sleep(Math.min(1000, Math.max(0, httpDeadline - clock.now())));
+          }
+          ensure(reachable, 'CI_PREVIEW_HTTP_TIMEOUT');
+          ensure(await fetchPreview(10000), 'CI_PREVIEW_HTTP');
+          emit(`@@ci preview-port=${port}`);
+          emit('@@ci preview-fixture=ok');
+        } catch (error) {
+          emit(`@@ci preview-flags setup=${Number(setup)} built=${Number(built)} started=${Number(started)} ready-line=${Number(ready)} answered=${Number(answered)} status=${status}`);
+          throw new Error(/^CI_PREVIEW_[A-Z_]+$/.test(error?.message) ? error.message : 'CI_PREVIEW_FAILED');
+        } finally {
+          // Stop evidence never replaces a fixture result, including a build failure.
+          if (linuxPid) {
+            try {
+              await capture({ step: action, executable: 'wsl.exe',
+                args: ['-d', 'Ubuntu-24.04', '-u', context.name, '--exec', '/usr/bin/kill', '-TERM', String(linuxPid)],
+                timeoutMs: 10000, env: wslEnv });
+            } catch { /* Still stop the Windows host and probe. Distro cleanup follows. */ }
+          }
+          if (Number.isSafeInteger(fixture?.pid) && fixture.pid > 0) {
+            try {
+              await capture({ step: action, executable: 'taskkill.exe', args: ['/PID', String(fixture.pid), '/T', '/F'], timeoutMs: 10000, env: clean });
+            } catch { /* Probe even when taskkill fails. Distro cleanup follows. */ }
+          }
+          let portAnswered = false;
+          const deadline = clock.now() + 30000;
+          while (port && clock.now() < deadline) {
+            let response;
+            try {
+              response = await request(`http://127.0.0.1:${port}/`, { redirect: 'manual', signal: AbortSignal.timeout(Math.max(1, Math.min(2000, Math.ceil(deadline - clock.now())))) });
+              portAnswered = true;
+            } catch { portAnswered = false; break; }
+            try { await response.body?.cancel(); } catch { /* The port answered. */ }
+            await clock.sleep(Math.min(1000, Math.max(0, deadline - clock.now())));
+          }
+          emit(`@@ci preview-stop port-answered=${Number(portAnswered)}`);
+        }
+        return;
+      }
       case 'cleanup': {
         const owned = await fs.readFile(distroMarker, 'utf8').catch(() => '');
         if (owned !== 'Ubuntu-24.04\n') { emit('@@ci cleanup=no-owned-distro'); return; }
@@ -715,11 +1160,24 @@ async function tailFile(file) {
     } finally { await handle.close(); }
   } catch { return ''; }
 }
+export function selectMode(argv) {
+  if (!argv.length) return 'a';
+  if (argv.length === 1 && ['--a2', '--cleanup', '--build-zip'].includes(argv[0])) return argv[0].slice(2);
+  throw new Error('CI_ARGUMENT_INVALID');
+}
 export async function main(argv = process.argv.slice(2)) {
   const env = process.env, emit = line => process.stdout.write(line + '\n');
-  const reason = refusal(process.platform, env);
-  if (reason) { emit(reason); return 2; }
-  if (argv.length > 1 || (argv.length && !['--cleanup', '--build-zip'].includes(argv[0]))) { emit('Job A: invalid arguments.'); return 2; }
+  let mode;
+  // Preserve Job A's refusal-before-argument-validation ordering.
+  if (!argv.includes('--a2')) {
+    const reason = refusal(process.platform, env);
+    if (reason) { emit(reason); return 2; }
+  }
+  try { mode = selectMode(argv); } catch { emit(argv.includes('--a2') ? '@@ci a2-refused=1' : 'Job A: invalid arguments.'); return 2; }
+  if (mode === 'a2') {
+    const { runA2 } = await import('./ci-windows-install-a2.mjs');
+    return runA2({ platform: process.platform, env, emit });
+  }
   if (!env.RUNNER_TEMP || !env.LOCALAPPDATA) { emit('Job A requires RUNNER_TEMP and LOCALAPPDATA.'); return 2; }
   const directory = path.join(env.RUNNER_TEMP, 'job-a');
   await fs.mkdir(directory, { recursive: true });
@@ -751,7 +1209,23 @@ export async function main(argv = process.argv.slice(2)) {
     },
   });
 }
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  try { process.exitCode = await main(); }
-  catch { process.stderr.write('Job A driver failed. Raw output remains in RUNNER_TEMP/job-a.\n'); process.exitCode = 1; }
+export function startMain(run = main) {
+  let settled = false;
+  const pendingExit = () => { if (!settled) process.exitCode = 13; };
+  process.on('beforeExit', pendingExit);
+  process.on('exit', pendingExit);
+  const finish = code => {
+    settled = true;
+    process.removeListener('beforeExit', pendingExit);
+    process.removeListener('exit', pendingExit);
+    process.exitCode = code;
+  };
+  // A2 imports the shared helpers from this module. Finish module evaluation
+  // before awaiting that adapter, avoiding a circular top-level-await deadlock.
+  Promise.resolve().then(run).then(finish).catch(() => {
+    process.stderr.write(process.argv.includes('--a2') ? '@@ci a2-driver=failed\n'
+      : 'Job A driver failed. Raw output remains in RUNNER_TEMP/job-a.\n');
+    finish(1);
+  });
 }
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) startMain();

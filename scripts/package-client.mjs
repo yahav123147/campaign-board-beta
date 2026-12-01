@@ -141,6 +141,7 @@ const REQUIRED_ARCHIVE_FILES = Object.freeze([
   "config/clientProfile.ts",
   "app/page.tsx",
   "orchestrator/stageRegistry.ts",
+  "orchestrator/landingBuild.ts",
   "scripts/doctor.mjs",
   "scripts/cutout.py",
   "scripts/check-visible-images.mjs",

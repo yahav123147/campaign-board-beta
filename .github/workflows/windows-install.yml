@@ -32,7 +32,8 @@ jobs:
           CAMPAIGN_BOARD_CI_RUNNER: "1"
         # Bootstrap uses the real release ZIP with only a local fake-curl copy.
         # Real downloading is proven by windows-release-check and beta testers.
-        # No login token: doctor and the shortcut launch retain their real gates.
+        # Prove the no-login gate first, then use a fixed stand-in credentials file
+        # with no real secret to prove Windows reaches the board.
         run: node scripts/ci-windows-install.mjs
       - name: Stop board and publish summary
         if: always()

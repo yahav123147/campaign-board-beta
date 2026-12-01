@@ -13,7 +13,7 @@ function Get-NetworkHosts {
 
 function Initialize-NetworkProbe {
     if ('CampaignBoardNetworkProbe' -as [type]) { return }
-    Add-Type -TypeDefinition @'
+    Invoke-BoardAddType -TypeDefinition @'
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -288,14 +288,28 @@ function Get-NetworkDecision {
 }
 
 function Set-NetworkPrivateFile {
-    param([string]$Path)
+    param([string]$Path, [switch]$NewFile)
     if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
-        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        $file = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'ENTRY_STATE' }
+        if ($NewFile -and $file.Length -ne 0) { throw 'ENTRY_STATE' }
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        try { $sid = $identity.User } finally { $identity.Dispose() }
+        # Read only the owner, never the SACL.
+        $ownerAcl = New-Object Security.AccessControl.FileSecurity $Path, ([Security.AccessControl.AccessControlSections]::Owner)
+        $owner = $ownerAcl.GetOwner([Security.Principal.SecurityIdentifier])
+        # Only a just-created empty temp file may need its default owner changed
+        # (an elevated token can default to Administrators). Never take over an
+        # existing destination owned by another identity.
+        if (!$owner.Equals($sid) -and !$NewFile) { throw 'ENTRY_STATE' }
         $acl = New-Object Security.AccessControl.FileSecurity
-        $acl.SetOwner($sid)
+        if (!$owner.Equals($sid)) { $acl.SetOwner($sid) }
         $acl.SetAccessRuleProtection($true, $false)
         $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule $sid, 'FullControl', 'Allow'))
-        Set-Acl -LiteralPath $Path -AclObject $acl
+        # Persist only modified sections: DACL, plus owner only when different.
+        # No unchanged owner or SACL is submitted to privileged ACL operations.
+        if ($PSVersionTable.PSEdition -eq 'Core') { [IO.FileSystemAclExtensions]::SetAccessControl($file, $acl) }
+        else { $file.SetAccessControl($acl) }
     } else {
         throw 'ENTRY_STATE'
     }
@@ -307,7 +321,7 @@ function Write-NetworkPrivateBytes {
     try {
         $stream = [IO.File]::Open($temp, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
         $stream.Dispose()
-        Set-NetworkPrivateFile $temp
+        Set-NetworkPrivateFile $temp -NewFile
         [IO.File]::WriteAllBytes($temp, $Bytes)
         if ([IO.File]::Exists($Path)) {
             if ((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'ENTRY_STATE' }

@@ -150,6 +150,7 @@ async function createRepository() {
     "config/standards/mockups/base-chapter.default.png",
     "app/page.tsx",
     "orchestrator/stageRegistry.ts",
+    "orchestrator/landingBuild.ts",
     "scripts/doctor.mjs",
     "scripts/cutout.py",
     "scripts/check-visible-images.mjs",
@@ -326,7 +327,7 @@ describe("packageClient", () => {
     expect(listing).toContain("campaign-council/app/api/runs/route.ts");
     expect(listing).toContain("campaign-council/install/PROTOCOL.md");
     expect(listing).toContain("campaign-council/install/lib/protocol.sh");
-    for (const required of ["install/PROTOCOL.md", "install/lib/protocol.sh", ...installerFiles, ...["SKILL.md", "fixes.md", "messages-he.md"].map(name => ".claude/skills/campaign-board/" + name)]) {
+    for (const required of ["orchestrator/landingBuild.ts", "install/PROTOCOL.md", "install/lib/protocol.sh", ...installerFiles, ...["SKILL.md", "fixes.md", "messages-he.md"].map(name => ".claude/skills/campaign-board/" + name)]) {
       const entries = listing.trim().split("\n").filter((entry) => entry !== `campaign-council/${required}`);
       expect(() => validateArchiveEntries(entries)).toThrow(`missing required file: ${required}`);
     }
@@ -393,7 +394,7 @@ it("produces canonical gzip and ZIP bytes across process settings and commits", 
   const tar = await fs.readFile(first.archive);
   expect(tar.subarray(0, 10).toString("hex")).toBe("1f8b08000000000002ff");
   const { gunzipSync } = await import("node:zlib");
-  const archived = await execFileAsync("git", ["-c", "tar.umask=0022", "archive", "--format=tar", "--prefix=campaign-council/", "HEAD"], { cwd: root, encoding: "buffer", maxBuffer: 16 * 1024 * 1024 });
+  const archived = await execFileAsync("git", ["-c", "tar.umask=0022", "archive", "--format=tar", "--prefix=campaign-council/", "HEAD"], { cwd: root, encoding: "buffer", maxBuffer: 64 * 1024 * 1024 });
   const { readClientTarGz } = await import('@/scripts/package-client.mjs');
   const { gzipSync } = await import('node:zlib');
   const original = gzipSync(archived.stdout, { level: 9 });
@@ -515,7 +516,8 @@ it("golden-hash fixture is portable across native platforms", async () => {
   await fs.rm(path.join(root, "install"), { recursive: true, force: true });
   await fs.cp(path.resolve("tests/fixtures/golden-install"), path.join(root, "install"), { recursive: true });
   // Keep required Mac and Windows entries fixed too, independent of edits.
-  // Adding required Windows entry files changes the frozen archive hashes.
+  // Adding required files (including landingBuild.ts and the Windows worker)
+  // changes only the fixture content and therefore these hashes.
   for (const file of installerFiles) await write(root, file, "fixture\n");
   await write(root, "install/mac/bootstrap.sh", "CB_CHECK_SHA256='" + "0".repeat(64) + "'\nCB_INSTALL_SHA256='" + "0".repeat(64) + "'\n");
   await write(root, "INSTALL-WITH-CLAUDE.md", "<!-- BEGIN MAC ENTRY SHA256 -->\n<!-- END MAC ENTRY SHA256 -->\n");
@@ -534,8 +536,8 @@ it("golden-hash fixture is portable across native platforms", async () => {
   const tarHash = digest(gunzipSync(await fs.readFile(result.archive)));
   // Archive cleanup removes the installer ignore source and strips its comments.
   expect({ zipHash, tarHash }).toEqual({
-    zipHash: "a6f9579aced6e6da77448bd00f0fee37dc74fb392d6c6d9d4da1f83468fdc6ea",
-    tarHash: "1b27642885d780b1f306c0e63101d58722fe5f80322aa0933b7e7a347b5d25bd",
+    zipHash: "4a09e31b684a6c98856d881c034ce7f7f24f6bc08f6280ddb8109c4af64711de",
+    tarHash: "88cdeea21daa9bc96e2a8b7670ebaf41892d358af0f9da1cf727a3f1b3d8be6f",
   });
   expect(await fs.readFile(result.checksum.replace(/\.sha256$/, '.info'), 'utf8'))
     .toBe(`# tar ${tarHash}\n# zlib ${process.versions.zlib}\n`);
@@ -1135,6 +1137,13 @@ it('ships the Windows release tools and workflow through the privacy scanner', a
   const root = await createRepository();
   const files = [
     'scripts/release-windows.mjs',
+    'scripts/ci-windows-install.mjs',
+    'scripts/ci-windows-a2-probe.mjs',
+    'scripts/ci-windows-install-a2.mjs',
+    'tests/scripts/ci-windows-install-a2.test.ts',
+    '.github/workflows/windows-install-a2.yml',
+    '.github/workflows/windows-install.yml',
+    '.github/workflows/windows-a2-probe.yml',
     'scripts/release-git.mjs',
     'scripts/release-verify-download.sh',
     'scripts/package-client.mjs',

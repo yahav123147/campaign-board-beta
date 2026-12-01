@@ -1,6 +1,6 @@
 name: WSL2 acceptance (criterion 5, real agents)
 
-# Runs the full direct-pipeline flow on a real WSL2 distribution with real
+# Runs direct acceptance or council acceptance through stage 5 on WSL2 with real
 # Claude agents on the operator's subscription. It spends subscription usage
 # and needs a short-lived subscription token stored as the repository secret
 # COUNCIL_ACCEPTANCE_OAUTH_TOKEN for the duration of the run.
@@ -72,16 +72,18 @@ on:
       flow:
         description: "Pipeline flow"
         type: choice
-        options: [direct]
+        options: [direct, council]
         default: direct
       site_url:
-        description: "Public website the harvest stage reads (https://...)"
+        description: "Reference website for the acceptance brief (https://...); fixture values only, printed in the log"
         required: false
+      # TODO: provide the plan's beta-repo Pages fixture site via site_url.
+      # No public fixture is created by this workflow.
       client_name:
-        description: "Client display name for the throwaway profile"
+        description: "Client display name for the throwaway profile; fixture values only, printed in the log"
         required: false
       client_fact:
-        description: "One verified business fact for the throwaway profile"
+        description: "One verified business fact for the throwaway profile; fixture values only, printed in the log"
         required: false
 
 concurrency: { group: token-jobs, cancel-in-progress: false }
@@ -147,9 +149,10 @@ jobs:
         shell: wsl-bash {0}
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.COUNCIL_ACCEPTANCE_OAUTH_TOKEN }}
+          COUNCIL_ACCEPTANCE_FLOW: ${{ inputs.flow || 'direct' }}
           COUNCIL_ACCEPTANCE_CLIENT_NAME: ${{ inputs.client_name || vars.COUNCIL_ACCEPTANCE_CLIENT_NAME }}
           COUNCIL_ACCEPTANCE_CLIENT_FACT: ${{ inputs.client_fact || vars.COUNCIL_ACCEPTANCE_CLIENT_FACT }}
-          WSLENV: "CLAUDE_CODE_OAUTH_TOKEN/u:COUNCIL_ACCEPTANCE_CLIENT_NAME/u:COUNCIL_ACCEPTANCE_CLIENT_FACT/u"
+          WSLENV: "CLAUDE_CODE_OAUTH_TOKEN/u:COUNCIL_ACCEPTANCE_FLOW/u:COUNCIL_ACCEPTANCE_CLIENT_NAME/u:COUNCIL_ACCEPTANCE_CLIENT_FACT/u"
         run: |
           set -euo pipefail
           export CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1
@@ -160,14 +163,14 @@ jobs:
             # machine only, never committed. Landing builds need it on Linux.
             echo '{ "linuxLanding": true }' > config/platform-acceptance.json
             node scripts/ci-token-env-check.mjs
-            ./setup.sh --name "$COUNCIL_ACCEPTANCE_CLIENT_NAME" --fact "$COUNCIL_ACCEPTANCE_CLIENT_FACT" --pipeline direct --enable-landing --directory "$HOME/council-client"
+            ./setup.sh --name "$COUNCIL_ACCEPTANCE_CLIENT_NAME" --fact "$COUNCIL_ACCEPTANCE_CLIENT_FACT" --pipeline "$COUNCIL_ACCEPTANCE_FLOW" --enable-landing --directory "$HOME/council-client"
             test -f .env.local
             # Express approves the routine gates (3, 5.3); the driver acts as the human on the rest.
             node -e '
               const fs = require("node:fs");
               const p = process.argv[1];
               const profile = JSON.parse(fs.readFileSync(p, "utf8"));
-              profile.gates = { policy: "express" };
+              profile.gates = { policy: "express", strategyByHuman: process.env.COUNCIL_ACCEPTANCE_FLOW === "council" };
               fs.writeFileSync(p, JSON.stringify(profile, null, 2) + "\n");
             ' "$HOME/council-client/profile.json"
             echo "== landing workspace after setup =="
@@ -242,12 +245,39 @@ jobs:
             export COUNCIL_ACCEPTANCE_RUNS_DIR="$HOME/council-client/data/runs"
             export COUNCIL_ACCEPTANCE_EVIDENCE_DIR="$HOME/evidence/run"
             export COUNCIL_ACCEPTANCE_TIMEOUT_MINUTES=240
+            if [ "$COUNCIL_ACCEPTANCE_FLOW" = council ]; then
+              export COUNCIL_ACCEPTANCE_TIMEOUT_MINUTES=250
+            fi
             # Edge processes before the flow: the guard below requires the count to grow.
             EDGE_BEFORE=$(tasklist.exe /FI "IMAGENAME eq msedge.exe" /NH 2>/dev/null </dev/null | tr -d '\r' | grep -c "msedge.exe" || true)
             echo "== msedge.exe processes before the flow: $EDGE_BEFORE =="
             npm run dev > ~/evidence/board.log 2>&1 </dev/null &
             BOARD=$!
-            trap 'kill "$BOARD" 2>/dev/null; sleep 5; pkill -u tester -f "next dev" 2>/dev/null; true' EXIT
+            # C2 exits at stage 5 delivery. This stops the board and stage 6 agents still running.
+            stop_board() {
+              kill "$BOARD" 2>/dev/null || true
+              sleep 5
+              pkill -u tester -f "next dev" 2>/dev/null || true
+              # Give the board's child reaper a bounded chance to finish.
+              for attempt in {1..15}; do
+                kill -0 "$BOARD" 2>/dev/null || break
+                sleep 1
+              done
+              kill -KILL "$BOARD" 2>/dev/null || true
+              wait "$BOARD" 2>/dev/null || true
+              remaining=$(pgrep -u tester -fc '(^|/)claude( |$)' || true)
+              pkill -u tester -f '(^|/)claude( |$)' 2>/dev/null || true
+              for attempt in {1..15}; do
+                pgrep -u tester -f '(^|/)claude( |$)' >/dev/null || break
+                sleep 1
+              done
+              killed=$(pgrep -u tester -fc '(^|/)claude( |$)' || true)
+              if [ "$killed" -gt 0 ]; then
+                pkill -KILL -u tester -f '(^|/)claude( |$)' 2>/dev/null || true
+              fi
+              echo "== tester Claude processes: sent TERM: $remaining; killed: $killed =="
+            }
+            trap stop_board EXIT
             node scripts/ci-wsl2-acceptance.mjs --flow "$COUNCIL_ACCEPTANCE_FLOW" </dev/null
             code=$?
             echo "== driver exit code: $code =="

@@ -16,7 +16,10 @@ try {
         if (!$request -or $request.attempt -cne $Attempt -or ([string](Read-EntryText (Join-Path $phases 'enable-wsl.current'))).Trim() -cne $Attempt) { exit 20 }
     } finally { $lock.Dispose() }
     try { $result = Invoke-NativeWslCommand -Arguments @('--install', '-d', 'Ubuntu-24.04', '--no-launch') -TimeoutMs 3600000 }
-    catch { $result = [pscustomobject]@{ ExitCode = -1; TimedOut = $false; Stdout = ''; Stderr = '' } }
+    catch {
+        $code = if ($_.Exception.Message -ceq 'ADDTYPE_TEMP') { 'ADDTYPE_TEMP' } else { 'WSL_INSTALL_FAILED' }
+        $result = [pscustomobject]@{ ExitCode = -1; TimedOut = $false; Stdout = ''; Stderr = ''; Code = $code }
+    }
     # Retain at most 4 KiB of UTF-8, without splitting a Unicode character.
     $text = $result.Stdout + $result.Stderr
     $utf8 = New-Object Text.UTF8Encoding $false
@@ -41,7 +44,7 @@ try {
     } catch { $features = @('unknown') }
     $outcome = if (!$result.TimedOut -and $result.ExitCode -eq 0) { 'ok' } else { 'failed' }
     $lock = Open-EntryLock $phases
-    try { Write-EntryRecord $phases $request $outcome $result.ExitCode $features $text }
+    try { Write-EntryRecord $phases $request $outcome $result.ExitCode $features $text -FailureCode (Get-EntryOptionalField $result 'Code') }
     finally { $lock.Dispose() }
     if ($outcome -eq 'ok') { exit 0 }
     exit 20
