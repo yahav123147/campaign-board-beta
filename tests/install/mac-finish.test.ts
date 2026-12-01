@@ -380,6 +380,23 @@ const link=fs.link; fs.link=async(...args)=>{await link(...args); process.kill(p
       statfs: async () => ({ bavail: 14 * 2 ** 30, bsize: 1 }) })).status).toBe(allowed ? "warn" : "fail");
   });
 
+  it.each(['exit 1', "printf 'invalid name\\n'", "printf '\\n'", "printf 'valid-name\\n'; exit 1"])("keeps finish helpers working without USER/LOGNAME when account lookup is %s", lookup => {
+    // Replace only id -un in the copied fixture, not the host account lookup.
+    const script = path.join(root, 'install/mac/finish.sh');
+    const id = fake('account-id', lookup);
+    expect(read(script)).toContain('/usr/bin/id -un');
+    write(script, read(script).replace('/usr/bin/id -un', `${quote(id)} -un`));
+    env.USER = 'caller-account'; env.LOGNAME = 'caller-account';
+    result(configure(), 'CONFIGURE_OK');
+    result(command('doctor'), 'DOCTOR_OK');
+    result(command('launcher'), 'LAUNCHER_OK');
+    result(command('first-start'), 'FIRST_START_OK');
+    for (const name of ['configure', 'doctor']) {
+      const received = JSON.parse(read(path.join(base, `${name}-call.json`))).env;
+      expect(received.USER).toBeUndefined();
+      expect(received.LOGNAME).toBeUndefined();
+    }
+  });
   // Claude Code on macOS finds its login in the Keychain by the USER account
   // name; without USER, `claude auth status` reports loggedIn false even for a
   // logged-in buyer (Job M part 2 on macos-15-intel, beta 46599883479).

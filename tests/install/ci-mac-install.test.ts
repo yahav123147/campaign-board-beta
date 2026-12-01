@@ -136,13 +136,14 @@ describe('Job M full installation with injected effects', () => {
     expect(h.rows.at(-1).step).toBe('node');
   });
 
-  it.each(['checksum', 'bootstrap-clone', 'deps', 'stand-in-login', 'uninstall', 'leftovers'])('cleans up on failure of %s', async failure => {
+  it.each(['checksum', 'bootstrap-clone', 'deps', 'stand-in-login', 'stop', 'uninstall', 'leftovers'])('cleans up on failure of %s', async failure => {
     const h = harness(), run = h.options.runner, action = h.options.actions;
     h.options.runner = async spec => { if (spec.step === failure) throw new Error('private@example.test ' + home); return run(spec); };
     h.options.actions = async (name, ctx) => { if (name === failure) throw new Error(STAND_IN_CREDENTIALS); return action(name, ctx); };
     expect(await runMacInstallation(h.options)).toBe(1);
     expect(h.events.at(-1)).toBe('cleanup');
     expect(h.output.join('\n')).not.toMatch(/private@|accessToken|fixture home/);
+    if (failure === 'stop') expect(h.events.slice(-2)).toEqual(['diagnose', 'cleanup']);
     if (failure === 'checksum') expect(h.calls.some(c => c.step === 'bootstrap-prepare')).toBe(false);
   });
 
@@ -161,17 +162,6 @@ describe('Job M full installation with injected effects', () => {
 });
 
 describe('Mac protocol, pins and environment', () => {
-  it.each([['stop', true], ['uninstall', false]])('traces a second stop only after %s fails', async (failing, traced) => {
-    const h = harness();
-    const runner = h.options.runner;
-    h.options.runner = async (spec: any) => spec.step === failing
-      ? result(spec.protocolStep, 'fail/PROTOCOL_ERROR') : runner(spec);
-    expect(await runMacInstallation(h.options)).toBe(1);
-    expect(h.events.includes('stop-trace')).toBe(traced);
-    if (traced) expect(h.events.indexOf('diagnose')).toBeLessThan(h.events.indexOf('stop-trace'));
-    expect(h.events.at(-1)).toBe('cleanup');
-  });
-
   it('reads only the single pinned bootstrap hash block', () => {
     expect(bootstrapHash(guide)).toBe('c'.repeat(64));
     expect(() => bootstrapHash(guide + guide)).toThrow();
@@ -212,6 +202,14 @@ describe('Mac protocol, pins and environment', () => {
     expect(macDiagnosticFiles(undefined, { step: 'auth-status', stdoutFile: 'auth.json', stderrFile: 'auth.err' })).toEqual([]);
     expect(macDiagnosticFiles({ step: 'doctor', stdoutFile: 'doctor.log' },
       { step: 'credential-add', stdoutFile: 'credential.log' })).toEqual(['doctor.log']);
+  });
+  it.each(['\u0000', '\u0001', '\t', '\b', '\r', '\u001b', '\u007f', '\u0085', '\u009f'])('redacts secret words split by control %j', control => {
+    for (const word of ['password', 'credential', 'email', 'organization', 'organisation', 'orgName', 'orgId', 'accountName', 'accountId', 'accessToken', 'Authorization']) {
+      const raw = `${word.slice(0, 4)}${control}${word.slice(4)}=fixture-secret`;
+      expect(redactMacTail(raw, home), JSON.stringify(raw)).toBe('[redacted]');
+    }
+    expect(redactMacTail(`organi${control}zation=fixture-secret`, home)).toBe('[redacted]');
+    expect(redactMacTail(`progress${control} ok\nnext line`, home)).toBe('progress ok\nnext line');
   });
   it('asserts every removed and intentionally kept item', () => {
     expect(() => assertLeftovers(leftovers, () => {})).not.toThrow();
@@ -280,6 +278,41 @@ function adapterHarness() {
 }
 
 describe('Mac effect adapters with fake native commands', () => {
+  it.each(['delete', 'verify', 'throw', 'file'])('attempts both credential removals and journals each success when %s fails', async failure => {
+    const h = adapterHarness();
+    await h.actions('preflight', h.ctx); await h.inventory();
+    await h.actions('stand-in-login', h.ctx);
+    const credential = home + '/.claude/.credentials.json';
+    h.contents.set(credential, STAND_IN_CREDENTIALS);
+    const journalFile = h.directory + '/owned.json';
+    h.contents.set(journalFile, JSON.stringify({ ...JSON.parse(h.contents.get(journalFile)!), credentialFile: true }));
+    const capture = h.options.capture, rm = h.files.rm;
+    let fileAttempted = false;
+    h.files.rm = async (file: string) => {
+      if (file.replaceAll('\\', '/') === credential) {
+        fileAttempted = true;
+        if (failure === 'file') throw new Error('fixture removal failure');
+      }
+      await rm(file);
+    };
+    const cleanup = createMacActions({ ...h.options, capture: async (spec: any) => {
+      if (spec.step === 'credential-remove' && failure === 'throw') throw new Error('fixture Keychain failure');
+      if ((spec.step === 'credential-remove' && failure === 'delete')
+        || (spec.step === 'credential-absent' && failure === 'verify')) return { exitCode: 1, stdout: '' };
+      return capture(spec);
+    } });
+    await expect(cleanup('cleanup', {})).rejects.toThrow();
+    expect(fileAttempted).toBe(true);
+    expect(h.contents.has(credential)).toBe(failure === 'file');
+    expect(JSON.parse(h.contents.get(journalFile)!)).toMatchObject({
+      keychain: failure !== 'file', credentialFile: failure === 'file',
+    });
+    h.files.rm = rm;
+    await createMacActions(h.options)('cleanup', {});
+    expect(h.hasKeychain()).toBe(false);
+    expect(h.contents.has(credential)).toBe(false);
+  });
+
   it.each([false, true])('verifies the installed CLI and removes owned stand-ins in a new cleanup process: file=%s', async fallback => {
     const h = adapterHarness();
     await h.actions('preflight', h.ctx); await h.inventory();

@@ -7,14 +7,15 @@ cb_server_read() {
     { IFS= read -r cb_server_digest; IFS= read -r cb_server_pid; IFS= read -r cb_server_started; IFS= read -r cb_server_port; IFS= read -r cb_server_root; } <<< "$cb_record"
 }
 cb_server_live() {
-    local cb_actual cb_try=0
+    local cb_actual cb_try=0 cb_deadline=$((SECONDS + 2))
     cb_alive "$cb_server_pid" "$cb_server_started" || return 1
     # An exiting process still answers kill(0) while its start time is already
-    # unreadable. Wait up to about 2 s for it to finish exiting; only a pid that
-    # stays alive with an unreadable identity is an error. No signal is sent here.
+    # unreadable. Re-check until a 2 s SECONDS deadline, with at most 20 sleeps
+    # of 0.1 s as a backstop. An in-flight identity probe can finish after the
+    # deadline. Only a still-alive, unreadable pid is an error; no signal is sent.
     until cb_actual=$(cb_proc_started "$cb_server_pid") && [ -n "$cb_actual" ]; do
         cb_try=$((cb_try + 1))
-        [ "$cb_try" -le 20 ] || return 2
+        [ "$SECONDS" -lt "$cb_deadline" ] && [ "$cb_try" -le 20 ] || return 2
         /bin/sleep 0.1
         cb_alive "$cb_server_pid" "$cb_server_started" || return 1
     done

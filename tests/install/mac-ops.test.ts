@@ -527,9 +527,25 @@ describe.skipIf(process.platform !== 'darwin')('Mac stop, support and uninstall'
     write(path.join(state,'server.json'),JSON.stringify({pid:99999999,started:'gone',port:4310,boardRoot:root}));
     result(run('stop'),'STOP_NOT_RUNNING'); expect(fs.existsSync(path.join(state,'server.json'))).toBe(false);
   });
+  it.each([true, false])('bounds unreadable server identity with a deadline and pass backstop: clock advances=%s', advances => {
+    const probe = spawnSync('/bin/bash', ['-c', `
+      source "$1"
+      # Unsetting SECONDS makes it an ordinary variable for a deterministic clock.
+      unset SECONDS; SECONDS=0; calls=0
+      cb_server_pid=123; cb_server_started=fixture
+      cb_alive() { calls=$((calls + 1)); ${advances ? 'SECONDS=$((SECONDS + 1));' : ''} return 0; }
+      cb_proc_started() { return 1; }
+      cb_server_live; rc=$?
+      printf '%s %s\\n' "$rc" "$calls"
+    `, 'test', path.join(root, 'install/lib/server.sh')], {env, encoding:'utf8', timeout:15000});
+    expect(probe.error).toBeUndefined(); expect(probe.status, probe.stderr).toBe(0);
+    expect(probe.stdout).toBe(advances ? '2 2\n' : '2 21\n');
+  });
   // A macOS process that is exiting still answers kill(0) but its start time
   // can be unreadable for a moment; stop must wait it out, not report
   // PROTOCOL_ERROR (Job M part 2, beta runs 46601094785 and 46605378177).
+  // This fixture reproduces the race through the fake Linux proc root; the Mac
+  // ps path is proven on both chips by beta runs 46612635163 / 46612654662.
   it('stops a server whose identity becomes unreadable while it exits',async()=>{
     const child=spawn('/bin/bash',['-c','trap \'/bin/rm -f "$STATFILE"; /bin/sleep 0.6; exit 0\' TERM; while :; do /bin/sleep 0.2; done'],
       {stdio:'ignore',env:{...process.env,STATFILE:path.join(env.CAMPAIGN_BOARD_PROC_ROOT!,'PID','stat')}}); children.push(child);

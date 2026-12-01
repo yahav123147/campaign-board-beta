@@ -141,7 +141,7 @@ function Invoke-Wsl {
     if ($case.PSObject.Properties['at'] -and $case.at -eq $script:count) {
         switch ($case.failure) {
             'timeout' { $reply.TimedOut = $true }
-            'code' { $reply.Code = 'NATIVE_UNAVAILABLE' }
+            'code' { $reply.Code = 'NATIVE_CLEANUP_FAILED' }
             'exit' { $reply.ExitCode = 1 }
             'truncated' { $reply.StdoutTruncated = $true }
             'throw' { throw 'NATIVE_ARGUMENT_INVALID' }

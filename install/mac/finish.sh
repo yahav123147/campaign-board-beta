@@ -25,9 +25,10 @@ cb_finish_init() {
     # Claude Code on macOS looks up its login in the Keychain by USER; without
     # it a logged-in buyer reads as logged out. Taken from the account itself,
     # never from the caller's environment.
-    cb_name=$(/usr/bin/id -un) || return 2
-    [[ $cb_name =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] || return 2
-    cb_env+=("USER=$cb_name" "LOGNAME=$cb_name")
+    # If lookup fails or the name is unexpected, retain the prior environment.
+    if cb_name=$(/usr/bin/id -un 2>/dev/null) && [[ $cb_name =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]]; then
+        cb_env+=("USER=$cb_name" "LOGNAME=$cb_name")
+    fi
     # Keep the existing hosted-runner resource rule through env -i. Standard
     # Apple silicon runners have less memory than the buyer minimum. Both
     # controls are required; ordinary Mac and all Linux environments stay as-is.

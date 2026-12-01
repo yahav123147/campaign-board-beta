@@ -93,7 +93,9 @@ export function assertLeftovers(items, emit) {
 export function redactMacTail(raw, home) {
   // The shared helper validates allowed home paths but deliberately retains
   // them. Job M must additionally replace the account-home spelling.
-  const hidden = raw.split(/\r?\n/).map(line => /password|credential|email|organi[sz]ation|org(?:Name|Id)|account(?:Name|Id)/i.test(line)
+  // Remove controls within each physical line before either secret filter runs.
+  const normalized = raw.split(/\r?\n/).map(line => line.replace(/[\x00-\x1f\x7f-\x9f]/g, ''));
+  const hidden = normalized.map(line => /password|credential|email|organi[sz]ation|org(?:Name|Id)|account(?:Name|Id)/i.test(line)
     ? '[redacted]' : line).join('\n');
   const safe = redactTail(hidden, home);
   if (!home) return safe;
@@ -216,11 +218,6 @@ export async function runMacInstallation({ platform, env, runner, actions, clock
     await report(failure);
     if (active === 'stand-in-login') emit('@@ci stand-in-login=failed');
     try { await diagnose(active, last, context); } catch { emit('@@ci diagnostic=unavailable'); }
-    // Stop folds every internal failure into PROTOCOL_ERROR. Evidence only: a
-    // second, traced stop (the guide's command under bash -x), redacted tail.
-    if (active === 'stop') {
-      try { await actions('stop-trace', { ...context, timeoutMs: 120000 }); } catch { emit('@@ci stop-trace=unavailable'); }
-    }
   } finally {
     try { await actions('cleanup', { ...context, timeoutMs: 90000 }); emit('@@ci cleanup=ok'); }
     catch { emit('@@ci cleanup=failed'); outcome = 1; }
@@ -425,18 +422,24 @@ export function createMacActions({ root, directory, env, capture, emit, request 
     catch { return false; }
   };
   const removeCredential = async ctx => {
+    let failed = false;
     if (journal.keychain) {
-      const r = await security('credential-remove', ['delete-generic-password', ...credentialArgs(ctx)], ctx);
-      ensure(!r.timedOut && [0, 44].includes(r.exitCode));
-      const absent = await security('credential-absent', ['find-generic-password', ...credentialArgs(ctx)], ctx);
-      ensure(absent.exitCode === 44 && !absent.timedOut);
-      journal.keychain = false; await save();
+      try {
+        const r = await security('credential-remove', ['delete-generic-password', ...credentialArgs(ctx)], ctx);
+        ensure(!r.timedOut && [0, 44].includes(r.exitCode));
+        const absent = await security('credential-absent', ['find-generic-password', ...credentialArgs(ctx)], ctx);
+        ensure(absent.exitCode === 44 && !absent.timedOut);
+        journal.keychain = false; await save();
+      } catch { failed = true; }
     }
     if (journal.credentialFile) {
-      // This exact path was reserved by preflight and journaled before creation.
-      await fs.rm(path.join(ctx.home, '.claude/.credentials.json'), { force: true });
-      journal.credentialFile = false; await save();
+      try {
+        // This exact path was reserved by preflight and journaled before creation.
+        await fs.rm(path.join(ctx.home, '.claude/.credentials.json'), { force: true });
+        journal.credentialFile = false; await save();
+      } catch { failed = true; }
     }
+    ensure(!failed, 'CI_MAC_CREDENTIAL_CLEANUP');
   };
   const boardProbe = async (ctx, budget) => {
     const deadline = clock.now() + Math.min(budget, ctx.timeoutMs);
@@ -628,15 +631,6 @@ export function createMacActions({ root, directory, env, capture, emit, request 
           await clock.sleep(250);
         }
         throw new Error('CI_MAC_LAUNCHER_EXIT');
-      }
-      case 'stop-trace': {
-        const r = await run('stop-trace', '/bin/bash', ['-x', ctx.board, 'stop'], ctx, 120000);
-        emit(`@@ci stop-trace-exit=${Number.isInteger(r.exitCode) ? r.exitCode : 'none'}`);
-        for (const file of [r.stdoutFile, r.stderrFile].filter(Boolean)) {
-          const raw = (await readBounded(file, true, 12288)).text;
-          for (const line of redactMacTail(raw, ctx.home).split('\n')) emit('@@ci stop-trace=' + JSON.stringify(line));
-        }
-        return;
       }
       case 'remove-stand-in': await removeCredential(ctx); return;
       case 'leftovers': {

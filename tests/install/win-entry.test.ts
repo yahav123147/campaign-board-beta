@@ -417,25 +417,61 @@ exit 0
     const stale = await run(shell, f, path.join(f.release, "install/windows/elevated-wsl-install.ps1"), ["-Attempt", "f".repeat(32)]);
     expect(stale.code).toBe(20); expect(stale.stdout).toBe(""); expect(await fs.readFile(filename)).toEqual(before);
   });
-  it.each(["ADDTYPE_TEMP", "PRIVATE_DIAGNOSTIC"])("preserves the elevated compiler failure and allowlists other errors (%s)", async error => {
+  it.each(["ADDTYPE_TEMP", "NATIVE_UNAVAILABLE", "NATIVE_UNAVAILABLE_CODE", "PRIVATE_DIAGNOSTIC"] as const)("preserves the elevated native failure and allowlists other errors (%s)", async error => {
     // Strict mode needs an explicit empty distro list: a missing lxss.json reads as @($null).
     const f = await fixture(), script = await board(f); await elevation(f, "wrapper"); await registry(f, []);
     const worker = path.join(f.release, "install/windows/elevated-wsl-install.ps1");
     const source = await fs.readFile(worker, "utf8");
     const entry = ". (Join-Path $PSScriptRoot 'lib/entry.ps1')";
     expect(source).toContain(entry);
-    await fs.writeFile(worker, source.replace(entry, `${entry}\nfunction Invoke-NativeWslCommand { throw '${error}' }`));
+    const failure = error === 'NATIVE_UNAVAILABLE_CODE' ? "return @{ Code = 'NATIVE_UNAVAILABLE'; ExitCode = -1; TimedOut = $false; Stdout = ''; Stderr = '' }" : `throw '${error}'`;
+    await fs.writeFile(worker, source.replace(entry, `${entry}\nfunction Invoke-NativeWslCommand { ${failure} }`));
     // Compiler failure must also take priority over an unrelated pending reboot.
-    if (error === "ADDTYPE_TEMP") await fs.writeFile(path.join(f.env.CAMPAIGN_BOARD_REG_ROOT, "features.json"), JSON.stringify(["EnablePending"]));
+    if (error !== "PRIVATE_DIAGNOSTIC") await fs.writeFile(path.join(f.env.CAMPAIGN_BOARD_REG_ROOT, "features.json"), JSON.stringify(["EnablePending"]));
     result(await run(shell, f, script, ["enable-wsl"], {}, true), "UAC_STARTED", 30);
     const record = await awaitCompletion(f);
-    const code = error === "ADDTYPE_TEMP" ? error : "WSL_INSTALL_FAILED";
-    expect(record).toMatchObject({ state: "failed", status: "fail", code, exitCode: error === "ADDTYPE_TEMP" ? 20 : -1, output: "" });
+    const code = error === "PRIVATE_DIAGNOSTIC" ? "WSL_INSTALL_FAILED" : error === "NATIVE_UNAVAILABLE_CODE" ? "NATIVE_UNAVAILABLE" : error;
+    expect(record).toMatchObject({ state: "failed", status: "fail", code, exitCode: error === "PRIVATE_DIAGNOSTIC" ? -1 : 20, output: "" });
     expect(record.last).toContain(`code=${code} `);
     expect(JSON.stringify(record)).not.toContain("PRIVATE_DIAGNOSTIC");
     const foreground = await run(shell, f, script, ["wait-enable-wsl"], {}, true);
     result(foreground, code, 20);
     expect(foreground.stdout).toContain(messages[code]);
+  });
+  it.each([1, 2, 3].flatMap(at => ["throw", "code", "other", "cleanup"].map(mode => ({ at, mode }))))("preserves native failure at entry call $at ($mode)", async ({ at, mode }) => {
+    const f = await fixture(), script = await board(f); await registry(f);
+    const entry = ". (Join-Path $PSScriptRoot 'lib/network.ps1')";
+    const source = await fs.readFile(script, "utf8");
+    const failure = mode === "throw" ? "throw 'NATIVE_UNAVAILABLE'" : mode === "other" ? "throw 'OTHER'" : mode === "cleanup" ? "$r.Code = 'NATIVE_CLEANUP_FAILED'; $r.ExitCode = -1" : "$r.Code = 'NATIVE_UNAVAILABLE'; $r.ExitCode = -1";
+    await fs.writeFile(script, source.replace(entry, `${entry}
+$script:nativeCalls = 0
+function Invoke-Native {
+    $script:nativeCalls++
+    $r = @{ Code = $null; ExitCode = 0; TimedOut = $false; Stdout = 'VERSION_ID="24.04"'; Stderr = '' }
+    if ($script:nativeCalls -eq ${at}) { ${failure} }
+    return $r
+}`));
+    const code = mode === "cleanup" ? ["WSL_MISSING", "DISTRO_VERSION", "DISTRO_FAILED"][at - 1] : mode === "other" ? "ENTRY_STATE" : "NATIVE_UNAVAILABLE";
+    const needUser = mode === "cleanup" && at === 1;
+    const output = await run(shell, f, script, ["distro"], {}, true);
+    result(output, code, needUser ? 10 : 20);
+    expect(output.stdout).toContain(`status=${needUser ? "need-user" : "fail"} code=${code}`);
+  });
+  it("stops enable-wsl before writing a request or invoking elevation when the native helper is unavailable", async () => {
+    const f = await fixture(), script = await board(f); await registry(f, []); await elevation(f);
+    const entry = ". (Join-Path $PSScriptRoot 'lib/network.ps1')";
+    const source = await fs.readFile(script, "utf8");
+    expect(source).toContain(entry);
+    await fs.writeFile(script, source.replace(entry, `${entry}
+function Invoke-Native { @{ Code = 'NATIVE_UNAVAILABLE'; ExitCode = -1; TimedOut = $false; Stdout = ''; Stderr = '' } }`));
+    const output = await run(shell, f, script, ["enable-wsl"], {}, true);
+    result(output, "NATIVE_UNAVAILABLE", 20);
+    expect(output.stdout).toContain("status=fail code=NATIVE_UNAVAILABLE");
+    for (const filename of ["enable-wsl.request.json", "enable-wsl.current"]) {
+      await expect(fs.stat(path.join(f.state, "phases", filename))).rejects.toMatchObject({ code: "ENOENT" });
+    }
+    // The elevation fixture writes this marker immediately when invoked.
+    await expect(fs.stat(path.join(f.env.CAMPAIGN_BOARD_REG_ROOT, "elevated.json"))).rejects.toMatchObject({ code: "ENOENT" });
   });
   it("runs the elevated wrapper through encoded text and records bounded output", async () => {
     const f = await fixture(), script = await board(f); await elevation(f, "wrapper");
