@@ -203,7 +203,10 @@ export async function runMacInstallation({ platform, env, runner, actions, clock
     emit(`@@ci first-start-mode=${terminal ? 'terminal' : 'background'}`);
     await action('preview-fixture', 'landing build and two preview HTTP 200 markers');
     await action('worker-evidence', 'real launchd caller-group kill and main-worker kill recovery');
-    await board('stop'); await action('settle-launcher');
+    // Evidence: the guide's stop runs under bash -x (stderr stays in a private
+    // file; diagnose prints only its redacted tail when stop fails).
+    await command('stop', '/bin/bash', ['-x', context.board, 'stop'], 2 * MINUTE, 'stop', EXPECTED.stop);
+    await action('settle-launcher');
     await board('uninstall-preview', ['uninstall'], 'uninstall');
     await board('uninstall', ['uninstall', '--yes'], 'uninstall', EXPECTED.uninstall, 3 * MINUTE);
     await action('remove-stand-in');

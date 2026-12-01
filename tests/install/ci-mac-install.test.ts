@@ -94,7 +94,9 @@ describe('Job M full installation with injected effects', () => {
       expect(call.timeoutMs).toBeGreaterThan(0);
       expect(call.timeoutMs).toBeLessThanOrEqual(600000);
       expect(call.env.CAMPAIGN_BOARD_TEST).toBeUndefined();
-      if (call.protocolStep && !call.step.startsWith('bootstrap-')) expect(call.executable).toBe(`${home}/campaign-board/board.sh`);
+      // stop is the same guide command, traced by bash -x for evidence.
+      if (call.step === 'stop') expect([call.executable, ...call.args]).toEqual(['/bin/bash', '-x', `${home}/campaign-board/board.sh`, 'stop']);
+      else if (call.protocolStep && !call.step.startsWith('bootstrap-')) expect(call.executable).toBe(`${home}/campaign-board/board.sh`);
     }
     expect(h.calls.some(c => c.args.includes('claude-login'))).toBe(false);
     expect(h.events.indexOf('answers')).toBeGreaterThan(h.events.indexOf('answers-ready'));
