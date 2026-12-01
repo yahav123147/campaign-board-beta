@@ -166,6 +166,12 @@ Reason: There is no approved repair for process containment; bypassing it is uns
 
 `board.sh start python` then `board.sh wait python`, then `board.sh doctor`. At most two attempts, then `board.sh support-bundle --reveal`.
 
+## python-sandbox
+
+החלק שבונה את העמודים לא מצליח להפעיל את כלי התמונות בבטחה. ננסה להתקין שוב את כלי התמונות ולבדוק שוב.
+
+`board.sh start python` then `board.sh wait python` until terminal, then `board.sh doctor`. If this id still fails, run `board.sh support-bundle --reveal` and stop.
+
 ## stage5-native-sandbox
 
 אין כאן תיקון אוטומטי בטוח. נכין קובץ לעזרה.

@@ -301,66 +301,21 @@ console.log(JSON.stringify({ node: process.execPath, claude: process.env.CAMPAIG
   data: env.CAMPAIGN_COUNCIL_DATA_DIR, profile: env.CAMPAIGN_COUNCIL_CLIENT_PROFILE }));
 `;
 
-// The product doctor currently checks Python imports and sandbox-exec presence,
-// but has no python-sandbox id. This separate CI probe exercises the installed
-// runtime and actual product read grants without changing the product report.
+// Job M uses the buyer doctor's probe and additionally requires the installed
+// venv and installer-owned read grants. Keep its strict boundary assertion.
 export const PYTHON_PROBE_SCRIPT = String.raw`
-import fs from 'node:fs/promises';
-import path from 'node:path';
-import { spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
-let folder;
 try {
   if (process.platform !== 'darwin') throw new Error();
   const root = process.cwd();
-  const { importTypeScriptModule, resolveDoctorPython } = await import(pathToFileURL(root + '/scripts/doctor.mjs'));
-  const { buildMacProcessSandboxProfile } = await importTypeScriptModule(root, 'orchestrator/processSandbox');
-  const { installerSandboxReads } = await importTypeScriptModule(root, 'orchestrator/installerSandboxReads');
-  const python = resolveDoctorPython();
-  if (!path.isAbsolute(python)) throw new Error();
-  const venv = path.dirname(path.dirname(python));
-  const reads = installerSandboxReads(venv);
-  if (!reads.length) throw new Error();
-  folder = await fs.mkdtemp(path.join(process.argv[2], 'python-sandbox-'));
-  const allowed = path.join(folder, 'allowed');
-  await fs.mkdir(allowed, { mode: 0o700 });
-  const denied = path.join(folder, 'denied.txt');
-  await fs.writeFile(denied, 'private fixture', { mode: 0o600 });
-  const script = path.join(allowed, 'probe.py');
-  await fs.writeFile(script, [
-    'import pathlib, sys',
-    'import PIL, numpy, scipy, certifi',
-    'allowed, denied = map(pathlib.Path, sys.argv[1:])',
-    'target = allowed / "output.txt"',
-    'target.write_text("sandbox fixture")',
-    'assert target.read_text() == "sandbox fixture"',
-    'for operation in (lambda: denied.read_text(), lambda: denied.write_text("escaped")):',
-    '    try: operation()',
-    '    except PermissionError: pass',
-    '    else: raise RuntimeError("sandbox boundary failed")',
-    'print("CI_PYTHON_SANDBOX_OK")',
-  ].join('\n'), { mode: 0o600 });
-  const profile = buildMacProcessSandboxProfile(await fs.realpath(python), {
-    readPaths: [venv, ...reads, allowed], writePaths: [allowed], network: 'none', workingDirectory: allowed,
+  const { probePythonSandbox } = await import(pathToFileURL(root + '/scripts/doctor.mjs'));
+  const result = await probePythonSandbox(root, {
+    tempRoot: process.argv[2], requireInstallerReads: true,
   });
-  // Retain the venv spelling when invoking Python so pyvenv.cfg is honored;
-  // Seatbelt's executable permission uses the resolved interpreter identity.
-  const passed = await new Promise(resolve => {
-    let output = '', timer;
-    const child = spawn('/usr/bin/sandbox-exec', ['-p', profile, python, '-I', '-B', script, allowed, denied], {
-      cwd: allowed, env: { PATH: '/usr/bin:/bin', HOME: allowed, TMPDIR: allowed }, stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    child.stdout.on('data', chunk => { if (output.length < 4096) output += chunk; process.stdout.write(chunk); });
-    child.stderr.on('data', chunk => process.stderr.write(chunk));
-    child.once('error', () => { clearTimeout(timer); resolve(false); });
-    child.once('close', code => { clearTimeout(timer); resolve(code === 0 && output.trim() === 'CI_PYTHON_SANDBOX_OK'); });
-    timer = setTimeout(() => { child.kill('SIGKILL'); resolve(false); }, 30000);
-  });
-  if (!passed || await fs.readFile(denied, 'utf8') !== 'private fixture') throw new Error();
+  if (!result.ok) throw new Error();
+  console.log('CI_PYTHON_SANDBOX_OK');
 } catch {
   process.exitCode = 1;
-} finally {
-  if (folder) await fs.rm(folder, { recursive: true, force: true });
 }
 `;
 

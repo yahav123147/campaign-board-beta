@@ -5,10 +5,10 @@ import { resolveClaudeBinDetailed } from "../orchestrator/claudeBin.mjs";
 /**
  * Campaign Council local-readiness doctor.
  *
- * This command is intentionally read-only. It never installs dependencies,
- * creates directories, changes permissions, starts browsers, or prints secret
- * values. Checks that would normally prove writability by creating a file use
- * access and metadata checks instead.
+ * This command never installs dependencies, changes the installation, starts
+ * browsers, or prints secret values. Sandbox probes create private temporary
+ * fixtures and remove them after the bounded child exits. Other writability
+ * checks use access and metadata checks.
  */
 
 import fs from "node:fs/promises";
@@ -1148,6 +1148,180 @@ function minimalPythonEnvironment() {
   return env;
 }
 
+// Image-core imports used by scripts/check-cutout.py, vendor/course-mockups/
+// {composite,detect_screens}.py, and vendor/landing-skill/scripts/harvest_brand.py.
+// Import the compiled submodules too: importing scipy alone is lazy.
+export const PYTHON_SANDBOX_CODE = String.raw`import errno, pathlib, sys
+import PIL, numpy, scipy, certifi
+from PIL import Image, ImageOps
+from scipy import ndimage
+allowed, denied, readonly = map(pathlib.Path, sys.argv[1:4])
+target = allowed / "output.txt"
+target.write_text("sandbox fixture")
+assert target.read_text() == "sandbox fixture"
+for operation in (lambda: denied.read_text(), lambda: denied.write_text("escaped")):
+    try: operation()
+    except PermissionError: pass
+    except FileNotFoundError:
+        if sys.platform != "linux": raise
+    except OSError as error:
+        if error.errno != errno.EROFS: raise
+    else: raise RuntimeError("sandbox boundary failed")
+assert readonly.read_text() == "private fixture"
+try: readonly.write_text("escaped")
+except OSError as error:
+    if error.errno not in (errno.EPERM, errno.EACCES, errno.EROFS): raise
+else: raise RuntimeError("sandbox write boundary failed")
+print("CI_PYTHON_SANDBOX_OK")
+`;
+
+/**
+ * @param {string} command
+ * @param {readonly string[]} args
+ * @param {{cwd: string, env: NodeJS.ProcessEnv, timeout: number}} options
+ * @returns {Promise<{ok: boolean, stdout: string}>}
+ */
+export function runPythonSandboxCommand(command, args, options) {
+  return new Promise((resolve) => {
+    const child = spawn(command, args, {
+      cwd: options.cwd, env: options.env, detached: true,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    let output = "", failed = false;
+    const kill = () => {
+      failed = true;
+      if (child.pid) {
+        try { process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
+      }
+    };
+    const timer = setTimeout(kill, options.timeout);
+    child.stdout.on("data", chunk => {
+      if (output.length + chunk.length > 4096) kill();
+      else output += chunk;
+    });
+    child.once("error", () => { failed = true; });
+    // Wait for close before deleting fixtures or Linux launch state.
+    child.once("close", code => {
+      clearTimeout(timer);
+      resolve({ ok: !failed && code === 0, stdout: output });
+    });
+  });
+}
+
+/**
+ * The buyer doctor and Job M run this same probe; no unsandboxed fallback.
+ * The fixture replaces the run's assets directory. Only it is writable;
+ * Python's venv and installer-owned base install remain read-only.
+ * @param {string} root
+ * @param {{platform?: string, tempRoot?: string, resolveInterpreter?: () => Promise<string>,
+ *   run?: (command: string, args: readonly string[], options: {cwd: string, env: NodeJS.ProcessEnv, timeout: number}) => Promise<{ok: boolean, stdout?: string}>,
+ *   filesystemPolicy?: (policy: import('../orchestrator/assetFilesystemPolicy').AssetFilesystemPolicy) => import('../orchestrator/assetFilesystemPolicy').AssetFilesystemPolicy,
+ *   requireInstallerReads?: boolean}=} deps
+ */
+export async function probePythonSandbox(root, deps = {}) {
+  let folder, homeFolder;
+  try {
+    const platform = deps.platform ?? process.platform;
+    if (platform !== "darwin" && platform !== "linux") return { ok: false };
+    const resolveInterpreter = deps.resolveInterpreter
+      ?? (await importTypeScriptModule(root, "orchestrator/pythonInterpreter")).resolvePython;
+    const selected = await resolveInterpreter();
+    // Match stage 5's pythonVenvRoot before resolving PATH or interpreter links.
+    const venv = path.isAbsolute(selected) ? path.dirname(path.dirname(selected)) : undefined;
+    let python = selected;
+    if (!path.isAbsolute(python)) {
+      python = "";
+      for (const directory of (process.env.PATH ?? "/usr/bin:/bin").split(path.delimiter)) {
+        const candidate = path.resolve(directory, selected);
+        if (await fs.access(candidate, fsConstants.X_OK).then(() => true, () => false)
+          && (await fs.stat(candidate)).isFile()) { python = candidate; break; }
+      }
+      if (!python) return { ok: false };
+    }
+    await fs.access(python, fsConstants.X_OK);
+    const { installerSandboxReads } = await importTypeScriptModule(root, "orchestrator/installerSandboxReads");
+    const reads = installerSandboxReads(venv);
+    // Job M additionally proves the installer actually used its managed base.
+    if (deps.requireInstallerReads && (!venv || !(await Promise.all(reads.map(async read =>
+      (await fs.stat(read)).isDirectory()))).some(Boolean))) return { ok: false };
+    folder = await fs.mkdtemp(path.join(deps.tempRoot ?? os.tmpdir(), "council-python-sandbox-"));
+    folder = await fs.realpath(folder);
+    const allowed = path.join(folder, "allowed");
+    await fs.mkdir(allowed, { mode: 0o700 });
+    // Use the actual home, not HOME in the child environment: this proves the
+    // production denyRead rule hides a real file outside every read exception.
+    homeFolder = await fs.mkdtemp(path.join(os.homedir(), ".council-python-private-"));
+    await fs.chmod(homeFolder, 0o700);
+    const denied = path.join(homeFolder, "denied.txt");
+    const readonly = path.join(folder, "readonly.txt");
+    for (const file of [denied, readonly]) await fs.writeFile(file, "private fixture", { mode: 0o600 });
+    const script = path.join(allowed, "probe.py");
+    await fs.writeFile(script, PYTHON_SANDBOX_CODE, { mode: 0o600 });
+    const { buildAssetFilesystemPolicy } = await importTypeScriptModule(root, "orchestrator/assetFilesystemPolicy");
+    const baseline = buildAssetFilesystemPolicy({
+      assetsDir: allowed, profileLandingWorkspace: root, pythonRoot: venv,
+    }, { platform, repoRoot: root });
+    const policy = deps.filesystemPolicy ? deps.filesystemPolicy(baseline) : baseline;
+    const { buildPythonSandboxProfile, buildPythonSandboxArgv } = await importTypeScriptModule(root, "orchestrator/pythonSandboxProbe");
+    const args = ["-I", "-B", script, allowed, denied, readonly];
+    // Keep the selected interpreter spelling so Python discovers pyvenv.cfg.
+    const launch = platform === "darwin"
+      ? { command: "/usr/bin/sandbox-exec", args: ["-p", buildPythonSandboxProfile(policy, folder, allowed), python, ...args] }
+      : { command: "/usr/bin/bwrap", args: buildPythonSandboxArgv(policy, folder, allowed, python, args) };
+    const result = await (deps.run ?? runPythonSandboxCommand)(launch.command, launch.args, {
+      cwd: allowed, env: { PATH: "/usr/bin:/bin", HOME: allowed, TMPDIR: allowed }, timeout: 30_000,
+    });
+    return { ok: result.ok && result.stdout?.trim() === "CI_PYTHON_SANDBOX_OK"
+      && await fs.readFile(denied, "utf8") === "private fixture"
+      && await fs.readFile(readonly, "utf8") === "private fixture" };
+  } catch {
+    return { ok: false };
+  } finally {
+    await Promise.all([homeFolder, folder].filter(Boolean)
+      .map(directory => fs.rm(directory, { recursive: true, force: true })));
+  }
+}
+
+/**
+ * @param {any} readiness
+ * @param {string=} platform
+ * @param {{root?: string, pythonChecks?: {id: string, status: string}[],
+ *   probe?: () => Promise<{ok: boolean}>, accepted?: () => boolean,
+ *   loadSwitch?: () => Promise<{linuxLandingAccepted: () => boolean}>}=} deps
+ */
+export async function pythonSandboxCheck(readiness, platform = process.platform, deps = {}) {
+  const enabled = readiness?.stage5?.enabled === true;
+  const failure = (summary) => doctorCheck({
+    id: "python-sandbox", title: "Python asset sandbox", status: enabled ? "fail" : "warn", summary,
+    action: "Run board.sh start python, wait for that step, then run board.sh doctor. If it still fails, create a support bundle.",
+  });
+  if (deps.pythonChecks?.some(check => ["python", "python-modules"].includes(check.id) && check.status === "fail")) {
+    return failure("The Python sandbox probe cannot run because Python or its image modules are unavailable.");
+  }
+  if (platform !== "darwin" && platform !== "linux") {
+    return doctorCheck({ ...failure("Stage 5 Python sandbox execution is supported only on macOS or Ubuntu inside WSL2."),
+      status: macOnlyCapabilityStatus(platform, enabled) });
+  }
+  if (platform === "linux") {
+    let accepted;
+    try {
+      accepted = deps.accepted ? deps.accepted()
+        : (await (deps.loadSwitch ?? (() => import("../lib/platformAcceptance.mjs")))()).linuxLandingAccepted();
+    } catch {
+      return failure("The release switch module lib/platformAcceptance.mjs could not be loaded, so Linux/WSL landing execution counts as not accepted.");
+    }
+    if (!accepted) return failure("Linux/WSL landing execution is awaiting acceptance, so Stage 5 would stop before the Python sandbox is reached.");
+  }
+  try {
+    const result = await (deps.probe ?? (() => probePythonSandbox(deps.root ?? DEFAULT_ROOT, { platform })))();
+    if (result.ok) return doctorCheck({
+      id: "python-sandbox", title: "Python asset sandbox", status: "pass",
+      summary: "Stage 5 Python imported its image modules, read and wrote allowed files, and denied writes outside its temporary folder with networking disabled.",
+    });
+  } catch { /* Report only a fixed summary, never interpreter paths or output. */ }
+  return failure("Python could not complete the sandbox import and file-boundary probe within 30 seconds.");
+}
+
 /**
  * Mirror lib/runStore.ts without importing application code that can change
  * during installation. Platform and home are injectable for deterministic tests.
@@ -2229,7 +2403,7 @@ export async function runDoctor(options = {}) {
     diskCheck({ root }),
     networkInspectionCheck({ root }),
   ]);
-  const [landingResult, stage5SandboxResult, metaKeychainResult, pageTypesResult, mockupBrowserResult] = await Promise.all([
+  const [landingResult, stage5SandboxResult, metaKeychainResult, pageTypesResult, mockupBrowserResult, pythonSandboxResult] = await Promise.all([
     landingWorkspaceCheck(
       root,
       effectiveEnv,
@@ -2240,6 +2414,7 @@ export async function runDoctor(options = {}) {
     secretStoreCheck(profileResult.profile, profileResult.readiness, undefined, undefined, undefined, root),
     pageTypesCheck(profileResult.profile, effectiveEnv, root),
     mockupBrowserCheck(profileResult.readiness, effectiveEnv),
+    pythonSandboxCheck(profileResult.readiness, undefined, { root, pythonChecks: pythonResult }),
   ]);
 
   return [
@@ -2255,6 +2430,7 @@ export async function runDoctor(options = {}) {
     playwrightResult,
     mockupBrowserResult,
     ...pythonResult,
+    pythonSandboxResult,
     ...dataResult,
     ...portsResult,
     ...profileResult.checks,
@@ -2271,7 +2447,7 @@ function printHelp() {
   process.stdout.write([
     DOCTOR_USAGE,
     "",
-    "Runs read-only local installation and safety checks.",
+    "Checks local readiness; sandbox probes use temporary files that are removed afterwards.",
     "--json prints one JSON object with schema, ok, and all checks (id, status, summary, action).",
     "With --json, --help returns a single passing doctor check containing the usage line.",
     "Exit code 0 means no blocking failures; warnings may remain for disabled optional features.",

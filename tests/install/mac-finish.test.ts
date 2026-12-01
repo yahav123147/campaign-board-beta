@@ -486,6 +486,14 @@ const link=fs.link; fs.link=async(...args)=>{await link(...args); process.kill(p
     const r = command("doctor"); result(r, "DOCTOR_FAIL", 20);
     expect(r.stdout).toBe("@@board step=doctor status=fail code=DOCTOR_FAIL\n");
   });
+  it("explains Python sandbox failure using only the Hebrew catalog line", () => {
+    write(path.join(base, "doctor-json"), JSON.stringify({ schema: 1, ok: false,
+      checks: [{ id: "python-sandbox", status: "fail", summary: "private-canary", action: "UNTRUSTED" }] }));
+    const r = command("doctor"); result(r, "DOCTOR_FAIL", 20);
+    const catalog = JSON.parse(read(path.join(root, "install/messages-he.json")));
+    expect(r.stdout).toContain(catalog["doctor.fail.python-sandbox"]);
+    expect(r.stdout).not.toMatch(/python-sandbox|private-canary|UNTRUSTED/);
+  });
   it("bounds a hung doctor and removes its temporary output", () => {
     const script = path.join(root, "install/mac/finish.sh");
     expect(read(script)).toContain("cb_mac_foreground_bound 90 cb_doctor_body");

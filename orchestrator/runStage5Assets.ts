@@ -1,7 +1,6 @@
 import path from "node:path";
 import fs from "node:fs/promises";
-import os from "node:os";
-import { installerSandboxReads } from "./installerSandboxReads";
+import { buildAssetFilesystemPolicy, type AssetFilesystemPolicyArgs } from "./assetFilesystemPolicy";
 import { createHash, randomUUID } from "node:crypto";
 import { resolvedAgentTimeoutMs, spawnAgent } from "./spawnAgent";
 import { loadAgents } from "./loadAgents";
@@ -171,52 +170,16 @@ export function pythonVenvRoot(python: string): string | undefined {
   return path.dirname(path.dirname(python));
 }
 
-export function buildAssetSandboxSettings(args: {
-  assetsDir: string;
-  profileLandingWorkspace: string;
-  referenceDir?: string;
+export function buildAssetSandboxSettings(args: AssetFilesystemPolicyArgs & {
   allowedDomains: readonly string[];
-  /** Read-only directories this run adds, like the harvest of a direct run. */
-  extraReadDirs?: readonly string[];
-  /**
-   * The root of the python venv resolvePython() picked (the parent of its
-   * bin/ dir), when the interpreter lives under the home directory. Its
-   * site-packages (Pillow, certifi) must be readable inside the sandbox,
-   * which otherwise denies the whole home directory. Never a wildcard: only
-   * this one resolved root is added.
-   */
-  pythonRoot?: string;
 }): Readonly<Record<string, unknown>> {
-  const repoScripts = path.join(process.cwd(), "scripts");
-  const vendorLandingSkillScripts = path.join(process.cwd(), "vendor", "landing-skill", "scripts");
-  const skillRoot = path.join(args.profileLandingWorkspace, ".agents", "skills");
-  const nodeModules = path.join(args.profileLandingWorkspace, "node_modules");
-  const browserCache = path.join(os.homedir(), "Library", "Caches", "ms-playwright");
-  const allowRead = [
-    path.resolve(args.assetsDir),
-    path.resolve(repoScripts),
-    path.resolve(vendorLandingSkillScripts),
-    path.resolve(skillRoot),
-    path.resolve(nodeModules),
-    ...(args.referenceDir ? [path.resolve(args.referenceDir)] : []),
-    ...(args.extraReadDirs ?? []).map((dir) => path.resolve(dir)),
-    ...(args.pythonRoot ? [path.resolve(args.pythonRoot)] : []),
-    ...installerSandboxReads(args.pythonRoot),
-    ...(process.platform === "darwin" ? [browserCache] : []),
-  ];
-
   return {
     sandbox: {
       enabled: true,
       failIfUnavailable: true,
       autoAllowBashIfSandboxed: true,
       allowUnsandboxedCommands: false,
-      filesystem: {
-        // WSL host integration must remain outside the Bash tool's reach.
-        // Do not rely on the operator's Windows filesystem being private.
-        denyRead: [os.homedir(), ...(process.platform === "linux" ? ["/mnt", "/media", "/init", "/run/WSL"] : [])],
-        allowRead,
-      },
+      filesystem: buildAssetFilesystemPolicy(args),
       network: {
         allowedDomains: [...new Set(args.allowedDomains)],
         allowLocalBinding: false,

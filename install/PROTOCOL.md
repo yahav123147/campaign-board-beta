@@ -433,14 +433,16 @@ the old child's disappearance and empty old group before a replacement attempt.
 The driver runs and inspects their JSON results with
 `CAMPAIGN_BOARD_REAL_LAUNCHD=1`; no product fault hooks are used in installation.
 
-This revision of the product doctor has no `python-sandbox` check id: it checks
-Python/modules and the native sandbox executable's presence. Job M therefore
-runs a separate CI-only Python probe after validating the doctor report. It
-uses the installed checkout's `buildMacProcessSandboxProfile` and
-`installerSandboxReads` grants, the installed venv interpreter, and real
-sandbox-exec. It requires imports and allowed I/O to succeed and both reading
-and writing an existing outside fixture to raise PermissionError. It never
-adds a synthetic pass to a product doctor report or runs an unsandboxed fallback.
+The product doctor includes `python-sandbox`, using the stage 5.2 interpreter
+resolver and the installed checkout's `buildMacProcessSandboxProfile` with
+`installerSandboxReads` grants on macOS. It imports Pillow, numpy, scipy
+(including ndimage), and certifi with `-I -B`, proves allowed file I/O and
+denied outside writes, and disables networking. The 30-second child bound
+kills the probe before its private temporary fixtures are removed. Job M
+calls this same probe and additionally requires an installed venv and
+installer-owned read grants. Both reading and writing its hidden outside
+fixture must raise PermissionError on macOS; a readable, read-only fixture
+must also reject writes. No synthetic pass or unsandboxed fallback is used.
 
 An image-preinstalled Claude is recorded with `@@ci claude-preinstalled=1` and
 temporarily quarantined so the installation path is exercised, then restored
@@ -689,6 +691,23 @@ Only `DOCTOR_OK`, `DOCTOR_FAIL` and `doctor.fail` catalog notes with validated
 check ids reach the caller. Doctor summaries, actions and filesystem diagnostics
 are discarded. Creation and cleanup failures return `DOCTOR_FAIL`; an exit
 trap removes the temporary report on normal, failed and catchable signal exits.
+
+`python-sandbox` is reported exactly once alongside `python` and
+`python-modules`. A successful probe passes even with stage 5 disabled; a
+failure is `fail` when stage 5 is enabled and `warn` otherwise. Missing Python
+or failing image modules produce one causal line without starting the probe.
+Unsupported platforms follow the stage 5 capability policy. Linux, including
+the Windows/WSL doctor path, checks `platformAcceptance` first and uses the
+stage 5 bubblewrap launcher with the same venv and installer read grants,
+one writable temporary directory, and networking disabled. A closed or
+unreadable release switch follows the stage 5 warn/fail policy. Hidden files
+may be absent from the Linux namespace; writes to the visible read-only fixture
+must still be denied. The new check never includes paths or child output in
+its summary. `finish.mjs doctor-result` accepts validated ids without an
+allowlist; the shared Mac/Linux finish path maps this id to the plain Hebrew
+`doctor.fail.python-sandbox` catalog line. Repair is `board.sh start python`,
+`board.sh wait python`, then `board.sh doctor`; continued failure goes to
+`board.sh support-bundle --reveal`.
 
 `board.sh launcher` generates the one catalog-named `.command` file on the
 account Desktop, or in the account home if that write fails (`LAUNCHER_HOME`

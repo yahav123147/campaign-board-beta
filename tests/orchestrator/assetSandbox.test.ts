@@ -2,8 +2,26 @@ import path from "node:path";
 import os from "node:os";
 import { describe, expect, it } from "vitest";
 import { buildAssetSandboxSettings } from "@/orchestrator/runStage5Assets";
+import { buildAssetFilesystemPolicy } from "@/orchestrator/assetFilesystemPolicy";
 
 describe("Stage 5 asset sandbox", () => {
+  it("uses the same filesystem policy as the doctor, including every optional grant", () => {
+    const args = {
+      assetsDir: "/safe/assets", profileLandingWorkspace: "/safe/landing",
+      referenceDir: "/safe/reference", extraReadDirs: ["/safe/harvest"],
+      pythonRoot: "/safe/venv", allowedDomains: [],
+    };
+    const settings = buildAssetSandboxSettings(args) as { sandbox: { filesystem: unknown } };
+    expect(settings.sandbox.filesystem).toEqual(buildAssetFilesystemPolicy(args));
+    expect(buildAssetFilesystemPolicy(args).allowRead).toEqual([
+      "/safe/assets", path.join(process.cwd(), "scripts"),
+      path.join(process.cwd(), "vendor/landing-skill/scripts"),
+      "/safe/landing/.agents/skills", "/safe/landing/node_modules", "/safe/reference",
+      "/safe/harvest", "/safe/venv",
+      ...(process.platform === "darwin" ? [path.join(os.homedir(), "Library/Caches/ms-playwright")] : []),
+    ]);
+  });
+
   it("fails closed, blocks unsandboxed commands, and scopes network/read access", () => {
     const settings = buildAssetSandboxSettings({
       assetsDir: "/safe/run/assets",
