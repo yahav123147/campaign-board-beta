@@ -96,12 +96,42 @@ describe("shared Python sandbox probe", () => {
       expect(await fs.readFile(args[5], "utf8")).toBe(PYTHON_SANDBOX_CODE);
       return { ok, code: ok ? 0 : 1, stdout: ok ? "CI_PYTHON_SANDBOX_STARTED\nCI_PYTHON_SANDBOX_OK\n" : "CI_PYTHON_SANDBOX_STARTED\nCI_PYTHON_SANDBOX_PYTHON_FAILED\n", stderr: "private-canary" };
     });
-    expect(await probePythonSandbox(root, { platform: "darwin", resolveInterpreter: async () => python, tempRoot: folder, run })).toEqual(ok ? { ok: true } : { ok: false, reason: "python" });
+    expect(await probePythonSandbox(root, { platform: "darwin", resolveInterpreter: async () => python, tempRoot: folder, run, now: () => 1000 })).toEqual(ok ? { ok: true } : { ok: false, reason: "python" });
     expect(run).toHaveBeenCalledTimes(2);
     expect(run.mock.calls[0][0]).toBe(run.mock.calls[1][0]);
     expect(run.mock.calls[0][1].slice(0, -1)).toEqual(run.mock.calls[1][1].slice(0, -7));
     await expect(fs.stat(working)).rejects.toThrow();
     expect(await fs.readdir(folder)).toEqual(["venv"]);
+  });
+
+  it.each([1200, 30000, 31000])("shares the deadline after the control uses %s ms", async elapsed => {
+    const { folder, python } = await fixture();
+    let now = 1000;
+    const run = vi.fn(async (_command, args, options) => {
+      if (args[2] === "/usr/bin/true") {
+        expect(options.timeout).toBe(30000);
+        now += elapsed;
+        return { ok: true, code: 0 };
+      }
+      expect(options.timeout).toBe(30000 - elapsed);
+      return { ok: true, stdout: "CI_PYTHON_SANDBOX_STARTED\nCI_PYTHON_SANDBOX_OK\n" };
+    });
+    const result = await probePythonSandbox(root, { platform: "darwin", resolveInterpreter: async () => python,
+      tempRoot: folder, run, now: () => now });
+    expect(result).toEqual(elapsed < 30000 ? { ok: true } : { ok: false, reason: "timeout" });
+    expect(run).toHaveBeenCalledTimes(elapsed < 30000 ? 2 : 1);
+  });
+
+  it("preserves control cancellation as a cancelled warning", async () => {
+    const { folder, python } = await fixture();
+    const run = vi.fn(async () => ({ ok: false, reason: "cancelled" }));
+    const result = await probePythonSandbox(root, { platform: "darwin", resolveInterpreter: async () => python,
+      tempRoot: folder, run });
+    expect(result).toEqual({ ok: false, reason: "cancelled" });
+    expect(run).toHaveBeenCalledOnce();
+    const check = await pythonSandboxCheck(readiness(true), "darwin", { probe: async () => result });
+    expect(check.status).toBe("warn");
+    expect(check.summary).toContain("cancelled");
   });
 
   it("reports runner exceptions, missing Python, or missing start evidence as inconclusive", async () => {

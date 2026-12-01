@@ -447,9 +447,13 @@ Networking is disabled. A private `.council-python-private-*` folder in the
 actual account home holds a canary: both reading and writing it must raise
 PermissionError on macOS. A visible, read-only fixture must also reject writes.
 
+Each doctor run starts two sandboxed programs, a control and Python, sharing
+one 30 second limit measured from just before the control starts. If the
+successful control exhausts the budget, Python is not started and the probe reports `timeout`.
 Before Python, the probe runs `/usr/bin/true` on macOS or `/bin/true` on Linux
 under the exact same sandbox profile/argv prefix, working directory and
-environment. A failed control means the sandbox could not start: `startup` is
+environment. A cancelled control reports `cancelled`, an inconclusive warning.
+Every other failed control means the sandbox could not start: `startup` is
 an inconclusive warning. After a successful control, a nonzero Python exit
 without the start marker is positive evidence that stage 5.2's rules hide the
 interpreter or its base installation (M16), reported as `interpreter`.

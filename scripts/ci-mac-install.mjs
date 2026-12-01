@@ -93,8 +93,8 @@ export function assertLeftovers(items, emit) {
 export function redactMacTail(raw, home) {
   // The shared helper validates allowed home paths but deliberately retains
   // them. Job M must additionally replace the account-home spelling.
-  // Remove controls within each physical line before either secret filter runs.
-  const normalized = raw.split(/\r?\n/).map(line => line.replace(/[\x00-\x1f\x7f-\x9f]/g, ''));
+  // Remove controls and Unicode format characters within each physical line before either secret filter runs.
+  const normalized = raw.split(/\r?\n/).map(line => line.replace(/[\x00-\x1f\x7f-\x9f\p{Cf}]/gu, ''));
   const hidden = normalized.map(line => /password|credential|email|organi[sz]ation|org(?:Name|Id)|account(?:Name|Id)/i.test(line)
     ? '[redacted]' : line).join('\n');
   const safe = redactTail(hidden, home);

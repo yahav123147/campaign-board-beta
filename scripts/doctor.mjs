@@ -1256,7 +1256,7 @@ export async function cleanupStalePythonProbes(tempRoot, home) {
  * @param {{platform?: string, tempRoot?: string, resolveInterpreter?: () => Promise<string>,
  *   run?: (command: string, args: readonly string[], options: {cwd: string, env: NodeJS.ProcessEnv, timeout: number, signal?: AbortSignal}) => Promise<{ok: boolean, stdout?: string, code?: number | null, reason?: string}>,
  *   filesystemPolicy?: (policy: import('../orchestrator/assetFilesystemPolicy').AssetFilesystemPolicy) => import('../orchestrator/assetFilesystemPolicy').AssetFilesystemPolicy,
- *   requireInstallerReads?: boolean}=} deps
+ *   requireInstallerReads?: boolean, now?: () => number}=} deps
  */
 export async function probePythonSandbox(root, deps = {}) {
   let folder, homeFolder, terminationSignal;
@@ -1325,9 +1325,14 @@ export async function probePythonSandbox(root, deps = {}) {
     // Reuse the exact sandbox prefix, changing only the program and its arguments.
     const programIndex = platform === "darwin" ? 2 : launch.args.indexOf("--") + 1;
     const controlArgs = [...launch.args.slice(0, programIndex), platform === "darwin" ? "/usr/bin/true" : "/bin/true"];
-    const control = await run(launch.command, controlArgs, options);
+    const now = deps.now ?? Date.now;
+    const deadline = now() + 30_000;
+    const control = await run(launch.command, controlArgs, { ...options, timeout: deadline - now() });
+    if (control.reason === "cancelled") return finish({ ok: false, reason: "cancelled" });
     if (!control.ok || control.reason) return finish({ ok: false, reason: "startup" });
-    const result = await run(launch.command, launch.args, options);
+    const remaining = deadline - now();
+    if (remaining <= 0) return finish({ ok: false, reason: "timeout" });
+    const result = await run(launch.command, launch.args, { ...options, timeout: remaining });
     if (result.reason) return finish({ ok: false, reason: result.reason });
     const markers = result.stdout?.trim().split(/\r?\n/) ?? [];
     if (markers[0] !== "CI_PYTHON_SANDBOX_STARTED") {

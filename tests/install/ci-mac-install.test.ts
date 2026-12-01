@@ -211,6 +211,10 @@ describe('Mac protocol, pins and environment', () => {
     expect(redactMacTail(`organi${control}zation=fixture-secret`, home)).toBe('[redacted]');
     expect(redactMacTail(`progress${control} ok\nnext line`, home)).toBe('progress ok\nnext line');
   });
+  it.each(['\u200b', '\u200e', '\u2060', '\u00ad', '\ufeff'])('redacts secret words split by Unicode format %j', format => {
+    expect(redactMacTail(`pass${format}word: x\ne${format}mail\nordinary line`, home))
+      .toBe('[redacted]\n[redacted]\nordinary line');
+  });
   it('asserts every removed and intentionally kept item', () => {
     expect(() => assertLeftovers(leftovers, () => {})).not.toThrow();
     for (const key of Object.keys(leftovers)) expect(() => assertLeftovers({ ...leftovers, [key]: 1 - leftovers[key as keyof typeof leftovers] }, () => {})).toThrow();

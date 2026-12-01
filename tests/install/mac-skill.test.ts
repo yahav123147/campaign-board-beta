@@ -75,7 +75,7 @@ describe('instruction-only installed folder guard', () => {
     expect(skill()).toContain('step aside and let that instruction run without a refusal');
     const messages = read(base + 'messages-he.md');
     expect(messages).toContain('העזרה הזאת פועלת רק מתוך תיקיית הבורד. כדי להמשיך, כתוב שוב את הבקשה ובסופה: לפי הקובץ ‎~/.campaign-board/INSTALL-WITH-CLAUDE.md');
-    expect(messages).toContain('הקובץ המקומי חסר. מעתיקים שוב את משפט ההתקנה המקורי מדף ההרשמה ומוסיפים את הבקשה.');
+    expect(messages).toContain('הקובץ המקומי חסר. מעתיקים שוב את משפט ההתקנה המקורי משיעור ההתקנה במועדון ומוסיפים את הבקשה.');
     expect(skill()).toContain('If the saved copy is missing, say `הקובץ המקומי חסר`');
   });
   it('removes the command and the pre-verification exception everywhere', () => {
@@ -174,11 +174,12 @@ describe.skipIf(process.platform === 'win32')('system Bash syntax', () => {
 
 it('keeps buyer help plain, actionable and aligned with resume', () => {
   const stuck = read('guides/stuck.md');
+  expect(stuck).not.toContain('דף ההרשמה');
   expect(clientContentViolation(stuck)).toBeUndefined();
   expect(stuck).not.toMatch(/[\u2013\u2014]|board\.sh/);
   for (const phrase of [
     "בוחרים בדיוק בכפתור שהשיחה אומרת: 'Yes, and don't ask again' רק כשהשיחה אומרת לבחור בו, ובכל מקרה אחר 'Yes'.",
-    'לוחצים "Install" ומחכים לסיום. אם השיחה נעצרה, מדביקים שוב את אותו משפט מדף ההרשמה.',
+    'לוחצים "Install" ומחכים לסיום. אם השיחה נעצרה, מדביקים שוב את אותו משפט משיעור ההתקנה במועדון.',
     'לפי ההודעה בשיחה', 'נכנסים לריצה מהארכיון',
     'תכין דוח תמיכה לבורד לפי הקובץ ‎~/.campaign-board/INSTALL-WITH-CLAUDE.md',
     'השיחה מכינה את קובץ העזרה רק אחרי שבדקה את ההתקנה, ומראה היכן נשמר הקובץ בלי לקרוא אותו.',
