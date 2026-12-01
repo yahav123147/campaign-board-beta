@@ -2480,10 +2480,14 @@ After `distro`, before `ca`, run a controlled differential check inside WSL:
    `CampaignBoard-CI-Filter-WSL-TCP` and `CampaignBoard-CI-Filter-WSL-UDP` on
    remote port 443 for both IPv4 ranges around the interceptor and all IPv6
    (`::/0`). The ranges exclude exactly the interceptor so Block cannot override
-   its Allow. Read back the applied rules from ActiveStore, including their
-   enabled/enforced status and filters, and require the WSL VM setting's
-   `Enabled` value to be true in ActiveStore. Otherwise fail with
-   `FILTER_EGRESS_UNSUPPORTED`. Refresh Windows IPv4 addresses now, after the
+   its Allow. A failure while creating the rules is `FILTER_HYPERV_RULE`. If the
+   WSL VM firewall setting reads `False`, record that and enable it (cleanup
+   restores `False`). Then read back the WSL VM setting and the three rules from
+   ActiveStore as EVIDENCE ONLY:
+   `@@ci filter-egress-policy setting=<0 false|1 true|2 other|3 unreadable, +10 after enabling> rules=<found 0-3> enforced=<EnforcementStatus OK 0-3> matched=<exact filters 0-3>`
+   (out-of-range values print -1). These values vary by Windows build (the
+   first real run on windows-2025 failed a strict read-back), so they never
+   decide the job: step 3's probe is the proof. Refresh Windows IPv4 addresses now, after the
    WSL adapter exists, so its gateway cannot count as a WSL source.
 3. Retry the same cached upstream IP on TCP 443 three times, each with an
    eight-second bound. Any success is immediately `FILTER_EGRESS_OPEN`. After

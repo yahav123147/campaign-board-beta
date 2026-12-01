@@ -309,7 +309,7 @@ foreach ($hostName in $hosts) {
 `;
   const egress = common + String.raw`
 $address = [IO.File]::ReadAllText((Join-Path $directory 'interceptor.address'))
-foreach ($command in @('New-NetFirewallHyperVRule', 'Get-NetFirewallHyperVRule', 'Remove-NetFirewallHyperVRule', 'Get-NetFirewallHyperVVMSetting')) {
+foreach ($command in @('New-NetFirewallHyperVRule', 'Get-NetFirewallHyperVRule', 'Remove-NetFirewallHyperVRule', 'Get-NetFirewallHyperVVMSetting', 'Set-NetFirewallHyperVVMSetting')) {
   if (!(Get-Command $command -ErrorAction SilentlyContinue)) { [Console]::Out.Write('FILTER_EGRESS_UNSUPPORTED'); exit 0 }
 }
 $hypervNames = @($hypervRule, ($hypervRule + '-TCP'), ($hypervRule + '-UDP'))
@@ -332,25 +332,47 @@ foreach ($protocol in @('TCP', 'UDP')) {
   $name = $hypervRule + '-' + $protocol
   $null = New-NetFirewallHyperVRule -Name $name -DisplayName $name -Direction Outbound -VMCreatorId $creator -Protocol $protocol -Enabled True -RemotePorts 443 -RemoteAddresses $blocked -Action Block
 }
-# Read the applied policy, not just the persistent configuration.
-$settings = @(Get-NetFirewallHyperVVMSetting -PolicyStore ActiveStore -Name $creator)
-if ($settings.Count -ne 1 -or [string]$settings[0].Enabled -ne 'True') { [Console]::Out.Write('FILTER_EGRESS_UNSUPPORTED'); exit 0 }
-foreach ($name in $hypervNames) {
-  $active = @(Get-NetFirewallHyperVRule -PolicyStore ActiveStore -Name $name)
-  $expectedAction = if ($name -eq $hypervRule) { 'Allow' } else { 'Block' }
-  $expectedProtocols = if ($name -eq ($hypervRule + '-UDP')) { @('17', 'UDP') } else { @('6', 'TCP') }
-  $expectedAddresses = if ($name -eq $hypervRule) { @($address) } else { $blocked }
-  if ($active.Count -ne 1) { [Console]::Out.Write('FILTER_EGRESS_UNSUPPORTED'); exit 0 }
-  $r = $active[0]
-  if ([string]$r.Enabled -ne 'True' -or [string]$r.EnforcementStatus -ne 'OK' -or
-      [string]$r.Direction -ne 'Outbound' -or [string]$r.Action -ne $expectedAction -or
-      [string]$r.VMCreatorId -ne $creator -or [string]$r.Protocol -notin $expectedProtocols -or
-      (@($r.RemotePorts) -join ',') -ne '443' -or
-      (Compare-Object @($r.RemoteAddresses) @($expectedAddresses))) {
-    [Console]::Out.Write('FILTER_EGRESS_UNSUPPORTED'); exit 0
-  }
+# Read the applied policy as evidence only (fixed integers). The before/after/control
+# connection probe from inside WSL is the proof; the read-back's value formats vary
+# across Windows builds (Enabled may read NotConfigured, EnforcementStatus may read
+# NotApplicable for working rules), so they must not decide the job.
+function Setting-Code($value) { switch ([string]$value) { 'True' { 1 } 'False' { 0 } default { 2 } } }
+$setting = 3
+try {
+  $settings = @(Get-NetFirewallHyperVVMSetting -PolicyStore ActiveStore -Name $creator -ErrorAction Stop)
+  if ($settings.Count -eq 1) { $setting = Setting-Code $settings[0].Enabled }
+} catch { $setting = 3 }
+if ($setting -eq 0) {
+  # The WSL VM firewall is off. Snapshot the LOCAL (persistent) value exactly
+  # (True, False or NotConfigured) before enabling; cleanup restores and verifies it.
+  # Any failure here only lowers the evidence; the WSL probe still decides.
+  try {
+    $local = [string](@(Get-NetFirewallHyperVVMSetting -PolicyStore PersistentStore -Name $creator -ErrorAction Stop)[0].Enabled)
+    if ($local -in @('True', 'False', 'NotConfigured')) {
+      [IO.File]::WriteAllText((Join-Path $directory 'hyperv-setting.owned'), $local)
+      Set-NetFirewallHyperVVMSetting -Name $creator -Enabled True -ErrorAction Stop
+      $setting = 10 + (Setting-Code (@(Get-NetFirewallHyperVVMSetting -PolicyStore ActiveStore -Name $creator -ErrorAction Stop)[0].Enabled))
+    } else { $setting = 13 }
+  } catch { $setting = 13 }
 }
-[Console]::Out.Write((@{ active = 1; windowsAddresses = @(Get-NetIPAddress -AddressFamily IPv4 | ForEach-Object { $_.IPAddress }) } | ConvertTo-Json -Compress))
+$found = 0; $enforced = 0; $matched = 0
+foreach ($name in $hypervNames) {
+  try {
+    $active = @(Get-NetFirewallHyperVRule -PolicyStore ActiveStore -Name $name -ErrorAction Stop)
+    if ($active.Count -ne 1) { continue }
+    $found++
+    $r = $active[0]
+    if ([string]$r.EnforcementStatus -eq 'OK') { $enforced++ }
+    $expectedAction = if ($name -eq $hypervRule) { 'Allow' } else { 'Block' }
+    $expectedProtocols = if ($name -eq ($hypervRule + '-UDP')) { @('17', 'UDP') } else { @('6', 'TCP') }
+    $expectedAddresses = if ($name -eq $hypervRule) { @($address) } else { $blocked }
+    $have = @($r.RemoteAddresses | Where-Object { $_ })
+    if ([string]$r.Enabled -eq 'True' -and [string]$r.Direction -eq 'Outbound' -and [string]$r.Action -eq $expectedAction -and
+        [string]$r.Protocol -in $expectedProtocols -and (@($r.RemotePorts) -join ',') -eq '443' -and
+        $have.Count -and !(Compare-Object $have @($expectedAddresses))) { $matched++ }
+  } catch { }
+}
+[Console]::Out.Write((@{ active = 1; setting = $setting; rules = $found; enforced = $enforced; matched = $matched; windowsAddresses = @(Get-NetIPAddress -AddressFamily IPv4 | ForEach-Object { $_.IPAddress }) } | ConvertTo-Json -Compress))
 `;
   const restoreBody = String.raw`
 try {
@@ -378,6 +400,16 @@ try {
       Get-NetFirewallHyperVRule -Name $name -ErrorAction SilentlyContinue | Remove-NetFirewallHyperVRule
       if (Get-NetFirewallHyperVRule -Name $name -ErrorAction SilentlyContinue) { $failed = $true }
     }
+  }
+} catch { $failed = $true }
+try {
+  $settingFile = Join-Path $directory 'hyperv-setting.owned'
+  if (Test-Path -LiteralPath $settingFile) {
+    $original = [IO.File]::ReadAllText($settingFile)
+    if ($original -notin @('True', 'False', 'NotConfigured')) { throw 'FILTER_HYPERV_SETTING' }
+    Set-NetFirewallHyperVVMSetting -Name '{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}' -Enabled $original -ErrorAction Stop
+    $restored = [string](@(Get-NetFirewallHyperVVMSetting -PolicyStore PersistentStore -Name '{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}' -ErrorAction Stop)[0].Enabled)
+    if ($restored -ne $original) { $failed = $true }
   }
 } catch { $failed = $true }
 `;
@@ -586,10 +618,14 @@ export function createFilterActions({ root, env, emit, actions, dependencies = {
         reachable = before.split('\n').includes('FILTER_WSL_REACH');
         ensure(reachable, 'FILTER_WSL_UNREACHABLE');
         ensure(before.split('\n').includes('FILTER_EGRESS_BEFORE_OK'), 'FILTER_EGRESS_CONTROL');
-        let policy;
-        try { policy = JSON.parse(await setupPS(scripts.egress)); }
-        catch { throw new Error('FILTER_EGRESS_UNSUPPORTED'); }
+        let policy, reply;
+        // Rule creation itself failed (cmdlets present): its own fixed code.
+        try { reply = await setupPS(scripts.egress); } catch { throw new Error('FILTER_HYPERV_RULE'); }
+        // Missing Hyper-V firewall cmdlets reply with the fixed unsupported word.
+        try { policy = JSON.parse(reply); } catch { throw new Error('FILTER_EGRESS_UNSUPPORTED'); }
         ensure(policy.active === 1, 'FILTER_EGRESS_UNSUPPORTED');
+        const policyInt = (value, max) => (Number.isSafeInteger(value) && value >= 0 && value <= max ? value : -1);
+        emit(`@@ci filter-egress-policy setting=${policyInt(policy.setting, 13)} rules=${policyInt(policy.rules, 3)} enforced=${policyInt(policy.enforced, 3)} matched=${policyInt(policy.matched, 3)}`);
         windowsAddresses = policy.windowsAddresses;
         ensure(Array.isArray(windowsAddresses) && windowsAddresses.length && windowsAddresses.every(isIPv4), 'FILTER_ADDRESS');
         let after = '';

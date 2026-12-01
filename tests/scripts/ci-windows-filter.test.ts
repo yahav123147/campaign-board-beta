@@ -89,10 +89,10 @@ it('generates ASCII scripts with memory-only PKCS#8 credentials and symmetric ow
   expect(scripts.egress).toContain('{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}');
   expect(scripts.redirect).not.toContain('New-NetFirewallHyperVRule');
   expect(scripts.egress).toContain('Get-NetFirewallHyperVVMSetting -PolicyStore ActiveStore -Name $creator');
-  expect(scripts.egress).toContain("[string]$settings[0].Enabled -ne 'True'");
+  expect(scripts.egress).toContain("Get-NetFirewallHyperVVMSetting -PolicyStore ActiveStore -Name $creator");
   expect(scripts.egress).toContain('Get-NetFirewallHyperVRule -PolicyStore ActiveStore -Name $name');
-  expect(scripts.egress).toContain("[string]$r.EnforcementStatus -ne 'OK'");
-  expect(scripts.egress).toContain('Compare-Object @($r.RemoteAddresses) @($expectedAddresses)');
+  expect(scripts.egress).toContain("if ([string]$r.EnforcementStatus -eq 'OK') { $enforced++ }");
+  expect(scripts.egress).toContain('!(Compare-Object $have @($expectedAddresses))');
   expect(scripts.egress).toContain('Get-NetIPAddress -AddressFamily IPv4');
   expect(scripts.cleanup.indexOf('[IO.File]::WriteAllBytes')).toBeLessThan(scripts.cleanup.indexOf('Stop-Process'));
   expect(scripts.cleanup.indexOf('Stop-Process')).toBeLessThan(scripts.cleanup.indexOf("foreach ($kind"));
@@ -289,7 +289,7 @@ it.each([
   expect(Buffer.from(text, 'latin1')).toEqual(Buffer.concat([original, unrelated]));
 });
 
-async function actionFixture(options: { cleanupFailure?: string; parentFailure?: boolean; redirectReply?: string; reachReply?: string; beforeReply?: string; policyReply?: string; slow?: string; trusted?: number; certReply?: string } = {}) {
+async function actionFixture(options: { cleanupFailure?: string; parentFailure?: boolean; redirectReply?: string; reachReply?: string; beforeReply?: string; policyReply?: string; policyThrows?: boolean; slow?: string; trusted?: number; certReply?: string } = {}) {
   const hosts = parseEndpoints(await fs.readFile('install/endpoints.txt', 'utf8'));
   const credentials = await ephemeralCredentials();
   const counts = new Map(hosts.map(({ host }) => [host, 5]));
@@ -336,7 +336,8 @@ async function actionFixture(options: { cleanupFailure?: string; parentFailure?:
         if (name === options.cleanupFailure) throw new Error('private failure details');
         if (name === 'certificates') return options.certReply ?? JSON.stringify({ key: credentials.keyDer.toString('base64'), cert: credentials.certDer.toString('base64'), trusted: options.trusted ?? 1 });
         if (name === 'redirect') return options.redirectReply ?? JSON.stringify({ address: '10.0.0.4', windowsAddresses: ['10.0.0.4'] });
-        if (name === 'egress') return options.policyReply ?? JSON.stringify({ active: 1, windowsAddresses: ['10.0.0.4', '172.20.0.1'] });
+        if (name === 'egress' && options.policyThrows) throw new Error('private failure details');
+        if (name === 'egress') return options.policyReply ?? JSON.stringify({ active: 1, setting: 2, rules: 3, enforced: 0, matched: 3, windowsAddresses: ['10.0.0.4', '172.20.0.1'] });
         return '';
       },
       privateCommand: async (executable: string, args: string[], env: Record<string, string>, timeout: number, control: { signal: AbortSignal }) => {
@@ -449,6 +450,7 @@ describe.skipIf(!openssl)('filter action lifecycle and actual phase orchestratio
     [{ reachReply: '' }, 'filter-wsl-reach', 'FILTER_EGRESS_CONTROL'],
     [{ reachReply: 'FILTER_EGRESS_BLOCKED\nFILTER_WSL_SUBNET \n' }, 'filter-wsl-reach', 'FILTER_WSL_SUBNET'],
     [{ policyReply: '{"active":0}' }, 'filter-wsl-reach', 'FILTER_EGRESS_UNSUPPORTED'],
+    [{ policyThrows: true }, 'filter-wsl-reach', 'FILTER_HYPERV_RULE'],
   ] as const)('fails closed with fixed evidence for %j', async (options, action, code) => {
     const f = await actionFixture(options);
     if (action !== 'filter-setup') await f.actions('filter-setup', f.context);
@@ -635,4 +637,42 @@ it('requires the browser payload host (storage.googleapis.com) as well as the Pl
   const cdnOnly = new Map([['cdn.playwright.dev', 2]]);
   expect(() => assertDownloadSessions('browser', cdnOnly)).toThrow('FILTER_BYPASSED');
   expect(() => assertDownloadSessions('browser', new Map([['cdn.playwright.dev', 2], ['storage.googleapis.com', 1]]))).not.toThrow();
+});
+
+describe('Hyper-V policy read-back is evidence, the WSL probe is the proof', () => {
+  it.skipIf(!openssl)('reports the read-back as fixed integers and still requires the differential probe', async () => {
+    const f = await actionFixture();
+    await f.actions('filter-setup', f.context);
+    await f.actions('filter-wsl-reach', f.context);
+    expect(f.output).toContain('@@ci filter-egress-policy setting=2 rules=3 enforced=0 matched=3');
+    expect(f.output.join('\n')).toContain('egress-blocked=1');
+    await f.actions('cleanup', f.context);
+  });
+  it.skipIf(!openssl)('maps out-of-range read-back values to -1 and an open probe still fails', async () => {
+    const f = await actionFixture({ policyReply: JSON.stringify({ active: 1, setting: 99, rules: 'x', enforced: 3, matched: -2, windowsAddresses: ['10.0.0.4'] }), reachReply: 'FILTER_EGRESS_OPEN\n' });
+    await f.actions('filter-setup', f.context);
+    await expect(f.actions('filter-wsl-reach', f.context)).rejects.toThrow('FILTER_EGRESS_OPEN');
+    expect(f.output).toContain('@@ci filter-egress-policy setting=-1 rules=-1 enforced=3 matched=-1');
+    expect(f.output.join('\n')).not.toContain('egress-blocked=1');
+    await f.actions('cleanup', f.context);
+  });
+  it('generated egress script never fails on read-back values and restores an enabled WSL firewall setting', () => {
+    const scripts = filterScripts({ directory: 'C:/runner/temp/filter', hosts: [{ host: 'one.test', index: 1 }], ownerPid: 1 });
+    const egress = scripts.egress;
+    const readback = egress.slice(egress.indexOf('# Read the applied policy as evidence only'));
+    expect(readback).not.toContain('FILTER_EGRESS_UNSUPPORTED');
+    expect(readback).not.toMatch(/\bthrow\b|exit 1/);
+    expect(egress).toContain("Set-NetFirewallHyperVVMSetting -Name $creator -Enabled True -ErrorAction Stop");
+    expect(egress.indexOf("'hyperv-setting.owned'), $local)")).toBeLessThan(egress.indexOf('Set-NetFirewallHyperVVMSetting -Name $creator -Enabled True'));
+    expect(egress).toContain('-PolicyStore PersistentStore');
+    // Every read-back statement sits inside a try, so no value or missing property can end the script.
+    const loop = readback.slice(readback.indexOf('foreach ($name in $hypervNames) {'));
+    expect(loop.split('\n')[1].trim()).toBe('try {');
+    expect(readback).toContain('$have = @($r.RemoteAddresses | Where-Object { $_ })');
+    expect(readback).toContain('$have.Count -and !(Compare-Object $have @($expectedAddresses))');
+    const cleanup = Object.values(scripts).find(value => value.includes("$settingFile = Join-Path $directory 'hyperv-setting.owned'"))!;
+    expect(cleanup).toContain("-Enabled $original -ErrorAction Stop");
+    expect(cleanup).toContain('if ($restored -ne $original) { $failed = $true }');
+    expect(egress).not.toMatch(/[^\x00-\x7f]|[\u2013\u2014]/);
+  });
 });
