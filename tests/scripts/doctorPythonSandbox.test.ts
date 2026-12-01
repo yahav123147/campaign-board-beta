@@ -80,6 +80,7 @@ describe("shared Python sandbox probe", () => {
     let working = "";
     const run = vi.fn(async (command, args, options) => {
       expect(command).toBe("/usr/bin/sandbox-exec");
+      if (args[2] === "/usr/bin/true") return { ok: true, code: 0 };
       expect(args.slice(2, 5)).toEqual([python, "-I", "-B"]);
       expect(args[1]).toContain("(allow default)");
       expect(args[1]).not.toContain("process-exec");
@@ -96,15 +97,20 @@ describe("shared Python sandbox probe", () => {
       return { ok, code: ok ? 0 : 1, stdout: ok ? "CI_PYTHON_SANDBOX_STARTED\nCI_PYTHON_SANDBOX_OK\n" : "CI_PYTHON_SANDBOX_STARTED\nCI_PYTHON_SANDBOX_PYTHON_FAILED\n", stderr: "private-canary" };
     });
     expect(await probePythonSandbox(root, { platform: "darwin", resolveInterpreter: async () => python, tempRoot: folder, run })).toEqual(ok ? { ok: true } : { ok: false, reason: "python" });
-    expect(run).toHaveBeenCalledOnce();
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(run.mock.calls[0][0]).toBe(run.mock.calls[1][0]);
+    expect(run.mock.calls[0][1].slice(0, -1)).toEqual(run.mock.calls[1][1].slice(0, -7));
     await expect(fs.stat(working)).rejects.toThrow();
     expect(await fs.readdir(folder)).toEqual(["venv"]);
   });
 
   it("reports runner exceptions, missing Python, or missing start evidence as inconclusive", async () => {
     const { folder, python } = await fixture();
-    for (const run of [async () => { throw new Error("timeout private-canary"); }, async () => ({ ok: true, stdout: "" })]) {
-      expect(await probePythonSandbox(root, { platform: "darwin", resolveInterpreter: async () => python, tempRoot: folder, run })).toEqual({ ok: false, reason: "startup" });
+    for (const [run, reason] of [
+      [async () => { throw new Error("timeout private-canary"); }, "startup"],
+      [async () => ({ ok: true, stdout: "" }), "incomplete"],
+    ] as const) {
+      expect(await probePythonSandbox(root, { platform: "darwin", resolveInterpreter: async () => python, tempRoot: folder, run })).toEqual({ ok: false, reason });
     }
     const run = vi.fn();
     expect(await probePythonSandbox(root, { platform: "darwin", resolveInterpreter: async () => path.join(folder, "missing"), tempRoot: folder, run })).toEqual({ ok: false, reason: "startup" });
@@ -119,13 +125,16 @@ describe("shared Python sandbox probe", () => {
       expect(args).toContain("--unshare-all");
       expect(args).toContain("--tmpfs");
       expect(args).toContain(path.dirname(path.dirname(python)));
+      if (args.at(-1) === "/bin/true") return { ok: true, code: 0 };
       expect(args.slice(args.indexOf("--") + 1, args.indexOf("--") + 4)).toEqual([python, "-I", "-B"]);
       expect(options.cwd).toBe(options.env.HOME);
       if (!ok) throw new Error("timeout private-canary");
       return { ok: true, stdout: "CI_PYTHON_SANDBOX_STARTED\nCI_PYTHON_SANDBOX_OK\n" };
     });
     expect(await probePythonSandbox(root, { platform: "linux", resolveInterpreter: async () => python, tempRoot: folder, run })).toEqual(ok ? { ok: true } : { ok: false, reason: "startup" });
-    expect(run).toHaveBeenCalledOnce();
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(run.mock.calls[0][0]).toBe(run.mock.calls[1][0]);
+    expect(run.mock.calls[0][1].slice(0, -1)).toEqual(run.mock.calls[1][1].slice(0, -7));
     expect(await fs.readdir(folder)).toEqual(["venv"]);
   });
 
@@ -195,7 +204,9 @@ describe("shared Python sandbox probe", () => {
     });
     expect(await probePythonSandbox(root, { platform: "darwin", resolveInterpreter: async () => python,
       tempRoot: folder, requireInstallerReads: true, run })).toEqual({ ok: true });
-    expect(run).toHaveBeenCalledOnce();
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(run.mock.calls[0][0]).toBe(run.mock.calls[1][0]);
+    expect(run.mock.calls[0][1].slice(0, -1)).toEqual(run.mock.calls[1][1].slice(0, -7));
   });
 
   it("does not mistake a CA file grant for the installer's managed Python base", async () => {
@@ -215,6 +226,7 @@ describe("shared Python sandbox probe", () => {
   it("rejects modified outside fixtures even with a success marker", async () => {
     const { folder, python } = await fixture();
     const run = async (_command: string, args: readonly string[]) => {
+      if (args[2] === "/usr/bin/true") return { ok: true, code: 0 };
       await fs.writeFile(args[7], "escaped");
       return { ok: true, stdout: "CI_PYTHON_SANDBOX_STARTED\nCI_PYTHON_SANDBOX_OK\n" };
     };
@@ -252,7 +264,9 @@ describe("shared Python sandbox probe", () => {
         },
       });
       expect(launched).toBe(true);
-      expect(result.ok).toBe(includePython);
+      expect(result).toEqual(includePython ? { ok: true } : { ok: false, reason: "interpreter" });
+      expect((await pythonSandboxCheck(readiness(true), "darwin", { probe: async () => result })).status)
+        .toBe(includePython ? "pass" : "fail");
     }, 35000);
   }
 });
@@ -270,7 +284,7 @@ describe("Python sandbox evidence and lifecycle", () => {
     return { folder, home, temp };
   }
 
-  it.each(["startup", "timeout", "cancelled", "boundary", "incomplete", undefined])(
+  it.each(["startup", "timeout", "cancelled", "crashed", "storage", "boundary", "incomplete", undefined])(
     "never blocks launch or recommends reinstall for %s", async reason => {
       const result = await pythonSandboxCheck(readiness(true), "darwin", {
         probe: async () => ({ ok: false, reason }),
@@ -282,35 +296,42 @@ describe("Python sandbox evidence and lifecycle", () => {
 
   it("uses distinct fixed warning summaries and actions", async () => {
     const summaries = new Set<string>();
-    for (const reason of ["startup", "timeout", "cancelled", "boundary", "incomplete"]) {
+    for (const reason of ["startup", "timeout", "cancelled", "crashed", "storage", "boundary", "incomplete"]) {
       const result = await pythonSandboxCheck(readiness(true), "darwin", {
         probe: async () => ({ ok: false, reason }),
       });
       summaries.add(result.summary);
       expect(result.action).toBeTruthy();
     }
-    expect(summaries.size).toBe(5);
+    expect(summaries.size).toBe(7);
   });
 
   it.each([
-    [{ ok: false, code: 1, stdout: "" }, "startup"],
-    [{ ok: false, code: 1, stdout: "CI_PYTHON_SANDBOX_PYTHON_FAILED\n" }, "startup"],
+    [{ ok: false, code: 1, stdout: "" }, "interpreter"],
+    [{ ok: false, code: 1, stdout: "CI_PYTHON_SANDBOX_PYTHON_FAILED\n" }, "interpreter"],
+    [{ ok: true, code: 0, stdout: "" }, "incomplete"],
+    [{ ok: false, code: null, stdout: "" }, "incomplete"],
+    [{ ok: false, code: null, reason: "crashed", stdout: "" }, "crashed"],
     [{ ok: false, code: 1, stdout: "CI_PYTHON_SANDBOX_STARTED\nCI_PYTHON_SANDBOX_PYTHON_FAILED\n" }, "python"],
     [{ ok: false, code: 1, stdout: "CI_PYTHON_SANDBOX_STARTED\n" }, "boundary"],
     [{ ok: false, code: null, stdout: "CI_PYTHON_SANDBOX_STARTED\nCI_PYTHON_SANDBOX_PYTHON_FAILED\n" }, "boundary"],
     [{ ok: true, code: 0, stdout: "CI_PYTHON_SANDBOX_STARTED\nCI_PYTHON_SANDBOX_PYTHON_FAILED\n" }, "boundary"],
     [{ ok: false, code: 1, reason: "timeout", stdout: "CI_PYTHON_SANDBOX_STARTED\nCI_PYTHON_SANDBOX_PYTHON_FAILED\n" }, "timeout"],
     [{ ok: false, code: null, reason: "cancelled", stdout: "CI_PYTHON_SANDBOX_STARTED\nCI_PYTHON_SANDBOX_PYTHON_FAILED\n" }, "cancelled"],
-  ] as const)("requires both markers and an ordinary failure exit: %j", async (commandResult, reason) => {
+  ] as const)("classifies Python evidence after a successful control: %j", async (commandResult, reason) => {
     const { home, temp } = await fixture();
     const result = await probePythonSandbox(root, { platform: "darwin", tempRoot: temp,
-      resolveInterpreter: async () => process.execPath, run: async () => commandResult });
+      resolveInterpreter: async () => process.execPath, run: async (_command, args) => args[2] === "/usr/bin/true" ? { ok: true, code: 0 } : commandResult });
     expect(result).toEqual({ ok: false, reason });
+    for (const enabled of [true, false]) {
+      expect((await pythonSandboxCheck(readiness(enabled), "darwin", { probe: async () => result })).status)
+        .toBe(enabled && ["python", "interpreter"].includes(reason) ? "fail" : "warn");
+    }
     expect(await fs.readdir(temp)).toEqual([]);
     expect(await fs.readdir(home)).toEqual([]);
   });
 
-  it.each(["baseline", "import", "tls", "allowed-io", "home-visible", "write-allowed"])(
+  it.each(["baseline", "import", "tls", "allowed-io", "allowed-read", "enospc", "edquot", "home-visible", "write-allowed"])(
     "runs the Python marker and assertion contract: %s", async mode => {
       const { temp } = await fixture();
       const allowed = path.join(temp, "allowed");
@@ -323,7 +344,7 @@ describe("Python sandbox evidence and lifecycle", () => {
       // executing the unchanged probe, real ssl, and real allowed-file I/O.
       // This does not substitute for native Seatbelt/bwrap validation.
       const harness = `
-import sys, types, pathlib
+import sys, types, pathlib, errno
 mode = ${JSON.stringify(mode)}
 for name in ("PIL", "numpy", "scipy", "certifi"):
     sys.modules[name] = types.ModuleType(name)
@@ -334,9 +355,11 @@ sys.modules["certifi"].where = lambda: ${JSON.stringify(path.join(temp, "missing
 if mode == "import": sys.modules["numpy"] = None
 read, write = pathlib.Path.read_text, pathlib.Path.write_text
 def guarded_read(self, *args, **kwargs):
+    if str(self) == sys.argv[3] and mode == "allowed-read": raise PermissionError(13, "denied")
     if str(self) == sys.argv[2] and mode != "home-visible": raise PermissionError(13, "denied")
     return read(self, *args, **kwargs)
 def guarded_write(self, *args, **kwargs):
+    if self.name == "output.txt" and mode in ("enospc", "edquot"): raise OSError(errno.ENOSPC if mode == "enospc" else errno.EDQUOT, "storage exhausted")
     if str(self) == sys.argv[2] or (str(self) == sys.argv[3] and mode != "write-allowed"): raise PermissionError(13, "denied")
     return write(self, *args, **kwargs)
 pathlib.Path.read_text, pathlib.Path.write_text = guarded_read, guarded_write
@@ -347,16 +370,75 @@ exec(${JSON.stringify(PYTHON_SANDBOX_CODE)})
       expect(result.stdout).toContain("CI_PYTHON_SANDBOX_STARTED");
       if (mode === "baseline") {
         expect(result).toMatchObject({ status: 0, stdout: "CI_PYTHON_SANDBOX_STARTED\nCI_PYTHON_SANDBOX_OK\n" });
-      } else if (["import", "tls", "allowed-io"].includes(mode)) {
+      } else if (["import", "tls", "allowed-io", "allowed-read"].includes(mode)) {
         expect(result.status).not.toBe(0);
         expect(result.stdout).toBe("CI_PYTHON_SANDBOX_STARTED\nCI_PYTHON_SANDBOX_PYTHON_FAILED\n");
         if (mode === "tls") expect(result.stderr).toContain("FileNotFoundError");
+      } else if (["enospc", "edquot"].includes(mode)) {
+        expect(result.status).toBe(1);
+        expect(result.stdout).toBe("CI_PYTHON_SANDBOX_STARTED\nCI_PYTHON_SANDBOX_STORAGE_UNAVAILABLE\n");
       } else {
         expect(result.status).not.toBe(0);
         expect(result.stdout).not.toContain("CI_PYTHON_SANDBOX_PYTHON_FAILED");
         expect(result.stderr).toContain(mode === "home-visible" ? "sandbox boundary failed" : "sandbox write boundary failed");
       }
+      const probeResult = await probePythonSandbox(root, { platform: "darwin", tempRoot: temp,
+        resolveInterpreter: async () => process.execPath,
+        run: async (_command, args) => args[2] === "/usr/bin/true" ? { ok: true, code: 0 }
+          : { ok: result.status === 0, code: result.status, stdout: result.stdout },
+      });
+      const status = (await pythonSandboxCheck(readiness(true), "darwin", { probe: async () => probeResult })).status;
+      expect(status).toBe(mode === "baseline" ? "pass" : ["import", "tls", "allowed-io", "allowed-read"].includes(mode) ? "fail" : "warn");
+      if (["enospc", "edquot"].includes(mode)) expect(probeResult.reason).toBe("storage");
     });
+
+  it.each(["rejected", "nonzero", "timeout", "crashed"])("warns and skips Python when the sandbox control is %s", async mode => {
+    const { home, temp } = await fixture();
+    const run = vi.fn(async (_command, args) => {
+      expect(args.at(-1)).toBe("/usr/bin/true");
+      if (mode === "rejected") throw new Error("private-canary");
+      return { ok: false, code: mode === "nonzero" ? 71 : null, reason: mode === "nonzero" ? undefined : mode };
+    });
+    const result = await probePythonSandbox(root, { platform: "darwin", tempRoot: temp,
+      resolveInterpreter: async () => process.execPath, run });
+    expect(result).toEqual({ ok: false, reason: "startup" });
+    expect((await pythonSandboxCheck(readiness(true), "darwin", { probe: async () => result })).status).toBe("warn");
+    expect(run).toHaveBeenCalledOnce();
+    expect(await fs.readdir(home)).toEqual([]);
+    expect(await fs.readdir(temp)).toEqual([]);
+  });
+
+  it.each(["python", "interpreter", "boundary", "pass"])("records cleanup EACCES without changing %s evidence or status", async reason => {
+    const { temp } = await fixture();
+    const rm = fs.rm.bind(fs);
+    vi.spyOn(fs, "rm").mockImplementation(async (target, options) => {
+      if (path.basename(String(target)).startsWith("council-python-sandbox-")) {
+        throw Object.assign(new Error("private-canary"), { code: "EACCES" });
+      }
+      return rm(target, options);
+    });
+    const result = await probePythonSandbox(root, { platform: "darwin", tempRoot: temp,
+      resolveInterpreter: async () => process.execPath,
+      run: async (_command, args) => args[2] === "/usr/bin/true" ? { ok: true, code: 0 } : {
+        ok: reason === "pass", code: reason === "pass" ? 0 : 1,
+        stdout: reason === "interpreter" ? "" : "CI_PYTHON_SANDBOX_STARTED\n"
+          + (reason === "python" ? "CI_PYTHON_SANDBOX_PYTHON_FAILED\n" : reason === "pass" ? "CI_PYTHON_SANDBOX_OK\n" : ""),
+      },
+    });
+    expect(result).toEqual(reason === "pass" ? { ok: true, cleanupFailed: true } : { ok: false, reason, cleanupFailed: true });
+    const check = await pythonSandboxCheck(readiness(true), "darwin", { probe: async () => result });
+    expect(check.status).toBe(reason === "pass" ? "pass" : reason === "boundary" ? "warn" : "fail");
+    expect(check.summary).toContain("cleanup failed");
+    expect(JSON.stringify(check)).not.toContain("private-canary");
+  });
+
+  it("distinguishes a child signal crash from requested cancellation", async () => {
+    const { temp } = await fixture();
+    const result = await runPythonSandboxCommand(process.execPath,
+      ["-e", 'process.kill(process.pid, "SIGKILL")'], { cwd: temp, env: { NODE_ENV: "test" }, timeout: 5000 });
+    expect(result).toMatchObject({ ok: false, code: null, reason: "crashed" });
+    expect((await pythonSandboxCheck(readiness(true), "darwin", { probe: async () => result })).status).toBe("warn");
+  });
 
   it("reports a rejected spawn as startup failure without diagnostic output", async () => {
     const { temp } = await fixture();
@@ -407,7 +489,7 @@ exec(${JSON.stringify(PYTHON_SANDBOX_CODE)})
       await probePythonSandbox(${JSON.stringify(root)}, {
         platform: 'darwin', tempRoot: ${JSON.stringify(temp)},
         resolveInterpreter: async () => process.execPath,
-        run: async (_command, _args, options) => runPythonSandboxCommand(process.execPath,
+        run: async (_command, args, options) => args[2] === '/usr/bin/true' ? { ok: true, code: 0 } : runPythonSandboxCommand(process.execPath,
           ['-e', 'require("node:fs").writeFileSync("child.pid", String(process.pid)); setInterval(()=>{},1000)'], options)
       });`;
     const doctor = spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: ["ignore", "ignore", "pipe"] });

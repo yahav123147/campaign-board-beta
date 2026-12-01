@@ -447,20 +447,32 @@ Networking is disabled. A private `.council-python-private-*` folder in the
 actual account home holds a canary: both reading and writing it must raise
 PermissionError on macOS. A visible, read-only fixture must also reject writes.
 
-The child prints a start marker before imports and a separate failure marker
-only for image imports, TLS context creation or allowed file I/O. Only that
-positive evidence with a nonzero child exit can make this check fail (and only
-when stage 5 is enabled). Startup rejection, timeout, cancellation, unsupported
-platforms, release-switch issues and boundary assertions are inconclusive
-warnings, so this check cannot block launch in those cases. No unsandboxed
-fallback or synthetic pass is used. Job M calls the same probe and additionally
-requires an installed venv and installer-owned read grants.
+Before Python, the probe runs `/usr/bin/true` on macOS or `/bin/true` on Linux
+under the exact same sandbox profile/argv prefix, working directory and
+environment. A failed control means the sandbox could not start: `startup` is
+an inconclusive warning. After a successful control, a nonzero Python exit
+without the start marker is positive evidence that stage 5.2's rules hide the
+interpreter or its base installation (M16), reported as `interpreter`.
+
+The Python child prints a start marker before imports and a separate failure
+marker only for image imports, TLS context creation or allowed file I/O,
+including reading the expected-readable fixture. That marker with a nonzero
+child exit, or the M16 evidence above, makes this check fail only when stage 5
+is enabled. Deliberately denied operations remain boundary assertions.
+ENOSPC/EDQUOT on the allowed write report `storage`, an inconclusive warning.
+Startup rejection, timeout, cancellation, unexpected signal exits (`crashed`),
+unsupported platforms, release-switch issues and boundary assertions are also
+inconclusive warnings, so this check cannot block launch in those cases.
+No unsandboxed fallback or synthetic pass is used. Job M calls the same probe
+and additionally requires an installed venv and installer-owned read grants.
 
 The child stays in the doctor's process group. The 30-second deadline and
 catchable signals kill and await it before removing both fixture folders. At probe startup,
 owned direct directories matching the exact probe/canary naming patterns and
 older than ten minutes are removed from the expected temp/home parents;
 symlinks are never followed. This recovers remnants after uncatchable SIGKILL.
+Cleanup failures are recorded separately as `cleanupFailed` and in the doctor
+summary; they never override the evidence-based pass, warn or fail status.
 Native tests that write into the real home require the explicit opt-in
 `CAMPAIGN_BOARD_NATIVE_HOME_TESTS=1`.
 
@@ -714,8 +726,9 @@ trap removes the temporary report on normal, failed and catchable signal exits.
 
 `python-sandbox` is reported exactly once alongside `python` and
 `python-modules`. A successful probe passes even with stage 5 disabled. An
-explicit import or allowed-I/O failure inside the started interpreter is
-`fail` only with stage 5 enabled; all other unsuccessful outcomes are `warn`.
+explicit import, TLS or allowed-I/O failure inside the started interpreter,
+or an interpreter/base hidden by the policy after a successful sandbox control,
+is `fail` only with stage 5 enabled; all other unsuccessful outcomes are `warn`.
 Missing Python or modules skip the probe and refer to their existing checks.
 Unsupported platforms and closed/unreadable Linux release switches warn with
 no Python repair; `stage5-native-sandbox` retains its own capability policy.
