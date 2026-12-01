@@ -131,15 +131,16 @@ function Open-EntryLock {
 }
 
 function Write-EntryRecord {
-    param([string]$Phases, $Request, [string]$State, $ExitCode, [string[]]$Features = @(), [string]$Output = '')
+    param([string]$Phases, $Request, [string]$State, $ExitCode, [string[]]$Features = @(), [string]$Output = '', [string]$FailureCode = '')
     $current = [IO.File]::ReadAllText((Join-Path $Phases 'enable-wsl.current')).Trim()
     if ($current -cne $Request.attempt) { throw 'ATTEMPT_MISMATCH' }
     $status = 'running'; $code = 'WSL_INSTALLING'; $ended = $null
     if ($State -eq 'ok') { $status = 'ok'; $code = 'WSL_ENABLED' }
     if ($State -eq 'failed') { $status = 'fail'; $code = 'WSL_INSTALL_FAILED' }
+    if ($State -eq 'failed' -and $FailureCode -ceq 'ADDTYPE_TEMP') { $code = 'ADDTYPE_TEMP'; $ExitCode = 20 }
     if ($State -eq 'cancelled') { $status = 'need-user'; $code = 'UAC_CANCELLED' }
     if ($State -ne 'requested') { $ended = [DateTime]::UtcNow.ToString('o') }
-    $record = @{ state = $State; attempt = $Request.attempt; status = $status; exitCode = $ExitCode
+    $record = @{ state = $State; attempt = $Request.attempt; status = $status; code = $code; exitCode = $ExitCode
         startedAt = [DateTimeOffset]::FromUnixTimeSeconds([long]$Request.startedAtUnix).UtcDateTime.ToString('o'); startedAtUnix = [long]$Request.startedAtUnix; endedAt = $ended; features = @($Features); output = $Output
         last = "@@board step=enable-wsl status=$status code=$code attempt=$current" }
     $json = $record | ConvertTo-Json -Depth 20

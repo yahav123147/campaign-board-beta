@@ -34,6 +34,7 @@ export const EVIDENCE_FUNCTIONS = Object.freeze([
   'Environment', 'CurrentRelease', 'LoadNative', 'LoadEntry', 'LoadPhases', 'LoadNetwork',
   'GetEntryRoot', 'ReadEntryJson', 'ValidatePointer',
   'TokenFacts', 'GetPhaseReleaseData', 'GetNetworkHosts', 'AddTypeTrivial', 'AddTypeNetworkProbe', 'AddTypeNative',
+  'AddTypeTrivialShortTemp', 'AddTypeTrivialAsciiTemp', 'AddTypeViaProductHelper',
   'GetNetworkObservation', 'GetNetworkDecision', 'GetEntryOptionalField', 'GetBoardMessage', 'GetBoardErrorMessage', 'CreateScratch', 'CreatePrivateFile',
   'SetNetworkPrivateFile', 'WriteAllBytes', 'Move', 'CreateReplacement', 'SetReplacementPrivateFile',
   'WriteReplacementBytes', 'SetDestinationPrivateFile', 'Replace', 'WriteNetworkPrivateBytesFirst',
@@ -56,6 +57,11 @@ export function evidenceLines(stdout, phase, runner = false) {
     const compiler = /^@@ci a2-compiler step=([a-z-]+) fn=(AddTypeTrivial|AddTypeNetworkProbe|AddTypeNative) cs=(none|CS[0-9]{4}(?:,CS[0-9]{4}){0,4}) temp-writable=([01]) temp-ascii=([01]) temp-under-profile=([01])( runner=1)?$/.exec(line);
     if (compiler && compiler[1] === phase && (compiler[7] ?? '') === suffix) {
       accept(`@@ci a2-compiler step=${phase} fn=${compiler[2]} cs=${compiler[3]} temp-writable=${compiler[4]} temp-ascii=${compiler[5]} temp-under-profile=${compiler[6]}${suffix}`);
+      continue;
+    }
+    const variant = /^@@ci a2-compiler step=([a-z-]+) fn=(AddTypeTrivialShortTemp|AddTypeTrivialAsciiTemp|AddTypeViaProductHelper) cs=(none|CS[0-9]{4}(?:,CS[0-9]{4}){0,4}) temp-writable=([01]) temp-ascii=([01]) temp-under-profile=([01]) ok=([01]) short-ascii=([01]) short-exists=([01])$/.exec(line);
+    if (variant && variant[1] === phase && !runner) {
+      accept(`@@ci a2-compiler step=${phase} fn=${variant[2]} cs=${variant[3]} temp-writable=${variant[4]} temp-ascii=${variant[5]} temp-under-profile=${variant[6]} ok=${variant[7]} short-ascii=${variant[8]} short-exists=${variant[9]}`);
       continue;
     }
     const facts = /^@@ci a2-evidence admin=([01]) elevated=([01]) default-owner=(user|admins|other)( runner=1)?$/.exec(line);
@@ -129,7 +135,7 @@ function Get-CompilerNumbers($Records) {
     if (!$numbers.Count) { return 'none' }
     return ($numbers -join ',')
 }
-function Test-CompilerEvidence([string]$Name, [scriptblock]$Body, [bool]$Ready = $true) {
+function Test-CompilerEvidence([string]$Name, [scriptblock]$Body, [bool]$Ready = $true, [switch]$TempVariant, [int]$ShortAscii = 0, [int]$ShortExists = 0) {
     $compilerRecords = New-Object 'Collections.Generic.List[object]'
     # This child-scope wrapper preserves the product's exact C# source and
     # compiler defaults. The qualified cmdlet prevents recursive interception.
@@ -153,7 +159,8 @@ function Test-CompilerEvidence([string]$Name, [scriptblock]$Body, [bool]$Ready =
         $writable = 1
     } catch {} finally { if ($tempFile) { try { [IO.File]::Delete($tempFile) } catch {} } }
     $cs = Get-CompilerNumbers $compilerRecords
-    [Console]::WriteLine(('@@ci a2-compiler step=' + $Phase + ' fn=' + $Name + ' cs=' + $cs + ' temp-writable=' + $writable + ' temp-ascii=' + $ascii + ' temp-under-profile=' + $underProfile + $suffix))
+    $variantFacts = if ($TempVariant) { ' ok=' + [int]$ok + ' short-ascii=' + $ShortAscii + ' short-exists=' + $ShortExists } else { '' }
+    [Console]::WriteLine(('@@ci a2-compiler step=' + $Phase + ' fn=' + $Name + ' cs=' + $cs + ' temp-writable=' + $writable + ' temp-ascii=' + $ascii + ' temp-under-profile=' + $underProfile + $variantFacts + $suffix))
     return $ok
 }
 $ready = Test-Evidence 'Environment' {
@@ -213,6 +220,63 @@ $null = Test-Evidence 'TokenFacts' {
 } $rootReady
 # Independent compilations also run for failures outside the network phase.
 $null = Test-CompilerEvidence 'AddTypeTrivial' { Add-Type -TypeDefinition 'public static class A2CompilerTrivial { public static int Value = 1; }' }
+# User-only comparisons. Each type has a distinct name so a previously loaded
+# type cannot turn a later compiler attempt into a cache hit.
+if (!$Runner) {
+    $shortTemp = $null; $shortAscii = 0; $shortExists = 0; $fso = $null; $folder = $null
+    try {
+        $fso = New-Object -ComObject Scripting.FileSystemObject
+        $folder = $fso.GetFolder($env:TEMP)
+        $shortTemp = [string]$folder.ShortPath
+        $shortAscii = [int]($shortTemp -cmatch '\A[\x00-\x7f]+\z')
+        $shortExists = [int][IO.Directory]::Exists($shortTemp)
+    } catch {} finally {
+        foreach ($com in @($folder, $fso)) {
+            if ($null -ne $com) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($com) }
+        }
+    }
+    $originalTemp = $env:TEMP; $originalTmp = $env:TMP
+    try {
+        if ($shortAscii -and $shortExists) { $env:TEMP = $shortTemp; $env:TMP = $shortTemp }
+        $null = Test-CompilerEvidence 'AddTypeTrivialShortTemp' {
+            Add-Type -TypeDefinition 'public static class A2CompilerShortTemp { public static int Value = 1; }'
+        } ([bool]($shortAscii -and $shortExists)) -TempVariant -ShortAscii $shortAscii -ShortExists $shortExists
+    } finally { $env:TEMP = $originalTemp; $env:TMP = $originalTmp }
+    $asciiScratch = $null; $asciiReady = $false
+    try {
+        try {
+            # The controller grants this account write access only to shared.
+            $candidate = Join-Path (Join-Path $PSScriptRoot 'shared') ('a2-compiler-' + [Guid]::NewGuid().ToString('N'))
+            if ($candidate -cnotmatch '\A[\x00-\x7f]+\z') { throw 'SCRATCH' }
+            $fso = New-Object -ComObject Scripting.FileSystemObject
+            try {
+                $folder = $fso.CreateFolder($candidate)
+                [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($folder)
+                $asciiScratch = $candidate
+            } finally { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($fso) }
+            $env:TEMP = $asciiScratch; $env:TMP = $asciiScratch; $asciiReady = $true
+        } catch {}
+        $null = Test-CompilerEvidence 'AddTypeTrivialAsciiTemp' {
+            Add-Type -TypeDefinition 'public static class A2CompilerAsciiTemp { public static int Value = 1; }'
+        } $asciiReady -TempVariant -ShortAscii $shortAscii -ShortExists $shortExists
+    } finally {
+        $env:TEMP = $originalTemp; $env:TMP = $originalTmp
+        if ($asciiScratch) {
+            try {
+                $item = Get-Item -LiteralPath $asciiScratch -Force
+                if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'SCRATCH' }
+                foreach ($file in @(Get-ChildItem -LiteralPath $asciiScratch -Force)) {
+                    if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'SCRATCH' }
+                    [IO.File]::Delete($file.FullName)
+                }
+                [IO.Directory]::Delete($asciiScratch, $false)
+            } catch {}
+        }
+    }
+    $null = Test-CompilerEvidence 'AddTypeViaProductHelper' {
+        Invoke-BoardAddType -TypeDefinition 'public static class A2CompilerProductHelper { public static int Value = 1; }'
+    } $loaded -TempVariant -ShortAscii $shortAscii -ShortExists $shortExists
+}
 $probeReady = Test-CompilerEvidence 'AddTypeNetworkProbe' { Initialize-NetworkProbe } $loaded
 $null = Test-CompilerEvidence 'AddTypeNative' { Initialize-NativeJob } $loaded
 $dataReady = Test-Evidence 'GetPhaseReleaseData' {

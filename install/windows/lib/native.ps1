@@ -1,6 +1,136 @@
+# CodeDOM on Windows PowerShell 5.1 cannot reliably compile under a Unicode TEMP.
+# This helper is in native.ps1 so board/phases/evidence share the same code.
+function Assert-AddTypeDirectory {
+    param([string]$Path)
+    if (![IO.Path]::IsPathRooted($Path)) { throw 'ADDTYPE_TEMP' }
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    while ($null -ne $item) {
+        if ($item -isnot [IO.DirectoryInfo] -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'ADDTYPE_TEMP' }
+        $item = $item.Parent
+    }
+}
+
+function Assert-AddTypePrivateDirectory {
+    param([string]$Path, [switch]$Empty)
+    $root = [Environment]::GetFolderPath('CommonApplicationData')
+    $full = [IO.Path]::GetFullPath($Path).TrimEnd([IO.Path]::DirectorySeparatorChar)
+    if ($Path -cnotmatch '\A[\x00-\x7f]+\z' -or $full -cnotmatch '\A[\x00-\x7f]+\z' -or
+        [IO.Path]::GetFileName($full) -cnotmatch '\ACampaignBoard-tmp-[0-9a-f]{32}\z' -or
+        ![string]::Equals([IO.Path]::GetDirectoryName($full), [IO.Path]::GetFullPath($root).TrimEnd([IO.Path]::DirectorySeparatorChar), [StringComparison]::OrdinalIgnoreCase)) { throw 'ADDTYPE_TEMP' }
+    Assert-AddTypeDirectory $Path
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try { $sid = $identity.User } finally { $identity.Dispose() }
+    # Inspect only Owner and Access, never the SACL. Verification never repairs
+    # permissions or takes ownership of a directory that may have been replaced.
+    $sections = [Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Access
+    $acl = New-Object Security.AccessControl.DirectorySecurity $Path, $sections
+    $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+    if (!$acl.GetOwner([Security.Principal.SecurityIdentifier]).Equals($sid) -or
+        !$acl.AreAccessRulesProtected -or $rules.Count -ne 1) { throw 'ADDTYPE_TEMP' }
+    $rule = $rules[0]
+    if (!$rule.IdentityReference.Equals($sid) -or $rule.IsInherited -or
+        $rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow -or
+        $rule.FileSystemRights -ne [Security.AccessControl.FileSystemRights]::FullControl -or
+        $rule.InheritanceFlags -ne ([Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit) -or
+        $rule.PropagationFlags -ne [Security.AccessControl.PropagationFlags]::None) { throw 'ADDTYPE_TEMP' }
+    if ($Empty -and @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop).Count -ne 0) { throw 'ADDTYPE_TEMP' }
+    Assert-AddTypeDirectory $Path
+}
+
+function New-AddTypeTempDirectory {
+    # A random direct child avoids shared writable intermediate directories.
+    $root = [Environment]::GetFolderPath('CommonApplicationData')
+    if ($root -cnotmatch '\A[\x00-\x7f]+\z') { throw 'ADDTYPE_TEMP' }
+    Assert-AddTypeDirectory $root
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try { $sid = $identity.User } finally { $identity.Dispose() }
+    $path = Join-Path $root ('CampaignBoard-tmp-' + [Guid]::NewGuid().ToString('N'))
+    $security = New-Object Security.AccessControl.DirectorySecurity
+    $security.SetOwner($sid)
+    $security.SetAccessRuleProtection($true, $false)
+    $security.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule $sid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+    if (Test-Path -LiteralPath $path -ErrorAction Stop) { throw 'ADDTYPE_TEMP' }
+    # Apply the security descriptor in the creation syscall: there must never
+    # be a window with inherited Users access. Core only uses this in ACL tests;
+    # Invoke-BoardAddType bypasses temporary folders entirely on PowerShell 7.
+    if ($PSVersionTable.PSEdition -eq 'Core') {
+        [void][IO.FileSystemAclExtensions]::Create((New-Object IO.DirectoryInfo $path), $security)
+    } else { [void][IO.Directory]::CreateDirectory($path, $security) }
+    Assert-AddTypePrivateDirectory $path -Empty
+    return $path
+}
+
+function Get-AddTypeTempDirectory {
+    # The elevated worker and evidence probes can load native.ps1 alone.
+    if (!(Get-Command Get-EntryRoot -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'entry.ps1') }
+    if (!(Get-Command Write-NetworkPrivateBytes -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'network.ps1') }
+    $state = Get-EntryRoot
+    [void][IO.Directory]::CreateDirectory($state)
+    Assert-AddTypeDirectory $state
+    $recordPath = Join-Path $state 'addtype-temp.json'
+    # Serialize foreground/elevated acquisition, including the first creation.
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $lock = $null
+    while ($null -eq $lock) {
+        try { $lock = [IO.File]::Open((Join-Path $state 'addtype-temp.lock'), 'OpenOrCreate', 'ReadWrite', 'None') }
+        catch [IO.IOException] {
+            if ($clock.ElapsedMilliseconds -ge 10000) { throw }
+            Start-Sleep -Milliseconds 50
+        }
+    }
+    try {
+        if (Test-Path -LiteralPath $recordPath -ErrorAction Stop) {
+            # Apply the existing private-file rules before reading the record.
+            Set-NetworkPrivateFile $recordPath
+            try {
+                $record = Read-EntryJson $recordPath
+                if ($record.version -eq 1 -and $record.path -is [string]) {
+                    Assert-AddTypePrivateDirectory $record.path
+                    return $record.path
+                }
+            } catch {
+                # Missing, malformed or unsafe recorded folders are abandoned.
+                # Never repair or delete them, even when their ACL has changed.
+            }
+        }
+        $path = New-AddTypeTempDirectory
+        $json = @{ version = 1; path = $path } | ConvertTo-Json -Depth 20 -Compress
+        Write-NetworkPrivateBytes -Path $recordPath -Bytes ([Text.Encoding]::UTF8.GetBytes($json))
+        return $path
+    } finally { $lock.Dispose() }
+}
+
+function Invoke-BoardAddType {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][string]$TypeDefinition)
+    if ($PSVersionTable.PSEdition -eq 'Core' -or
+        ($env:TEMP -cnotmatch '[^\x00-\x7f]' -and $env:TMP -cnotmatch '[^\x00-\x7f]' -and
+         [IO.Path]::GetTempPath() -cnotmatch '[^\x00-\x7f]')) {
+        Add-Type -TypeDefinition $TypeDefinition -ErrorAction Stop
+        return
+    }
+    $previousTemp = $env:TEMP; $previousTmp = $env:TMP
+    try {
+        try {
+            $private = Get-AddTypeTempDirectory
+            $env:TEMP = $private; $env:TMP = $private
+            Assert-AddTypePrivateDirectory $private
+            $effective = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar)
+            $expected = [IO.Path]::GetFullPath($private).TrimEnd([IO.Path]::DirectorySeparatorChar)
+            if (![string]::Equals($effective, $expected, [StringComparison]::OrdinalIgnoreCase)) { throw 'ADDTYPE_TEMP' }
+        } catch { throw 'ADDTYPE_TEMP' }
+        Add-Type -TypeDefinition $TypeDefinition -ErrorAction Stop
+    } finally {
+        $env:TEMP = $previousTemp; $env:TMP = $previousTmp
+        # Keep the private parent and all remaining contents. CodeDom's elevated
+        # TempFileCollection finalizer can revisit its subdirectory much later.
+    }
+}
+
 # Dot-source only. Initialization is lazy so detached workers can load this file.
 # Child output is capped at 64 KiB per stream; excess bytes are drained.
-# Invalid arguments throw before launch. Runtime failures return ExitCode -1;
+# Invalid arguments and ADDTYPE_TEMP throw before launch. Other runtime failures
+# return ExitCode -1;
 # timeouts return TimedOut true and a null ExitCode after process tree cleanup.
 # Windows requires the native helper and a Job before any child can start.
 # Code identifies unavailable native support or unconfirmed tree termination.
@@ -40,7 +170,7 @@ function Initialize-NativeJob {
         if ($null -eq $nativeType.GetMethod('Launch')) { throw 'NATIVE_UNAVAILABLE' }
         return
     }
-    Add-Type -TypeDefinition @'
+    Invoke-BoardAddType -TypeDefinition @'
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -397,7 +527,10 @@ function Invoke-Native {
             if (!$script:BoardNativeTypeUnavailableV2) {
                 # Cache only a compile/load failure, never a per-call Job failure.
                 try { Initialize-NativeJob }
-                catch { $script:BoardNativeTypeUnavailableV2 = $true }
+                catch {
+                    if ($_.Exception.Message -ceq 'ADDTYPE_TEMP') { throw }
+                    $script:BoardNativeTypeUnavailableV2 = $true
+                }
             }
             if (!$script:BoardNativeTypeUnavailableV2) {
                 try {
@@ -474,6 +607,7 @@ function Invoke-Native {
             [Threading.Thread]::Sleep(5)
         } while ($true)
     } catch {
+        if ($_.Exception.Message -ceq 'ADDTYPE_TEMP') { throw }
         $result.ExitCode = -1
     } finally {
         if ($started -and !$completed) {
@@ -596,7 +730,7 @@ function Resolve-WslHome {
         $fields = $record.Split(':')
         if ($fields.Count -ne 7 -or $fields[0] -cne $User -or !(Test-WslHome $fields[5])) { return $failure }
         return [pscustomobject]@{ Success = $true; Code = $null; Home = $fields[5] }
-    } catch { return $failure }
+    } catch { if ($_.Exception.Message -ceq 'ADDTYPE_TEMP') { throw }; return $failure }
 }
 
 function Send-WslInput {

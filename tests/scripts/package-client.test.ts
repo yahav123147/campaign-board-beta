@@ -391,7 +391,7 @@ it("produces canonical gzip and ZIP bytes across process settings and commits", 
   const tar = await fs.readFile(first.archive);
   expect(tar.subarray(0, 10).toString("hex")).toBe("1f8b08000000000002ff");
   const { gunzipSync } = await import("node:zlib");
-  const archived = await execFileAsync("git", ["-c", "tar.umask=0022", "archive", "--format=tar", "--prefix=campaign-council/", "HEAD"], { cwd: root, encoding: "buffer" });
+  const archived = await execFileAsync("git", ["-c", "tar.umask=0022", "archive", "--format=tar", "--prefix=campaign-council/", "HEAD"], { cwd: root, encoding: "buffer", maxBuffer: 64 * 1024 * 1024 });
   const { readClientTarGz } = await import('@/scripts/package-client.mjs');
   const { gzipSync } = await import('node:zlib');
   const original = gzipSync(archived.stdout, { level: 9 });
