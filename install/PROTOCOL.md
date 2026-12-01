@@ -373,6 +373,113 @@ unique job label and require the explicit `CAMPAIGN_BOARD_REAL_LAUNCHD=1`
 opt-in in Job M on the public beta repo. Job M also starts and waits for a real
 selftest from a board copy and state directory with spaces and Hebrew names.
 
+### Job M full clean Mac installation
+
+`.github/workflows/mac-install-full.yml` is an additional manual-only Job M.
+Its job-level public repository guard prevents paid private-repository runs.
+It runs independently on `macos-15` and `macos-15-intel`, with fail-fast disabled
+and a 45-minute job limit. The driver has a shared 36-minute installation budget,
+per-phase deadlines and bounded native commands, leaving time for driver npm
+dependencies and the unconditional cleanup/summary step. Neither workflow uploads
+raw logs. The original `mac-install.yml` remains the focused worker job.
+
+`scripts/ci-mac-install.mjs` refuses outside Darwin, GitHub Actions, a
+`github-hosted` runner, the explicit CI flag and validated repository/commit pins.
+Its pure `runMacInstallation` takes injected runners, actions, clocks, recording
+and diagnostics. The CLI resolves the real account home with id/dscl and refuses
+preexisting board state, checkout, venv, credentials or board launchd jobs.
+It uses the guide's exact secure-transport curl flags, its single bootstrap hash,
+a fresh mktemp directory, and shasum verification before executing bootstrap.
+All buyer commands use separate absolute executable/argument vectors. The
+workflow checkout supplies only the driver and tests; deps installs inside the
+new account-home checkout, using the product's ordinary workers and downloads.
+
+The ordered expectations are maintained in the driver's `EXPECTED` table:
+
+| Command or phase | Required terminal result/evidence |
+| --- | --- |
+| bootstrap prepare, save-instructions | `ok/PREPARE_OK`, `ok/INSTRUCTIONS_SAVED` |
+| bootstrap check | Both check and bootstrap-check agree on `ok/CHECK_OK` or `ok/CHECK_NOTES` |
+| bootstrap clt, clone | `skip/CLT_PRESENT`, `ok/CLONE_OK` |
+| platform | `ok/PLATFORM_OK`, with prior no-filter consent supplied by this runner experiment |
+| node, python | `ok/NODE_OK` or `skip/NODE_PRESENT`; `ok/PYTHON_OK` or `skip/PYTHON_PRESENT` |
+| claude-find, claude-install, claude-find | Missing CLI, actual `ok/CLAUDE_INSTALLED`, then `ok/CLAUDE_FOUND` |
+| claude-status | `need-user/CLAUDE_LOGIN`; never invoke claude-login |
+| deps, browser | `ok/DEPS_OK` or `skip/DEPS_PRESENT`; `ok/BROWSER_OK` or `skip/BROWSER_PRESENT` |
+| answers-ready, configure | `ok/ANSWERS_NONE`, private answers.json containing only name/fact with ASCII and Hebrew, then `ok/CONFIGURE_OK` or `ok/CONFIGURE_PRESENT` |
+| doctor before stand-in | `fail/DOCTOR_FAIL`; an additional product-environment JSON report has exactly one failed id, claude-oauth |
+| CI python-sandbox probe | Installed venv imports Pillow/numpy/scipy/certifi, allowed read/write succeeds, outside read/write is denied |
+| launcher | `ok/LAUNCHER_OK` or `ok/LAUNCHER_HOME` |
+| stand-in and doctor | Installed CLI parses loggedIn=true and subscriptionType=max; `ok/DOCTOR_OK`; OAuth and Max pass |
+| first-start | `ok/FIRST_START_OK` or `need-user/FIRST_START_MANUAL`; two HTTP 200 board markers on the port in server.json |
+| preview fixture | Build and start the existing Windows CI fixture inside the installed checkout, then two HTTP 200 preview markers |
+| real worker evidence | Both existing opt-in real-launchd kill tests pass, not skipped |
+| stop, uninstall preview, uninstall --yes | `ok/STOP_OK`, `need-user/UNINSTALL_CONFIRM`, `ok/UNINSTALL_OK` |
+
+Each worker start accepts only `start/WORKER_STARTED` or
+`running/WORKER_RUNNING`; wait repeats `running/WORKER_RUNNING` within its
+phase budget, checks attempt continuity, and accepts only that phase's terminal
+results. Unexpected machine lines, exit/status disagreements, truncation and
+timeouts fail the named step. The two real-launchd tests already prove caller
+process-group termination survival and worker-main SIGKILL recovery, including
+the old child's disappearance and empty old group before a replacement attempt.
+The driver runs and inspects their JSON results with
+`CAMPAIGN_BOARD_REAL_LAUNCHD=1`; no product fault hooks are used in installation.
+
+This revision of the product doctor has no `python-sandbox` check id: it checks
+Python/modules and the native sandbox executable's presence. Job M therefore
+runs a separate CI-only Python probe after validating the doctor report. It
+uses the installed checkout's `buildMacProcessSandboxProfile` and
+`installerSandboxReads` grants, the installed venv interpreter, and real
+sandbox-exec. It requires imports and allowed I/O to succeed and both reading
+and writing an existing outside fixture to raise PermissionError. It never
+adds a synthetic pass to a product doctor report or runs an unsandboxed fallback.
+
+An image-preinstalled Claude is recorded with `@@ci claude-preinstalled=1` and
+temporarily quarantined so the installation path is exercised, then restored
+during cleanup. The stand-in is the same fixed, nonsecret JSON as Windows Job A.
+The Mac adapter tries the default Keychain generic-password service
+`Claude Code-credentials`, account resolved by id -un, without replacing an
+existing item. Only the installed CLI and system security tool are trusted to
+read the new entry. If that storage is unavailable or unrecognized, it removes
+the entry and tries the documented private `~/.claude/.credentials.json`
+fallback. No custom CLAUDE_CONFIG_DIR or OAuth environment override is inherited.
+The installed CLI's auth status is parsed in-process; only the boolean outcome
+is emitted. Both doctors must independently recognize the stand-in too. See
+[Claude credential management](https://code.claude.com/docs/en/authentication#credential-management)
+for the platform storage contract. Changes in CLI storage fail this experiment
+instead of manufacturing a passing auth response.
+
+FIRST_START_OK gets a bounded Terminal probe. If it cannot serve the board, or
+FIRST_START_MANUAL is returned, the driver starts the exact stored launcher
+without Terminal and reports `first-start-mode=background`; successful Terminal
+delivery reports `first-start-mode=terminal`. It does not substitute a direct
+Next invocation. This proves launch readiness, not a real buyer's interactive
+Terminal handoff, Claude login, subscription authorization, paid inference or
+filtered Mac network. The runner's resource rule only softens the documented
+memory/disk checks; sandbox failure is never softened.
+The Mac finish initializer preserves the two resource-rule flags through its
+clean environment only when both identify an opted-in GitHub-hosted Darwin
+runner. Previously env -i dropped them, so the standard 7 GB Apple silicon
+runner would fail the doctor's normal memory minimum even after passing the
+bootstrap CI gate. Ordinary Mac callers and Linux keep their prior environment
+contract. Terminal may not inherit the runner flags, which is another reason
+the CI experiment has an explicit background-launcher fallback.
+
+Raw command stdout/stderr remain private under `RUNNER_TEMP/job-m`, never
+uploaded. The job emits validated `@@board` lines, fixed `@@ci` evidence,
+redacted diagnostic tails and the final phase table. Auth output is ineligible
+for diagnostic tails. A private ownership journal makes cleanup work in the
+workflow's separate `--cleanup` process after failure or cancellation. Cleanup
+always attempts credential removal independently of stop/job cleanup failures.
+The successful path removes the stand-in before asserting `left-state`,
+`left-launcher`, `left-jobs`, `left-plists`, `left-venv`, `left-tools` and
+`left-credential` are 0. `left-board` and `left-business` must be 1, with the
+configured profile unchanged. The board checkout and business data remain by
+design; cleanup never recursively deletes them. The job cannot run if the
+runner itself never starts, and hosted-runner execution remains necessary to
+validate downloads, code signing, Keychain access and timing on both chips.
+
 ## Mac tool installation steps
 
 The foreground Bash 3.2 entry points under `install/steps/` run after the worker

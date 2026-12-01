@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { memoryCheck, diskCheck } from "../../scripts/doctor.mjs";
 
 // Native completion commands and concurrent suite workers can exceed 5 seconds.
 vi.setConfig({ testTimeout: 60000, hookTimeout: 60000 });
@@ -361,6 +362,24 @@ const link=fs.link; fs.link=async(...args)=>{await link(...args); process.kill(p
     expect(read(path.join(root, ".env.local"))).toBe(original);
     expect(fs.existsSync(path.join(state, "answers.json"))).toBe(true);
   });
+  it.each([
+    ["1", "github-hosted", true], ["1", "self-hosted", false],
+    ["", "github-hosted", false], ["1", "", false],
+  ])("forwards CI resource flags only for an opted-in hosted Mac: %s %s", async (flag, runner, allowed) => {
+    env.CAMPAIGN_BOARD_CI_RUNNER = String(flag);
+    env.RUNNER_ENVIRONMENT = String(runner);
+    result(command("doctor"), "DOCTOR_OK");
+    const received = JSON.parse(read(path.join(base, "doctor-call.json"))).env;
+    expect(received.CAMPAIGN_BOARD_CI_RUNNER).toBe(allowed ? "1" : undefined);
+    expect(received.RUNNER_ENVIRONMENT).toBe(allowed ? "github-hosted" : undefined);
+    expect(received.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(received.CAMPAIGN_BOARD_TEST).toBeUndefined();
+    expect(received.NODE_OPTIONS).toBeUndefined();
+    expect((await memoryCheck({ root: repo, env: received, totalmem: () => 7 * 2 ** 30 })).status).toBe(allowed ? "warn" : "fail");
+    expect((await diskCheck({ root: repo, platform: "darwin", env: received,
+      statfs: async () => ({ bavail: 14 * 2 ** 30, bsize: 1 }) })).status).toBe(allowed ? "warn" : "fail");
+  });
+
   it("maps temporary-file creation failure to the sole doctor failure line", () => {
     fake("doctor_mktemp", 'echo "private mktemp diagnostic" >&2; exit 1');
     const r = command("doctor"); result(r, "DOCTOR_FAIL", 20);

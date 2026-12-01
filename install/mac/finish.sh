@@ -22,6 +22,13 @@ cb_finish_init() {
     for cb_name in TMPDIR CURL_CA_BUNDLE SSL_CERT_FILE NODE_EXTRA_CA_CERTS npm_config_cafile REQUESTS_CA_BUNDLE CAMPAIGN_COUNCIL_CLAUDE_BIN; do
         [ -z "${!cb_name-}" ] || cb_env[${#cb_env[@]}]="$cb_name=${!cb_name}"
     done
+    # Keep the existing hosted-runner resource rule through env -i. Standard
+    # Apple silicon runners have less memory than the buyer minimum. Both
+    # controls are required; ordinary Mac and all Linux environments stay as-is.
+    if [ "$cb_tools_system" = Darwin ] && [ "${CAMPAIGN_BOARD_CI_RUNNER-}" = 1 ] &&
+        [ "${RUNNER_ENVIRONMENT-}" = github-hosted ]; then
+        cb_env+=("CAMPAIGN_BOARD_CI_RUNNER=1" "RUNNER_ENVIRONMENT=github-hosted")
+    fi
 }
 
 cb_finish_node() { /usr/bin/env -i ${cb_env[@]+"${cb_env[@]}"} "$cb_node_dir/bin/node" "$@"; }
