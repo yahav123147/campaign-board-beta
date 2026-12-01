@@ -666,6 +666,27 @@ foreach ($file in Get-ChildItem -LiteralPath $env:GENERATED -Filter '*.ps1') {
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout).toBe(''); expect(result.stderr).toBe('');
   });
+  it.skipIf(!powershells.length)(`executes compiler TEMP variant records (${shell})`, async () => {
+    const evidence = a2Scripts({ repository: env.GITHUB_REPOSITORY, commit: env.GITHUB_SHA, node: 'C:/node/node.exe' })['evidence.ps1'];
+    const helpers = evidence.slice(evidence.indexOf('function Write-Evidence'), evidence.indexOf("$ready = Test-Evidence 'Environment'"));
+    const dir = await temp(), script = path.join(dir, 'evidence.ps1');
+    await fs.writeFile(script, `$ErrorActionPreference = 'Stop'\n$Phase = 'network'; $suffix = ''\n${helpers}
+. $env:NATIVE_LIBRARY
+$null = Test-CompilerEvidence 'AddTypeTrivialShortTemp' { throw 'NOT_READY' } $false -TempVariant -ShortAscii 0 -ShortExists 1
+$null = Test-CompilerEvidence 'AddTypeTrivialAsciiTemp' { Add-Type -TypeDefinition 'public class A2AsciiVariant {}' } $true -TempVariant -ShortAscii 1 -ShortExists 1
+$null = Test-CompilerEvidence 'AddTypeViaProductHelper' { Invoke-BoardAddType -TypeDefinition 'public class A2ProductVariant {}' } $true -TempVariant -ShortAscii 1 -ShortExists 1
+`);
+    const result = spawnSync(shell, ['-NoProfile', '-NonInteractive', '-File', script], { encoding: 'utf8', timeout: 120000,
+      env: { ...process.env, NATIVE_LIBRARY: path.resolve('install/windows/lib/native.ps1') } });
+    expect(result.status, result.stderr).toBe(0); expect(result.stderr).toBe('');
+    const lines = result.stdout.trim().split(/\r?\n/);
+    expect(evidenceLines(result.stdout, 'network')).toEqual(lines);
+    expect(lines).toHaveLength(6);
+    const compiler = lines.filter(line => line.startsWith('@@ci a2-compiler'));
+    expect(compiler).toHaveLength(3);
+    expect(compiler[0]).toMatch(/ ok=0 short-ascii=0 short-exists=1$/);
+    for (const line of compiler.slice(1)) expect(line).toMatch(/ ok=1 short-ascii=1 short-exists=1$/);
+  }, 120000);
   it.skipIf(!powershells.length)(`executes compiler probes and filters CodeDOM diagnostics (${shell})`, async () => {
     const evidence = a2Scripts({ repository: env.GITHUB_REPOSITORY, commit: env.GITHUB_SHA, node: 'C:/node/node.exe' })['evidence.ps1'];
     const helpers = evidence.slice(evidence.indexOf('function Write-Evidence'), evidence.indexOf("$ready = Test-Evidence 'Environment'"));
@@ -696,3 +717,29 @@ exit 0
     expect(result.stdout).not.toMatch(/A2Invalid|INVALID|Users|דנה/);
   }, 120000);
 }
+
+it.each(['AddTypeTrivialShortTemp', 'AddTypeTrivialAsciiTemp', 'AddTypeViaProductHelper'])('filters user compiler TEMP evidence for %s', fn => {
+  const line = `@@ci a2-compiler step=network fn=${fn} cs=none temp-writable=1 temp-ascii=1 temp-under-profile=0 ok=1 short-ascii=0 short-exists=1`;
+  const invalid = [line + ' private', line + ' runner=1', line.replace('ok=1', 'ok=2'),
+    line.replace('short-ascii=0', 'short-ascii=C:\\Users\\private'), line.replace('short-exists=1', 'short-exists=2'),
+    line.replace('step=network', 'step=source'), line.replace(fn, 'UntrustedFunction'), line.replace('cs=none', 'cs=SOURCE_CODE_ERROR')];
+  expect(evidenceLines([...invalid, line].join('\n'), 'network')).toEqual([line]);
+  expect(evidenceLines(line, 'network', true)).toEqual([]);
+  expect(evidenceLines(line.replace('ok=1', 'ok=0'), 'network')).toEqual([line.replace('ok=1', 'ok=0')]);
+});
+
+it('runs independent user TEMP variants with restoration and the product helper', () => {
+  const evidence = a2Scripts({ repository: env.GITHUB_REPOSITORY, commit: env.GITHUB_SHA, node: 'C:/node/node.exe' })['evidence.ps1'];
+  const variants = evidence.slice(evidence.indexOf('# User-only comparisons.'), evidence.indexOf("$probeReady = Test-CompilerEvidence"));
+  expect(variants).toContain('if (!$Runner)');
+  for (const fn of ['AddTypeTrivialShortTemp', 'AddTypeTrivialAsciiTemp', 'AddTypeViaProductHelper']) {
+    expect(variants).toContain(`Test-CompilerEvidence '${fn}'`);
+  }
+  expect(variants).toContain("Join-Path $PSScriptRoot 'shared'");
+  expect(variants).toContain('$folder.ShortPath');
+  expect(variants).toContain('$fso.CreateFolder($candidate)');
+  expect(variants).toContain("Invoke-BoardAddType -TypeDefinition 'public static class A2CompilerProductHelper");
+  expect(variants.match(/\$env:TEMP = \$originalTemp; \$env:TMP = \$originalTmp/g)).toHaveLength(2);
+  expect(variants).toContain('[IO.Directory]::Delete($asciiScratch, $false)');
+  expect(variants).not.toMatch(/-Recurse|::Delete\([^\n]*\$true\)|-Command/);
+});

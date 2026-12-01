@@ -13,7 +13,7 @@ function Get-NetworkHosts {
 
 function Initialize-NetworkProbe {
     if ('CampaignBoardNetworkProbe' -as [type]) { return }
-    Add-Type -TypeDefinition @'
+    Invoke-BoardAddType -TypeDefinition @'
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;

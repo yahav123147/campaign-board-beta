@@ -883,7 +883,10 @@ This foreground elevation contract extends the generic worker record shape:
 `cancelled`, `ok`, `failed`), `features` (state names only, or `unknown`), and
 `output` (at most 4096 UTF-8 bytes, never printed). `exitCode` is the captured
 native installation exit code on completion, null on timeout or request, and
-10 for cancellation. `enable-wsl.current` holds the current attempt.
+10 for cancellation. Results also include `code`; an elevated compiler-folder
+failure records `ADDTYPE_TEMP` with exitCode 20, and the foreground preserves
+that failure even when a reboot is pending. Legacy results may omit `code`.
+`enable-wsl.current` holds the current attempt.
 `enable-wsl.request.json` separately retains `attempt`, integer UTC seconds
 `startedAtUnix`, `encodedCommand`, and optional fields `elevatedPid` and
 `elevatedCreatedUnix`, both initialized to null. Immediately after launch, the
@@ -913,9 +916,10 @@ Elevation outcomes:
 | `need-user/ADMIN_REQUIRED` | 10 | Sign in with an administrator account |
 | `need-user/UAC_CANCELLED` | 10 | Win32 error 1223; record cancelled |
 | `need-user/UAC_PENDING` | 10 | At least 15 minutes without completion and no elevated PID ever recorded |
-| `need-user/RESTART_REQUIRED` | 10 | Current result is ok or failed, and CBS RebootPending exists or a feature is EnablePending |
+| `need-user/RESTART_REQUIRED` | 10 | Current result is ok or failed (except ADDTYPE_TEMP), and CBS RebootPending exists or a feature is EnablePending |
 | `fail/WSL_INSTALL_LOST` | 20 | A recorded elevated process is gone without a final result, including before 15 minutes |
 | `fail/WSL_INSTALL_FAILED` | 20 | Native installation or elevation failed |
+| `fail/ADDTYPE_TEMP` | 20 | No safe compiler temporary folder is available; contact support |
 | `fail/ATTEMPT_MISMATCH` | 20 | Request, current attempt or result disagree |
 | `ok/WSL_ENABLED` | 0 | Recorded installation completed; re-check distro |
 
@@ -1707,6 +1711,74 @@ followed by the deps, python and browser steps, doctor, and first-start when `up
 Repairs have at most two attempts per failing id, then support. The agent never
 reads the support file or buyer content.
 
+## Windows compiler temporary folders
+
+Every `Add-Type -TypeDefinition` call in install/windows uses
+`Invoke-BoardAddType` in lib/native.ps1, including the native Job, network probe
+and IShellLinkW helpers. Assembly-only loading in bootstrap does not compile.
+PowerShell 7 uses its in-memory compiler unchanged. On Windows PowerShell 5.1,
+compilation is unchanged only when TEMP, TMP and `[IO.Path]::GetTempPath()` all
+contain only ASCII. Otherwise only the compilation call receives an ASCII TEMP
+and TMP, with both original values restored in finally on success or failure.
+The effective path matters: .NET Framework's GetTempPath expands ASCII 8.3
+aliases back to long names, which can reintroduce Unicode. The product does not
+use FSO or short paths; `AddTypeTrivialShortTemp` remains an A2 evidence-only
+comparison. After switching TEMP/TMP, require GetTempPath to equal the private
+folder using full paths, trailing directory separators removed, and an
+ordinal-ignore-case comparison. A mismatch returns `ADDTYPE_TEMP` before compilation.
+
+Use one persistent private ASCII folder per Windows user:
+`%ProgramData%\CampaignBoard-tmp-<random 32 hex>`. Its name is recorded in
+`Get-EntryRoot` as `addtype-temp.json` with `{version: 1, path}`. Use the existing
+private-file rules (Set-NetworkPrivateFile / Write-NetworkPrivateBytes): protect
+the record before reading, write bytes only after the temporary file is private,
+and publish by atomic move/replace. Refuse a foreign-owned or reparse record.
+A separate `addtype-temp.lock` serializes foreground/elevated acquisition for up
+to ten seconds, including initial creation. Native-only callers lazily load the
+entry and network libraries for these shared state/private-file functions.
+
+On each call, reuse the recorded folder only after full verification: its full
+path is ASCII, a direct child of the Windows CommonApplicationData known folder,
+and named `CampaignBoard-tmp-` plus 32 lowercase hex digits; neither it nor any
+ancestor is a reparse point; its owner is the current SID; and it has a protected
+DACL with exactly one inheritable FullControl Allow rule for that SID, with no
+propagation flags. Never read or write a SACL. A missing or malformed record,
+missing folder or failed folder verification causes creation and recording of a
+new random folder. Never repair, take ownership of, or delete the old folder.
+Reused folders need not be empty; their contents are never enumerated or removed.
+
+The direct ProgramData child avoids a shared intermediate directory owned by
+another account and needs no administrator-created parent. ProgramData must be
+ASCII with no reparse ancestors. Refuse an already existing random candidate.
+Build DirectorySecurity with the current SID as owner, a protected DACL and the
+single FullControl CI|OI Allow rule before creating anything. On PowerShell 5.1,
+use `[IO.Directory]::CreateDirectory($path, $security)` so the folder is private
+in the creation call, with no inherited Users-access window. PowerShell 7 direct
+Windows ACL tests use FileSystemAclExtensions.Create; its compiler bypasses this
+route. Verify the new folder's security and emptiness, then verify its path and
+security again immediately before compilation. A creation, record-write or final
+verification failure prevents compilation and leaves the folder untouched.
+
+Never delete the private parent or its contents after compilation, and perform
+no cleanup retries. Elevated CodeDom TempFileCollection finalization can revisit
+its high-integrity subdirectory later; removing the parent would let another
+account recreate that path before the elevated finalizer acts. CodeDom deletes
+its own temporary files. Leftover files stay private, and future compilations
+reuse the parent. Abandoned folders (failed verification, failed record writes)
+remain untouched; they can accumulate silently and are not publicly logged.
+
+Failure to acquire or verify the safe compiler folder returns
+`fail/ADDTYPE_TEMP` (exit 20) with the Hebrew support message. This can be returned
+by `enable-wsl`, `wait-enable-wsl` (from the elevated worker), `distro`, `network`,
+`ca`, `net-probe`, `linux-name`, `root-script`, `provision`, `clone`, the Linux
+steps (`node`, `python`, `claude-install`, `deps`, `browser`, `configure`, `doctor`,
+`claude-status`), `claude-login`, `login-wait`, `shortcut` and `first-start`.
+The elevated worker stores `code=ADDTYPE_TEMP` and `exitCode=20` in its failed
+result, including the protocol line, instead of losing it as a generic native
+failure. The foreground maps that code to the Hebrew support message before
+considering a pending restart. Older results without `code` still use the
+existing state-based mapping.
+
 ## Windows filtered internet
 
 Run the foreground `board.ps1 network` command before any WSL work. It reads
@@ -2000,6 +2072,14 @@ In test mode only (`CAMPAIGN_BOARD_TEST=1`), an absolute
 `CAMPAIGN_BOARD_ERROR_RECORD` path receives the caught exception's `ToString()`
 and `ScriptStackTrace` before a shortcut `ENTRY_STATE` result. Diagnostic writes
 are best effort and use UTF-8 without a BOM, as do the test launch records.
+
+Windows uninstall/cleanup FOLLOWUP (uninstall package remains gated): account
+for the persistent `addtype-temp.json` record, `addtype-temp.lock`, and its private
+`%ProgramData%\CampaignBoard-tmp-<random 32 hex>` folder, including abandoned
+folders. Design removal only after all compiler processes and deferred CodeDom
+finalizers are finished, with ownership, ACL and reparse verification. Do not
+remove or repair these folders during compilation. No uninstall implementation
+is included in this change.
 
 The future uninstall package must remove a shortcut only when `shortcut.json`
 matches its path, target, arguments, working directory, and current hash. Never
@@ -2551,6 +2631,19 @@ profile. Scratch files are deleted in finally. The runner keeps its own compiler
 TEMP, even while LOCALAPPDATA is redirected to the protected evidence snapshot.
 Paths, source and compiler messages are never printed.
 
+The user probe additionally runs `AddTypeTrivialShortTemp`,
+`AddTypeTrivialAsciiTemp` and `AddTypeViaProductHelper`, each with a distinct
+trivial type name. The first uses the existing TEMP folder's FSO ShortPath only
+when ASCII and present. The second creates a fresh ASCII folder under the
+probe's writable `shared` scratch area. Each restores TEMP/TMP in finally;
+only its own scratch files and empty directory are removed, without recursion.
+The third calls the product Invoke-BoardAddType with the original user TEMP.
+Each emits `ok`, `short-ascii` and `short-exists` as 0 or 1 alongside the compiler
+facts. Short-path facts describe the original TEMP alias for all three variants.
+Missing prerequisites report ok=0. The runner does not run these variants or
+access the user's writable compiler scratch. None of the probes changes the
+product's installed files or its subsequent environment.
+
 For network the probe checks Get-PhaseReleaseData, Get-NetworkHosts,
 Initialize-NetworkProbe, Get-NetworkObservation and Get-NetworkDecision. Separate
 `GetEntryOptionalField` and `GetBoardMessage` steps reproduce Complete-Board's
@@ -2580,6 +2673,7 @@ Only these public evidence forms are permitted (runner adds ` runner=1`):
 @@ci a2-evidence step=<phase> fn=<fixed-name> ok=<0|1> type=<type-or-none> hresult=<int> line=<int> file=<native|entry|phases|network|board|evidence|other>[ fqid=<id>][ runner=1]
 @@ci a2-evidence admin=<0|1> elevated=<0|1> default-owner=<user|admins|other>[ runner=1]
 @@ci a2-compiler step=<phase> fn=<AddTypeTrivial|AddTypeNetworkProbe|AddTypeNative> cs=<none|CSdddd[,CSdddd...]> temp-writable=<0|1> temp-ascii=<0|1> temp-under-profile=<0|1>[ runner=1]
+@@ci a2-compiler step=<phase> fn=<AddTypeTrivialShortTemp|AddTypeTrivialAsciiTemp|AddTypeViaProductHelper> cs=<none|CSdddd[,CSdddd...]> temp-writable=<0|1> temp-ascii=<0|1> temp-under-profile=<0|1> ok=<0|1> short-ascii=<0|1> short-exists=<0|1>
 @@ci a2-evidence truncated=1
 ```
 

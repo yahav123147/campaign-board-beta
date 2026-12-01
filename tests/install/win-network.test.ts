@@ -121,7 +121,7 @@ for (const shell of powershells.length ? powershells : ["unavailable"])
   describe.skipIf(!powershells.length || process.platform !== "win32")(`Windows network (${shell})`, { timeout: 120000 }, () => {
   it("compiles the native TLS helper on the selected PowerShell", async () => {
     const dir = await directory();
-    const r = await run(shell, ["-NoProfile", "-NonInteractive", "-Command", ". $env:NETWORK_LIBRARY; Initialize-NetworkProbe; [CampaignBoardNetworkProbe]::Fingerprint([byte[]](1,2,3))"], dir,
+    const r = await run(shell, ["-NoProfile", "-NonInteractive", "-Command", ". (Join-Path (Split-Path $env:NETWORK_LIBRARY) 'native.ps1'); . $env:NETWORK_LIBRARY; Initialize-NetworkProbe; [CampaignBoardNetworkProbe]::Fingerprint([byte[]](1,2,3))"], dir,
       { ...process.env, NETWORK_LIBRARY: path.join(root, "install/windows/lib/network.ps1") });
     expect(r.stderr).toBe(""); expect(r.code).toBe(0); expect(r.stdout.trim()).toBe(hash(Buffer.from([1, 2, 3])));
   });
@@ -314,6 +314,7 @@ if (!$acl.AreAccessRulesProtected -or @($acl.Access | Where-Object IsInherited).
     const dir = await directory();
     const script = `
 $ErrorActionPreference = 'Stop'
+. (Join-Path (Split-Path $env:NETWORK_LIBRARY) 'native.ps1')
 . $env:NETWORK_LIBRARY
 Initialize-NetworkProbe
 foreach ($name in @('issuer-cross', 'issuer-cross-no-key', 'copied-ski-root')) {
@@ -561,7 +562,7 @@ it("keeps observation hooks gated, scripts ASCII and shell HOME unread", async (
 it("keeps Add-Type within the check helper's PowerShell 5.1 framework types", async () => {
   const network = await fs.readFile("install/windows/lib/network.ps1", "utf8");
   const check = await fs.readFile("install/check/check-windows.template.ps1", "utf8");
-  const source = network.match(/Add-Type -TypeDefinition @'\r?\n([\s\S]*?)\r?\n'@/)![1];
+  const source = network.match(/Invoke-BoardAddType -TypeDefinition @'\r?\n([\s\S]*?)\r?\n'@/)![1];
   const baseline = check.slice(check.indexOf("public sealed class BoardTlsProbe"), check.indexOf("function Complete-Network"));
   expect(source).not.toMatch(/\bHashSet\b|\bLinq\b/);
   expect(network).not.toMatch(/-ReferencedAssemblies/i);

@@ -417,6 +417,25 @@ exit 0
     const stale = await run(shell, f, path.join(f.release, "install/windows/elevated-wsl-install.ps1"), ["-Attempt", "f".repeat(32)]);
     expect(stale.code).toBe(20); expect(stale.stdout).toBe(""); expect(await fs.readFile(filename)).toEqual(before);
   });
+  it.each(["ADDTYPE_TEMP", "PRIVATE_DIAGNOSTIC"])("preserves the elevated compiler failure and allowlists other errors (%s)", async error => {
+    const f = await fixture(), script = await board(f); await elevation(f, "wrapper");
+    const worker = path.join(f.release, "install/windows/elevated-wsl-install.ps1");
+    const source = await fs.readFile(worker, "utf8");
+    const entry = ". (Join-Path $PSScriptRoot 'lib/entry.ps1')";
+    expect(source).toContain(entry);
+    await fs.writeFile(worker, source.replace(entry, `${entry}\nfunction Invoke-NativeWslCommand { throw '${error}' }`));
+    // Compiler failure must also take priority over an unrelated pending reboot.
+    if (error === "ADDTYPE_TEMP") await fs.writeFile(path.join(f.env.CAMPAIGN_BOARD_REG_ROOT, "features.json"), JSON.stringify(["EnablePending"]));
+    result(await run(shell, f, script, ["enable-wsl"], {}, true), "UAC_STARTED", 30);
+    const record = await awaitCompletion(f);
+    const code = error === "ADDTYPE_TEMP" ? error : "WSL_INSTALL_FAILED";
+    expect(record).toMatchObject({ state: "failed", status: "fail", code, exitCode: error === "ADDTYPE_TEMP" ? 20 : -1, output: "" });
+    expect(record.last).toContain(`code=${code} `);
+    expect(JSON.stringify(record)).not.toContain("PRIVATE_DIAGNOSTIC");
+    const foreground = await run(shell, f, script, ["wait-enable-wsl"], {}, true);
+    result(foreground, code, 20);
+    expect(foreground.stdout).toContain(messages[code]);
+  });
   it("runs the elevated wrapper through encoded text and records bounded output", async () => {
     const f = await fixture(), script = await board(f); await elevation(f, "wrapper");
     result(await run(shell, f, script, ["enable-wsl"]), "UAC_STARTED", 30);

@@ -200,6 +200,7 @@ $release = Join-Path (Join-Path $state 'releases') $current.commit
                     Complete-Board 'ok' 'WSL_ENABLED' 0 $attempt
                 }
                 'failed' {
+                    if ((Get-EntryOptionalField $record 'code') -ceq 'ADDTYPE_TEMP') { Complete-Board 'fail' 'ADDTYPE_TEMP' 20 $attempt }
                     if (Test-EntryRestart $record) { Complete-Board 'need-user' 'RESTART_REQUIRED' 10 $attempt }
                     Complete-Board 'fail' 'WSL_INSTALL_FAILED' 20 $attempt
                 }
@@ -219,6 +220,7 @@ $release = Join-Path (Join-Path $state 'releases') $current.commit
     if (!$elevatedPid) { Complete-Board 'running' 'UAC_WAITING' 30 $attempt }
     Complete-Board 'running' 'WSL_INSTALLING' 30 $attempt
 } catch {
+    if ($_.Exception.Message -ceq 'ADDTYPE_TEMP') { Complete-Board 'fail' 'ADDTYPE_TEMP' 20 }
     if ($_.Exception.Message -eq 'ATTEMPT_MISMATCH') { Complete-Board 'fail' 'ATTEMPT_MISMATCH' 20 }
     Complete-Board 'fail' 'ENTRY_STATE' 20
 }
