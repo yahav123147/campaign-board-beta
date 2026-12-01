@@ -2496,7 +2496,14 @@ After `distro`, before `ca`, run a controlled differential check inside WSL:
    (out-of-range values print -1). These values vary by Windows build (the
    first real run on windows-2025 failed a strict read-back), so they never
    decide the job: step 3's probe is the proof. Refresh Windows IPv4 addresses now, after the
-   WSL adapter exists, so its gateway cannot count as a WSL source.
+   WSL adapter exists. A session counts as WSL when its source is inside the WSL
+   subnet, including the Windows-side vEthernet gateway. Reason: the third real
+   run counted zero WSL sessions while Ubuntu's own net-probe passed through the
+   interceptor with direct HTTPS blocked; the likely cause is WSL NAT presenting
+   VM connections with the gateway as source (the filter-sources totals confirm or
+   refute it). Loopback and other host addresses count as Windows.
+   Per-source totals print as `@@ci filter-sources wsl=<n> windows=<n> unknown=<n>`
+   at teardown and on any FILTER_BYPASSED.
 3. Retry the same cached upstream IP on TCP 443 three times, each with an
    eight-second bound. Any success is immediately `FILTER_EGRESS_OPEN`. After
    all three failures, TCP port 80 on that same IP must succeed; otherwise fail

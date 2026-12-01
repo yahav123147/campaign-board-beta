@@ -26,11 +26,18 @@ export function tlsCredentials(credentials) {
 const ipv4Number = address => address.split('.').reduce((n, part) => n * 256 + Number(part), 0);
 export function sessionSource(address, windowsAddresses, wslSubnet) {
   address = address?.replace(/^::ffff:/, '');
-  if (address === '::1' || address?.startsWith('127.') || windowsAddresses.includes(address)) return 'windows';
+  if (address === '::1' || address?.startsWith('127.')) return 'windows';
+  // Inside the WSL subnet counts as WSL, including the Windows-side vEthernet
+  // gateway: WSL NAT may present a VM connection to the host's own address with
+  // the gateway as source (third real run: zero WSL sessions while Ubuntu's probe
+  // went through the interceptor; filter-sources evidence confirms or refutes it).
+  // Windows processes reach the interceptor from the host's own addresses.
   const [network, prefix] = wslSubnet?.split('/') ?? [];
-  if (!isIPv4(address ?? '') || !isIPv4(network ?? '') || !/^([0-9]|[12][0-9]|3[0-2])$/.test(prefix ?? '')) return 'unknown';
-  const size = 2 ** (32 - Number(prefix));
-  return Math.floor(ipv4Number(address) / size) === Math.floor(ipv4Number(network) / size) ? 'wsl' : 'unknown';
+  if (isIPv4(address ?? '') && isIPv4(network ?? '') && /^([0-9]|[12][0-9]|3[0-2])$/.test(prefix ?? '')) {
+    const size = 2 ** (32 - Number(prefix));
+    if (Math.floor(ipv4Number(address) / size) === Math.floor(ipv4Number(network) / size)) return 'wsl';
+  }
+  return windowsAddresses.includes(address) ? 'windows' : 'unknown';
 }
 
 export function parseEndpoints(source) {
@@ -73,6 +80,7 @@ export function createInterceptor({ tlsOptions, upstreams, upstreamCa = tls.root
   upstreamPort = 443, idleMs = 30000, maxSessions = 50000, maxActive = 256 }) {
   const counts = new Map([...upstreams.keys()].map(host => [host, 0]));
   const wslCounts = new Map(counts);
+  const sourceTotals = { wsl: 0, windows: 0, unknown: 0 };
   let windowsAddresses = [], wslSubnet;
   const sockets = new Set();
   let sessions = 0, active = 0, unhealthy = false, closed = false;
@@ -116,9 +124,9 @@ export function createInterceptor({ tlsOptions, upstreams, upstreamCa = tls.root
         // Windows certificate-only probes cannot satisfy download evidence.
         client.once('data', () => {
           counts.set(host, counts.get(host) + 1);
-          if (sessionSource(client.remoteAddress, windowsAddresses, wslSubnet) === 'wsl') {
-            wslCounts.set(host, wslCounts.get(host) + 1);
-          }
+          const source = sessionSource(client.remoteAddress, windowsAddresses, wslSubnet);
+          sourceTotals[source] += 1;
+          if (source === 'wsl') wslCounts.set(host, wslCounts.get(host) + 1);
         });
         client.pipe(candidate).pipe(client);
         client.resume();
@@ -148,6 +156,7 @@ export function createInterceptor({ tlsOptions, upstreams, upstreamCa = tls.root
     }),
     setSources: (addresses, subnet) => { windowsAddresses = addresses; wslSubnet = subnet; },
     snapshot: (source = 'all') => new Map(source === 'wsl' ? wslCounts : counts),
+    sources: () => ({ ...sourceTotals }),
     assertHealthy: () => ensure(!unhealthy && !closed, 'FILTER_LIMIT'),
     close: async () => {
       closed = true;
@@ -174,6 +183,10 @@ export function filterEvidence(hosts, trusted, reach, blocked) {
   if (reach === undefined) return `@@ci filter root-trusted=${trusted} hosts=${hosts}`;
   ensure([0, 1].includes(reach) && [0, 1].includes(blocked), 'FILTER_EVIDENCE');
   return `@@ci filter root-trusted=${trusted} hosts=${hosts} wsl-reach=${reach} egress-blocked=${blocked}`;
+}
+export function sourceEvidence(totals) {
+  const n = key => (Number.isSafeInteger(totals?.[key]) && totals[key] >= 0 ? totals[key] : -1);
+  return `@@ci filter-sources wsl=${n('wsl')} windows=${n('windows')} unknown=${n('unknown')}`;
 }
 export function sessionEvidence(hosts, counts) {
   return hosts.map(({ host, index }) => {
@@ -600,6 +613,7 @@ export function createFilterActions({ root, env, emit, actions, dependencies = {
     controller.abort();
     await Promise.allSettled([...pending]);
     let failed = false;
+    try { if (interceptor) emit(sourceEvidence(interceptor.sources())); } catch { failed = true; }
     try { if (interceptor) for (const line of sessionEvidence(hosts, interceptor.snapshot('wsl'))) emit(line); }
     catch { failed = true; }
     // Attempt every stage even when a prior removal failed. Keep ownership
@@ -702,7 +716,10 @@ export function createFilterActions({ root, env, emit, actions, dependencies = {
       interceptor.assertHealthy();
       const delta = new Map([...interceptor.snapshot('wsl')].map(([host, n]) => [host, n - (baseline.get(host) ?? 0)]));
       try { assertDownloadSessions(context.filterStep, delta, hosts); }
-      catch { emit(`@@ci filter-check step=${context.filterStep} code=FILTER_BYPASSED`); throw new Error('FILTER_BYPASSED'); }
+      catch {
+        emit(sourceEvidence(interceptor.sources()));
+        emit(`@@ci filter-check step=${context.filterStep} code=FILTER_BYPASSED`); throw new Error('FILTER_BYPASSED');
+      }
       emit(`@@ci filter-check step=${context.filterStep} code=FILTER_OK`);
       return;
     }

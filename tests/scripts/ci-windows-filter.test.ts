@@ -11,7 +11,7 @@ import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import {
   parseEndpoints, filterScripts, createInterceptor, assertDownloadSessions,
   filterEvidence, sessionEvidence, wslReachCommand, resolveUpstreams,
-  tlsCredentials, sessionSource, createFilterActions, FILTER_PHASES, privateCommand,
+  tlsCredentials, sessionSource, sourceEvidence, createFilterActions, FILTER_PHASES, privateCommand,
 } from '../../scripts/ci-windows-filter.mjs';
 
 import { runInstallation } from '../../scripts/ci-windows-install.mjs';
@@ -264,7 +264,7 @@ it('requires every manifest endpoint during net-probe and GitHub during clone', 
 
 it.each([
   ['127.0.0.1', 'windows'], ['::1', 'windows'], ['::ffff:10.0.0.4', 'windows'],
-  ['172.20.0.1', 'windows'], ['172.20.8.5', 'wsl'], ['::ffff:172.20.8.5', 'wsl'],
+  ['172.20.0.1', 'wsl'], ['::ffff:172.20.0.1', 'wsl'], ['172.20.8.5', 'wsl'], ['::ffff:172.20.8.5', 'wsl'],
   ['172.21.8.5', 'unknown'], ['2001:db8::1', 'unknown'],
 ])('classifies session source %s as %s', (address, source) => {
   expect(sessionSource(address, ['10.0.0.4', '172.20.0.1'], '172.20.8.5/20')).toBe(source);
@@ -357,6 +357,7 @@ async function actionFixture(options: { cleanupFailure?: string; parentFailure?:
           assertHealthy: () => {},
           setSources: (addresses: string[], subnet: string) => { expect(addresses).toContain('172.20.0.1'); expect(subnet).toBe('172.20.8.5/20'); },
           snapshot: (source: string) => new Map(source === 'wsl' ? counts : windows),
+          sources: () => ({ wsl: [...counts.values()].reduce((sum, n) => sum + n, 0), windows: [...windows.values()].reduce((sum, n) => sum + n, 0), unknown: 0 }),
         };
       },
     },
@@ -737,4 +738,16 @@ ip_fixture() { if [ "$1" = -6 ]; then printf '%s' '${route}'; [ -n '${route}' ] 
   expect(result.status).toBe(0);
   expect(result.stdout).toContain('FILTER_EGRESS_BLOCKED\n');
   expect(result.stdout.trim().split('\n').at(-1)).toBe(expected);
+});
+
+it('counts the WSL NAT gateway as WSL (third real run counted no WSL sessions) and Windows host addresses as Windows', () => {
+  // Windows processes reach the interceptor from the host's own address (10.0.0.4 here).
+  expect(sessionSource('172.20.0.1', ['10.0.0.4', '172.20.0.1'], '172.20.8.5/20')).toBe('wsl');
+  expect(sessionSource('10.0.0.4', ['10.0.0.4', '172.20.0.1'], '172.20.8.5/20')).toBe('windows');
+  expect(sessionSource('10.0.0.4', ['10.0.0.4'], undefined)).toBe('windows');
+  expect(sessionSource('172.20.0.1', ['10.0.0.4', '172.20.0.1'], undefined)).toBe('windows');
+});
+it('prints per-source session totals as fixed integers', () => {
+  expect(sourceEvidence({ wsl: 3, windows: 2, unknown: 0 })).toBe('@@ci filter-sources wsl=3 windows=2 unknown=0');
+  expect(sourceEvidence({ wsl: -1, windows: 'x', unknown: 1.5 })).toBe('@@ci filter-sources wsl=-1 windows=-1 unknown=-1');
 });
