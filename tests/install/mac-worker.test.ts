@@ -65,7 +65,8 @@ beforeEach(async () => {
   children = [];
   env = { ...process.env, CAMPAIGN_BOARD_TEST: "1", CAMPAIGN_BOARD_STATE_DIR: state,
     CAMPAIGN_BOARD_LAUNCHCTL: fake, CAMPAIGN_BOARD_SELFTEST_SECONDS: "2", CAMPAIGN_BOARD_WAIT_POLL: "0.1",
-    FAKE_LAUNCHCTL_MODE: "", CAMPAIGN_BOARD_KILL: "" };
+    FAKE_LAUNCHCTL_MODE: "", CAMPAIGN_BOARD_KILL: "",
+    CAMPAIGN_BOARD_CI_RUNNER: undefined, RUNNER_ENVIRONMENT: undefined };
   await fs.chmod(fake, 0o755);
   await fs.chmod(groupProbe, 0o755);
   if (process.platform === "darwin" && (await run("/usr/bin/pgrep", ["-g", "99999999"])).code !== 1) {
@@ -239,6 +240,62 @@ cb_platform_running_code selftest
 });
 
 describe.skipIf(process.platform !== "darwin" || process.getuid?.() === 0)("Mac worker with fake launchctl", () => {
+  it("does not forward CI flags into a non-Darwin plist", async () => {
+    const plist = path.join(state, "non-darwin.plist");
+    expect(await run("/bin/bash", ["--norc", "-uc", `
+source "$1/install/mac/launch.sh"
+/usr/bin/uname() { echo Linux; }
+cb_mac_root=$CAMPAIGN_BOARD_STATE_DIR; cb_board_root=$1
+cb_start_step=selftest; cb_start_attempt=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+cb_mac_label=il.campaign-board.selftest.$cb_start_attempt; cb_mac_plist=$2
+cb_mac_plist
+`, "plist", repo, plist], { CAMPAIGN_BOARD_TEST: undefined, CAMPAIGN_BOARD_CI_RUNNER: "1", RUNNER_ENVIRONMENT: "github-hosted" })).toMatchObject({ code: 0 });
+    const data = JSON.parse((await run("/usr/bin/plutil", ["-convert", "json", "-o", "-", plist])).stdout);
+    expect(data.EnvironmentVariables).toEqual({ CAMPAIGN_BOARD_STATE_DIR: state, CAMPAIGN_BOARD_SELFTEST_SECONDS: "2" });
+  });
+
+  it.each([
+    ["1", "github-hosted", true], ["1", "self-hosted", false],
+    [undefined, undefined, false], ["1", undefined, false],
+    [undefined, "github-hosted", false], ["0", "github-hosted", false],
+  ] as const)("passes only allowed CI flags to a clean worker: %s / %s", async (flag, runner, allowed) => {
+    const copy = path.join(state, "clean-worker-board");
+    await fs.mkdir(copy);
+    await fs.copyFile(board, path.join(copy, "board.sh"));
+    await fs.cp(path.join(repo, "install"), path.join(copy, "install"), { recursive: true });
+    board = path.join(copy, "board.sh");
+    const names = ["CAMPAIGN_BOARD_CI_RUNNER", "RUNNER_ENVIRONMENT", "CAMPAIGN_BOARD_TEST", "ANTHROPIC_API_KEY", "CALLER_ONLY"];
+    const launcher = path.join(state, "clean-launchctl.sh");
+    const cleanEnv = `worker_env=()
+        for key in CAMPAIGN_BOARD_STATE_DIR CAMPAIGN_BOARD_SELFTEST_SECONDS CAMPAIGN_BOARD_LAUNCHCTL ${names.join(" ")}; do
+            value=$(/usr/bin/plutil -extract "EnvironmentVariables.$key" raw "$plist" 2>/dev/null) || continue
+            worker_env+=("$key=$value")
+        done
+        `;
+    await fs.writeFile(launcher, (await fs.readFile(fake, "utf8"))
+      .replace('log=$(/usr/bin/plutil', cleanEnv + 'log=$(/usr/bin/plutil')
+      .replace('/usr/bin/perl -MPOSIX', '/usr/bin/env -i "${worker_env[@]}" /usr/bin/perl -MPOSIX'), { mode: 0o700 });
+    await fs.writeFile(path.join(copy, "install/steps/selftest.sh"), `#!/bin/bash
+for name in ${names.join(" ")}; do
+    printf '%s=%s\\n' "$name" "\${!name-unset}"
+done > "$CAMPAIGN_BOARD_STATE_DIR/attempt-env"
+printf '@@board step=selftest status=ok code=SELFTEST_OK\\n'
+`);
+    expect(await entry(["start", "selftest"], { CAMPAIGN_BOARD_LAUNCHCTL: launcher,
+      CAMPAIGN_BOARD_CI_RUNNER: flag, RUNNER_ENVIRONMENT: runner,
+      ANTHROPIC_API_KEY: "caller-secret-sentinel", CALLER_ONLY: "caller-sentinel" })).toMatchObject({ code: 0 });
+    expect(await entry(["wait", "selftest"])).toMatchObject({ code: 0 });
+    const current = (await fs.readFile(path.join(state, "phases/selftest.current"), "utf8")).trim();
+    const plist = path.join(state, "launchd", `${labelFor(current)}.plist`);
+    const data = JSON.parse((await run("/usr/bin/plutil", ["-convert", "json", "-o", "-", plist])).stdout);
+    expect(data.EnvironmentVariables).toEqual({ CAMPAIGN_BOARD_STATE_DIR: state, CAMPAIGN_BOARD_SELFTEST_SECONDS: "2",
+      CAMPAIGN_BOARD_TEST: "1", CAMPAIGN_BOARD_LAUNCHCTL: launcher,
+      ...(allowed ? { CAMPAIGN_BOARD_CI_RUNNER: "1", RUNNER_ENVIRONMENT: "github-hosted" } : {}) });
+    expect(await fs.readFile(path.join(state, "attempt-env"), "utf8")).toBe(
+      `CAMPAIGN_BOARD_CI_RUNNER=${allowed ? "1" : "unset"}\nRUNNER_ENVIRONMENT=${allowed ? "github-hosted" : "unset"}\nCAMPAIGN_BOARD_TEST=1\nANTHROPIC_API_KEY=unset\nCALLER_ONLY=unset\n`);
+    expect(await fs.readFile(path.join(state, "env"), "utf8")).toBe("export PATH=/usr/bin:/bin:/usr/sbin:/sbin\n");
+  }, 15000);
+
   it("starts, rejects duplicates, waits, reports status and unloads", async () => {
     const started = await entry(["start", "selftest"]);
     expect(started, started.stderr).toMatchObject({ code: 0, stdout: expect.stringMatching(/^@@board step=selftest status=start code=WORKER_STARTED attempt=[a-f0-9]{32}\n$/) });

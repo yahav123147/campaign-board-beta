@@ -23,7 +23,8 @@ cb_platform_main() {
         cb_recommended=$(cb_mac_rule memory.recommendedGB) && cb_tolerance=$(cb_mac_rule memory.toleranceGB) || return 2
     [[ $cb_memory =~ ^[0-9]+$ ]] || return 2
     if ! /usr/bin/awk -v b="$cb_memory" -v m="$cb_min" -v t="$cb_tolerance" 'BEGIN {exit !(b/1073741824+t>=m)}'; then
-        cb_mac_result platform fail MEMORY_LOW; return $?
+        if cb_mac_ci_softens memory; then cb_mac_message MEMORY_LOW || return 2
+        else cb_mac_result platform fail MEMORY_LOW; return $?; fi
     fi
     if ! /usr/bin/awk -v b="$cb_memory" -v m="$cb_recommended" -v t="$cb_tolerance" 'BEGIN {exit !(b/1073741824+t>=m)}'; then
         cb_mac_message MEMORY_WARN || return 2
@@ -32,7 +33,8 @@ cb_platform_main() {
     cb_disk=$("$cb_df" -Pk "$cb_home_dir" | /usr/bin/awk 'NR==2 {printf "%.0f",$4*1024}')
     [[ $cb_disk =~ ^[0-9]+$ ]] || return 2
     if ! /usr/bin/awk -v b="$cb_disk" -v m="$cb_min" 'BEGIN {exit !(b/1000000000>=m)}'; then
-        cb_mac_result platform fail DISK_LOW; return $?
+        if cb_mac_ci_softens disk; then cb_mac_message DISK_LOW || return 2
+        else cb_mac_result platform fail DISK_LOW; return $?; fi
     fi
     cb_inspection_network; cb_rc=$?
     case "$cb_rc" in

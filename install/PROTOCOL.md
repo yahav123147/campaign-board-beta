@@ -362,9 +362,10 @@ files and the mode-600 `env` file. The worker sources that file before the step;
 the default is `export PATH=/usr/bin:/bin:/usr/sbin:/sbin`. After sourcing, the
 worker verifies that `cb_home` still equals its expected root; a change is logged
 and exits 20 before any attempt runs. The plist uses `ProcessType=Interactive`.
-The plist passes only
-the explicit state override and selftest duration, plus test mode and fake
-launchctl when test mode is enabled. It never copies the caller's environment.
+The plist passes only the explicit state override and selftest duration, plus
+`CAMPAIGN_BOARD_CI_RUNNER=1` and `RUNNER_ENVIRONMENT=github-hosted` for that attempt
+when both caller values match on Darwin. It never copies the caller's environment
+or forwards test controls or API credentials.
 `CAMPAIGN_BOARD_LAUNCHCTL` accepts an absolute executable path only under
 `CAMPAIGN_BOARD_TEST=1`. There are no launcher signal or group-probe hooks.
 Production always uses system launchctl. Fake tests wait for supervised finite
@@ -570,7 +571,10 @@ result line and exit 0, 10 or 20. Unknown command and step names are refused.
 
 `platform` reads the shared version, chip, memory (including tolerance) and
 home-volume disk rules. It refuses root. Low recommended memory prints a
-catalog warning; memory below the minimum fails. Every Mac endpoint is checked
+catalog warning; memory below the minimum fails. On Darwin with both
+`CAMPAIGN_BOARD_CI_RUNNER=1` and `RUNNER_ENVIRONMENT=github-hosted`, the `platform`
+step prints the existing low-resource messages and continues only for memory and
+disk checks listed in `rules.json` `ciRunner.softens`. Every Mac endpoint is checked
 with Apple curl system trust and compared with Mozilla fingerprints and issuer
 key identifiers using the check script's chain method. A host that fails system
 trust names the affected site using the catalog, without printing network output.

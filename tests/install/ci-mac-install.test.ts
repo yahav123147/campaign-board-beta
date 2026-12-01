@@ -161,6 +161,17 @@ describe('Job M full installation with injected effects', () => {
 });
 
 describe('Mac protocol, pins and environment', () => {
+  it.each([['stop', true], ['uninstall', false]])('traces a second stop only after %s fails', async (failing, traced) => {
+    const h = harness();
+    const runner = h.options.runner;
+    h.options.runner = async (spec: any) => spec.step === failing
+      ? result(spec.protocolStep, 'fail/PROTOCOL_ERROR') : runner(spec);
+    expect(await runMacInstallation(h.options)).toBe(1);
+    expect(h.events.includes('stop-trace')).toBe(traced);
+    if (traced) expect(h.events.indexOf('diagnose')).toBeLessThan(h.events.indexOf('stop-trace'));
+    expect(h.events.at(-1)).toBe('cleanup');
+  });
+
   it('reads only the single pinned bootstrap hash block', () => {
     expect(bootstrapHash(guide)).toBe('c'.repeat(64));
     expect(() => bootstrapHash(guide + guide)).toThrow();
