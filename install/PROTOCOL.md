@@ -972,45 +972,60 @@ All Windows state is beneath an absolute local `%LOCALAPPDATA%\CampaignBoard`:
 
 - `dl/board-<32-hex>.zip.part`, renamed to `dl/board-<zipSha256>.zip` after hash checking.
   Curl receives only ASCII tokens and a relative output filename. Its working
-  directory is set through the process API, with a 15-minute timeout. Each run
+  directory is set through the process API, with an eight-minute timeout. Each run
   uses its own part name. Curl receives `-q -fsSL --proto =https --proto-redir =https
-  --max-filesize 268435456 --ssl-revoke-best-effort --retry 3` before `-o` and
+  --max-filesize 268435456 --ssl-revoke-best-effort --retry 3 --speed-limit 1024 --speed-time 60` before `-o` and
   the URL; configuration files cannot override these defaults.
-- `releases/<commit>.partial-<random hex>` is removed on validation failure.
-  A verified tree becomes `releases/<commit>`. An existing verified tree is
-  reused; a damaged one is moved to `<commit>.bad-<random hex>`. Both moves retry
-  I/O and access failures up to ten times with 500 ms back-off. Cleanup of a
-  redundant partial tree is non-fatal after the existing release is verified.
+- `releases/<commit>.partial-<random hex>` holds extraction until verification.
+  A verified tree becomes `releases/<commit>`. Before creating a partial folder,
+  bootstrap hashes the ZIP manifest stream and reuses an existing release only
+  if its manifest hash matches and its full manifest verification passes.
+  Otherwise extraction proceeds; a damaged or differing release is moved to
+  `<commit>.bad-<random hex>`. Both moves retry I/O and access failures up to ten
+  times with 500 ms back-off. A redundant partial folder is retained if the
+  existing release verifies after extraction.
 - `current.json` is atomically replaced only after verification. Its keys are
-  `commit` (40 hexadecimal digits), `zipSha256` (64 lowercase hex digits), and
+  `commit` (40 lowercase hexadecimal digits), `zipSha256` (64 lowercase hex digits), and
   `manifestSha256` (64 lowercase hex digits, SHA-256 of the exact verified
   `MANIFEST.sha256` bytes). An older pointer without `manifestSha256` returns
   `need-user/BOOT_RERUN`: paste the installation sentence again.
 - `phases/` contains the elevation request and result records described below.
 
-Bootstrap returns 0 for `BOOT_OK`, or 20 for `BOOT_UNCONFIGURED`, `BOOT_URL`,
+Bootstrap returns 0 for `BOOT_OK`, 10 for `need-user/BOOT_BUSY` (wait a minute and paste again), or 20 for `BOOT_UNCONFIGURED`, `BOOT_URL`,
 `BOOT_PATH`, `BOOT_DOWNLOAD`, `BOOT_CURL_OLD`, `BOOT_TLS`, `BOOT_HASH`, `BOOT_ZIP`,
 `BOOT_MANIFEST`, or `BOOT_STATE`. Before a verified catalog is available, its
-human line is just the ASCII code; after verification it uses the Hebrew catalog.
+human line is just the ASCII code except BOOT_BUSY; after verification it uses the Hebrew catalog.
+Bootstrap holds one exclusive dl/bootstrap.lock for the whole run; contention returns BOOT_BUSY with a plain Hebrew line even before a catalog exists. Curl is bounded to 480000 ms with --speed-limit 1024 --speed-time 60. A cached dl/board-<sha>.zip is reused only when its SHA-256 matches the pin. While holding the lock, startup removes only installer-named partial download files older than one hour, skipping directories and reparse points; failure cleans only this run's download part and pointer temporary file.
+Bootstrap never deletes folders; failed partial folders stay under the state root.
+On a third BOOT_BUSY
+in a row, ask the buyer to restart the computer and paste again; recurrence goes
+to support.
 Curl exits 2 and 4 mean the bundled curl is too old and return `BOOT_CURL_OLD`;
 exit 63 (size limit exceeded) returns `BOOT_HASH`.
 Failures never print downloaded content, exception text or user paths.
 
-The downloaded bootstrap is staged at `$env:LOCALAPPDATA\CampaignBoard\bootstrap.ps1`.
+Before any Write, run the read-only first line in the applicable shell block.
+It prints `Join-Path $env:LOCALAPPDATA 'CampaignBoard'`, the exact state root used
+by bootstrap and Get-EntryRoot, without requiring board.ps1. Use that printed
+absolute path for Write of bootstrap.ps1 and answers.json. Never substitute a
+folder API or guess a profile path. On resume, Read an existing bootstrap.ps1
+before overwriting it; do not Read old answers.
 Use these exact invocations in the Bash tool (single quotes protect PowerShell
 variables from Bash expansion):
 
 ```bash
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command '$ErrorActionPreference="Stop"; & (Join-Path $env:LOCALAPPDATA "CampaignBoard/bootstrap.ps1"); exit $LASTEXITCODE'
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command '$ErrorActionPreference="Stop"; $current = Get-Content -LiteralPath (Join-Path $env:LOCALAPPDATA "CampaignBoard/current.json") -Raw -Encoding UTF8 | ConvertFrom-Json; & (Join-Path (Join-Path (Join-Path $env:LOCALAPPDATA "CampaignBoard/releases") $current.commit) "install/windows/board.ps1") enable-wsl; exit $LASTEXITCODE'
+powershell.exe -NoProfile -Command '$ProgressPreference="SilentlyContinue"; $ErrorActionPreference="Stop"; [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false; Join-Path $env:LOCALAPPDATA "CampaignBoard"'
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command '$ProgressPreference="SilentlyContinue"; $ErrorActionPreference="Stop"; & (Join-Path $env:LOCALAPPDATA "CampaignBoard/bootstrap.ps1"); exit $LASTEXITCODE'
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command '$ProgressPreference="SilentlyContinue"; $ErrorActionPreference="Stop"; $current = Get-Content -LiteralPath (Join-Path $env:LOCALAPPDATA "CampaignBoard/current.json") -Raw -Encoding UTF8 | ConvertFrom-Json; & (Join-Path (Join-Path (Join-Path $env:LOCALAPPDATA "CampaignBoard/releases") $current.commit) "install/windows/board.ps1") enable-wsl; exit $LASTEXITCODE'
 ```
 
-Use these exact invocations in the PowerShell tool. The command body uses only
-single quotes (doubled for the outer string), including on Windows PowerShell 5.1:
+Use these exact invocations in the PowerShell tool, with a script block
+so Windows PowerShell 5.1 preserves the native exit code:
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command '$ErrorActionPreference=''Stop''; & (Join-Path $env:LOCALAPPDATA ''CampaignBoard/bootstrap.ps1''); exit $LASTEXITCODE'
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command '$ErrorActionPreference=''Stop''; $current = Get-Content -LiteralPath (Join-Path $env:LOCALAPPDATA ''CampaignBoard/current.json'') -Raw -Encoding UTF8 | ConvertFrom-Json; & (Join-Path (Join-Path (Join-Path $env:LOCALAPPDATA ''CampaignBoard/releases'') $current.commit) ''install/windows/board.ps1'') enable-wsl; exit $LASTEXITCODE'
+powershell.exe -NoProfile -Command { $ProgressPreference='SilentlyContinue'; $ErrorActionPreference='Stop'; [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false; Join-Path $env:LOCALAPPDATA 'CampaignBoard' }
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command { $ProgressPreference='SilentlyContinue'; $ErrorActionPreference='Stop'; & (Join-Path $env:LOCALAPPDATA 'CampaignBoard/bootstrap.ps1'); exit $LASTEXITCODE }
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command { $ProgressPreference='SilentlyContinue'; $ErrorActionPreference='Stop'; $current = Get-Content -LiteralPath (Join-Path $env:LOCALAPPDATA 'CampaignBoard/current.json') -Raw -Encoding UTF8 | ConvertFrom-Json; & (Join-Path (Join-Path (Join-Path $env:LOCALAPPDATA 'CampaignBoard/releases') $current.commit) 'install/windows/board.ps1') enable-wsl; exit $LASTEXITCODE }
 ```
 
 Replace `enable-wsl` with the desired phase. The same wrappers work with `pwsh`
@@ -1018,11 +1033,21 @@ in place of `powershell.exe`. The explicit final `exit $LASTEXITCODE` preserves
 0, 10, 20 and 30 through `-Command` in Windows PowerShell 5.1 and PowerShell 7.
 The initial `$ErrorActionPreference='Stop';` makes a missing pointer or release
 fail before invocation. A result without exactly one `@@board` line is a failure
-regardless of exit code; Claude must not treat it as completion.
+regardless of exit code; Claude must not treat it as completion. The read-only
+path command intentionally has no protocol line. Tool timeouts are at most
+600000 ms. If bootstrap is cut off by that timeout without an @@board line,
+rerun the identical bootstrap command once; a second cut-off goes to support.
+Fresh part and extraction directory names isolate interrupted runs. A verified
+release is reused even if the previous run died before publishing current.json.
 
 `board.ps1 <phase>` accepts exactly `status`, `enable-wsl`, `wait-enable-wsl`,
-or `distro`. The `source <owner/repo> <sha>` command is described under Windows
-phase bodies below. Unknown or extra arguments return `step=board status=fail code=USAGE` with exit 2.
+`distro`, `network`, `claude-status` or `claude-login`, plus `start <phase>`, `wait <phase>` and `worker-clean` as
+described below. `source <owner/repo> <sha>` is described under Windows phase
+bodies, as is `answers-ready [--replace]`; `shortcut [name]` and `first-start [name]` are described under Windows
+desktop. The two Claude commands call their existing bodies in the foreground.
+Unknown or extra arguments return `step=board status=fail code=USAGE` with
+exit 2; invalid answers-ready arguments use step=answers-ready and exit 2;
+malformed source arguments use step=source and exit 20.
 Other state or I/O errors return `fail/ENTRY_STATE` with exit 20. Every result
 has a Hebrew catalog line followed by exactly one protocol line. Console UTF-8
 initialization belongs only to bootstrap and board, never the libraries or the
@@ -1131,13 +1156,16 @@ an ok or failed result and use system state, never localized output.
 DistributionName, State and Version values, then root reads of `/etc/os-release` and a
 120-second `/bin/true` probe. Allow up to 3 x 120 seconds plus tool overhead
 for `distro`. Results are `need-user/WSL_MISSING` (10),
-`need-user/WORKER_PENDING` (10) for missing registration or WSL version other
-than 2 or Lxss State other than 1, `fail/DISTRO_VERSION` (20), `need-user/DISTRO_FIRST_RUN` (10) on a
+`need-user/DISTRO_REPAIR phase=distro-install` (10) for missing registration,
+`need-user/DISTRO_NOT_READY` (10) for a registered distro with Lxss State other
+than 1, `need-user/DISTRO_REPAIR phase=distro-version` (10)
+for WSL version other than 2, `fail/DISTRO_VERSION` (20), `need-user/DISTRO_FIRST_RUN` (10) on a
 bounded first-run timeout, `fail/DISTRO_FAILED` (20) for a failed probe,
 `ok/DISTRO_OK` (0), or `fail/NATIVE_UNAVAILABLE` (20) when the native helper
-is unavailable for any of the three native calls. Re-installation and set-version
-workers remain pending under plan v6 4.1. No worker.ps1, start/wait worker dispatcher, or Windows
-INSTALL-WITH-CLAUDE.md section is included in this package.
+is unavailable for any of the three native calls. On DISTRO_REPAIR, call `start` with the named phase,
+then `wait` until it finishes and rerun `distro`. The trailing ASCII `phase`
+field is an explicit extension to the progress-line grammar for this result
+only. Long Windows phases use the worker below.
 
 `status` returns `ok/STATUS_EMPTY`, `STATUS_READY`, `STATUS_RUNNING`,
 `STATUS_CANCELLED`, `STATUS_FAILED`, or `STATUS_ENABLED` with exit 0, based on
@@ -1169,7 +1197,12 @@ enable-wsl reaches the prompt); a real Process.Start RunAs/UAC prompt (including
 cancellation and hidden console behavior); real Win32_Process identity of an
 elevated process from a medium-integrity caller; and an Administrators-owned elevated
 `enable-wsl.json` subsequently replaced by the medium-integrity foreground via
-`[IO.File]::Replace`. These checks have not been performed by the automated suite.
+`[IO.File]::Replace`. Also run the new body phases from both the CIM-created
+worker and scheduled-task fallback context, especially login-wait and configure,
+plus provision, clone and browser. Verify real `wsl -u <user> --exec`, home
+resolution, login polling, stdin answer receipt and removal, package/user setup,
+checkout and browser installation there. Fake WSL in CI does not prove these
+worker-context operations. These checks have not been performed by the automated suite.
 
 ## Windows phase bodies
 
@@ -1190,13 +1223,12 @@ confirmation run `46444174507` showed unquoted `--status` exit 0, quoted
 Empty or unsafe arguments, including executable paths with spaces, retain the
 existing CommandLineToArgvW/CRT quoting rules.
 
-`install/windows/lib/phases.ps1` contains foreground bodies for a future
-Windows worker. Dot-source `lib/native.ps1` and `lib/entry.ps1` first. The bodies
+`install/windows/lib/phases.ps1` contains foreground building blocks that the
+Windows background worker (see "Windows background worker") sequences. Dot-source `lib/native.ps1` and `lib/entry.ps1` first. The bodies
 return exactly one object with `Status` (`ok`, `skip`, `fail`, or `need-user`),
 `Code`, `ExitCode` (0, 10, or 20), and `LastLine` (the validated terminal child
 line, or an empty string for locally produced results). They never print human
-messages, child output, or console settings. No worker dispatcher is added. Existing worker commands and their
-`WORKER_PENDING` results remain unchanged. Foreground `source` is described
+messages, child output, or console settings. Foreground `source` is described
 below; `shortcut` and `first-start` are described in the Windows desktop section.
 
 `install/windows/phase-test.ps1 <phase> [name]` refuses without
@@ -1374,10 +1406,54 @@ getent, then calls `Invoke-Wsl -User <name> -Home <home>` with these arguments:
 | doctor | 5 minutes |
 | claude-status | 2 minutes |
 
-Before configure, an existing Windows `answers.json` is read as bytes and sent
-only on stdin via `Send-WslInput -Kind answers` (two minutes). Its `receive`
-result is validated first; failure stops configure and passes through its code.
-Buyer answers never enter command arguments. Linux step timeouts return
+The public foreground `board.ps1 answers-ready [--replace]` checks the fixed
+Windows state-root answers.json without reading or printing its contents.
+A regular file yields `ok/ANSWERS_PRESENT` (0). With --replace it deletes only
+that regular file and returns `need-user/ANSWERS_NONE` (10), also when absent.
+Directories, device files, reparse points and I/O errors fail with ENTRY_STATE;
+other arguments use USAGE. Replacement and configure's read/receipt/delete
+share one exclusive state-root answers.lock, waiting at most one second for it.
+Contention returns `need-user/ANSWERS_BUSY` (10) with a plain Hebrew retry line.
+The lock is released before the Linux configure body, including on failure.
+
+Without --replace, absent Windows answers trigger one bounded (90 second)
+Linux readiness probe as the saved, verified owned user using Invoke-Wsl and
+resolved home. Ownership uses the existing root owner check without installing
+or provisioning anything. ROOT_WAIT from that owner check maps to
+`need-user/ROOT_WAIT` (10): wait and retry answers-ready, like ANSWERS_BUSY.
+Linux inbox answers yield `ok/ANSWERS_RETAINED`;
+otherwise .env.local plus the existing configure-present --read-only check must succeed for
+`ok/CONFIGURE_READY`. Its busy result stays `need-user/CONFIGURE_BUSY`; timeout
+fails STEP_TIMEOUT, never ANSWERS_NONE. Otherwise return need-user/ANSWERS_NONE.
+The read-only check opens the existing configuration lock without creating it
+or changing permissions, validates the same profile, and leaves staging links
+and incomplete markers for the later configure call to recover.
+Step 8 runs configure without asking on ANSWERS_RETAINED or CONFIGURE_READY;
+CONFIGURE_PRESENT advances. Only ANSWERS_PRESENT asks keep or replace, with
+consent before replacement. On ANSWERS_NONE ask the two business questions and
+obtain consent before Write and configure. Keeping answers requires consent.
+On ANSWERS_BUSY or CONFIGURE_BUSY, wait a minute and rerun step 8 from answers-ready.
+
+Before configure, an existing regular, non-reparse Windows `answers.json` is
+read as bytes and sent only on stdin via `Send-WslInput -Kind answers` (two
+minutes). Its receive result must validate as RECEIVE_OK; failure preserves the
+Windows file. After receipt, open once with FileMode.Open semantics, read plus
+DELETE access, and FileShare.Read only (no sharing of writes or deletion).
+Reject non-disk files, directories, devices and reparse points using that
+opened handle. Hash bytes from its FileStream and compare SHA-256 with the
+exact bytes sent and acknowledged by RECEIVE_OK. Only a matching digest permits
+SetFileInformationByHandle(FileDispositionInfo, DeleteFile = true) on that same
+handle; closing it completes deletion. Never delete answers by path. A writer's
+sharing violation, changed digest, missing or unsafe file, or any error leaves
+the file alone. Writes, renames and replacement cannot occur while this handle
+is held. A test-only after-hash hook is gated on CAMPAIGN_BOARD_TEST=1.
+Buyer-approved --replace uses the same regular-file handle validation and
+disposition without a digest comparison. Linux owns the received copy for
+configuration and retries.
+The Windows file is UTF-8 JSON with exactly `{"name":"<business name>","fact":"<one true sentence>"}`.
+Name is 1-80 characters and fact 1-400, both nonblank single-line strings
+without control or direction-changing characters. Use the Write tool, never
+shell interpolation. Buyer answers never enter command arguments. Linux step timeouts return
 `fail/STEP_TIMEOUT` (20).
 
 Invoke-Native reports boolean `StdoutTruncated` and `StderrTruncated` flags.
@@ -1868,6 +1944,293 @@ records success only after the trust-store update completes and the expected
 `/etc/ssl/certs/campaign-board-filter.pem` symlink resolves to that certificate.
 An identical file without verified success is retried.
 
+
+## Windows background worker
+
+`board.ps1 start <phase>` and `board.ps1 wait <phase>` support `distro-install`,
+`distro-version`, `ca`, `provision`, `clone`, `net-probe`, `node`, `python`,
+`claude-install`, `deps`, `browser`, `configure`, `doctor`, `login-wait`,
+and the test-only `selftest`. No other start/wait phases are accepted. The CIM worker runs with the
+caller's token, normally unelevated, in the current user's session. The task fallback uses a limited
+token. Both CIM and scheduled-task workers always run System32 Windows PowerShell 5.1.
+All workers use the release folder as their fixed working directory.
+`distro-install` invokes `wsl.exe --install -d Ubuntu-24.04
+--no-launch`; `distro-version` invokes `wsl.exe --set-version Ubuntu-24.04 2`.
+Each uses Invoke-NativeWslCommand with a 20-minute timeout and the native child
+Job protection. Native output is captured, never emitted. Success records
+ok/DISTRO_REPAIRED (0); a timeout or nonzero native exit records
+fail/DISTRO_FAILED (20). Native helper unavailability, returned as Code or
+thrown, records fail/NATIVE_UNAVAILABLE (20). Rerun `distro` after either repair succeeds.
+
+The worker dot-sources phases.ps1 and network.ps1. Dispatch is ca to
+Invoke-PhaseCa, provision to Invoke-PhaseProvision, clone to Invoke-PhaseClone,
+net-probe to Invoke-PhaseNetProbe, login-wait to Invoke-PhaseLoginWait, and the
+seven remaining body phases to Invoke-PhaseLinuxStep with the phase as step.
+No Linux-name argument is supplied: the bodies resolve the saved name.
+The body Status, Code and ExitCode become the terminal record. Optional Hosts
+is retained as `hosts` and appended after attempt as ` hosts=host,host` in
+lastLine. Validated host tokens contain only lowercase DNS labels, dots,
+hyphens and comma separators. Legacy records without hosts remain readable.
+Both the stored Hebrew message and foreground wait interpolate the same hosts.
+
+Phase deadlines sum every sequential native-call bound, then add 300000 ms
+for native cleanup and result publication. The worker reserves 60000 ms of
+that margin for terminal publication. `Get-WorkerPhaseTimeout` contains the
+table; win-budgets.test.ts recomputes it from the bodies' constants, candidate
+count, staged-file count and Windows/both endpoint count. No setup call is
+hidden in the margin.
+
+Cold account selection allows root-script install/readback (2 x 300000) and
+at most ten candidates, each passwd plus group or owner (2 x 120000): 3000000 ms.
+Saved account selection takes no native calls. Provision advances monotonically
+through those candidates across conflicts, so the same bound covers the whole
+scan. It permits eleven user actions, including an initial saved name outside
+the candidate list. Other bodies also allow this cold selection bound, then
+owner verification (2 x 300000 + 120000) and home resolution (120000).
+
+| Phase | Sequential bounds in ms | Deadline including 300000 margin |
+| --- | --- | --- |
+| distro-install, distro-version | 1200000 | 1500000 |
+| ca | Windows TLS observation 15000 + root install/readback 600000 + import 300000 | 1215000 |
+| provision | selection 3000000 + root install/readback 600000 + packages 1800000 + 11 user actions 3300000 + wslconf 300000 | 9300000 |
+| clone | selection 3000000 + owner 720000 + home 120000 + mktemp 120000 + two staged files 720000 (three calls each) + clone 900000 | 5880000 |
+| net-probe | selection 3000000 + owner 720000 + home 120000 + mktemp 120000 + two staged files 720000 (three calls each) + probe 330000 (30000 + 20000 per Windows endpoint, 15 hosts) + cleanup 30000 | 5340000 |
+| node, python | selection 3000000 + owner 720000 + home 120000 + step 900000 | 5040000 |
+| claude-install | selection 3000000 + owner 720000 + home 120000 + step 1200000 | 5340000 |
+| deps, browser | selection 3000000 + owner 720000 + home 120000 + step 1800000 | 5940000 |
+| configure | selection 3000000 + owner 720000 + home 120000 + answers 120000 + step 1800000 | 6060000 |
+| doctor | selection 3000000 + owner 720000 + home 120000 + step 300000 | 4440000 |
+| login-wait | aggregate polling budget 600000 | 900000 |
+
+These are worst-case ceilings, not expected running times. Net-probe allows
+30000 + 20000 per Windows/both endpoint (currently fifteen). Its fixed 30000 ms
+cleanup bound is computed before any worker-budget check, and remains usable
+after the budget expires. Native calls otherwise keep their shorter body limits;
+Get-PhaseTimeout clamps them to the remaining worker budget. An exhausted
+worker budget records fail/STEP_TIMEOUT, preserving an existing ADDTYPE_TEMP
+or NATIVE_UNAVAILABLE failure. The task fallback uses the same
+phase-specific deadline. Login polling has its own ten-minute aggregate limit
+covering all nested calls. Test-only selftest permits 999000 + 300000 ms.
+The guarded CAMPAIGN_BOARD_WORKER_BODY_HOOK can replace body functions in fixture
+workers; it is ignored unless CAMPAIGN_BOARD_TEST=1.
+
+The start method is CREATE_NEW_CONSOLE with a hidden window pending the
+supervisor's confirmation: Windows CI evidence under PowerShell 5.1 and 7
+showed that the previously planned detached flag exited 0 without executing
+the script, whereas CreateFlags 16 with ShowWindow 0 executed it. Only
+Start-WorkerProcess implements process creation, using Win32_Process.Create
+and a Win32_ProcessStartup instance typed by Get-CimClass and
+New-CimInstance -ClientOnly. No script-host wrapper is used. CI execution does
+not prove that Windows Terminal on a buyer's machine never flashes a window.
+
+State is under Get-EntryRoot, normally `%LOCALAPPDATA%\CampaignBoard\phases`.
+For each phase:
+
+- `<phase>.entry.lock` serializes short foreground state changes.
+- `<phase>.lock` holds JSON containing `attempt`, `pid`, and `created` (UTC
+  CIM CreationDate ticks as a string). The worker holds FileShare.None for
+  its entire life. The started marker supplies readable identity while the
+  exclusive file is open. A busy kernel lock always prevents another launch.
+- `<phase>.current` holds 32 lowercase hex digits generated from 16 bytes
+  using RandomNumberGenerator.
+- `<phase>.started.json` contains the worker's attempt, PID and creation time.
+- `<phase>.json` contains `phase`, `attempt`, `status`, `code`, `exitCode`, `startedAt`,
+  `endedAt`, `lastLine`, and `message`. This is the Windows worker extension
+  of the shared record format. Optional `hosts` carries the body host list.
+  `message` comes from the Hebrew catalog with hosts substituted.
+
+All status, marker and current files use UTF-8 without BOM, written through a
+temporary file in the same folder, flushed to disk with FileStream.Flush(true)
+before File.Replace or File.Move. Writers retry
+IOException and UnauthorizedAccessException up to 20 times at 50 ms intervals.
+Under the exclusive reservation they can recover from elevated ACL-copy failures
+by deleting the target and moving the temporary file. One shared record reader
+opens with FileShare.ReadWrite | FileShare.Delete and retries sharing failures
+up to five times at 25 ms intervals. Its outcomes are RECORD, ABSENT (confirmed
+missing), CORRUPT (readable but empty, unparseable or invalid, including a
+malformed current token), and UNAVAILABLE (sharing/access failure or an
+unreserved read during the ACL fallback gap). Worker status validation includes
+running and terminal fields. With both reservations held and the saved owner
+confirmed gone, foreground recovery can normalize CORRUPT like ABSENT. The
+worker treats CORRUPT as a stop condition and exits silently with 30 before
+ownership, marker or status writes. Wait publishes and returns
+fail/STEP_NO_RESULT (20) for corrupt status belonging to the current attempt,
+so one wait emits one failure instead of polling forever. A corrupt current
+returns STEP_NO_RESULT without an attempt; start can replace it after the same
+lock and identity checks. Wait retries UNAVAILABLE within its shared deadline;
+start returns running/30 without launching. Lost publication never overwrites
+a terminal record that could not be read. The lock
+metadata is written through its held handle. A launch reserves that handle
+while publishing current and recording the PID and creation time returned by
+Create. A queued worker exits immediately when a live started marker matches
+the current attempt while the phase lock is busy; otherwise it retries the
+launch reservation for ten seconds.
+It checks current and existing terminal status and exits silently if superseded,
+occupied, or status is corrupt or unavailable.
+Its own identity replaces the reservation before its started marker is written.
+
+A repeated start returns running/WORKER_RUNNING (30) without changing current
+or launching anything when the lock is held or its saved process is still
+alive with matching creation time, or when identity is unknown.
+Creation times come first from UTC CIM CreationDate. A CIM failure or timeout
+falls back to Diagnostics.Process.GetProcessById(pid).StartTime.ToUniversalTime().
+Access denied in that fallback means not ours; GetProcessById ArgumentException
+means the PID is gone. Other fallback failures leave identity unknown. Start
+returns running/30 on unknown and launches nothing. Wait keeps polling until
+its normal timeout. After three consecutive complete waits observing only
+UNKNOWN for the same attempt, wait returns need-user/WORKER_STUCK (10). Its
+Hebrew catalog line reuses the Mac restart instruction: restart the computer
+and paste the installation sentence again. This does not mark the worker lost,
+change its status, or authorize replacement. A small `<phase>.unknown.json`
+counter is claimed and reset immediately after acquiring the entry lock, before
+reading current or status. It is scoped to the attempt; a non-unknown,
+unavailable or interrupted wait resets it. Reset is attempted even when the
+counter itself could not be read. Per-wait tokens prevent an
+overlapping wait from committing another wait's counter. The final commit
+rechecks current, terminal status and the saved owner under both locks within
+the reserved deadline tail. A confirmed gone process or a reused PID with
+different creation time is stale. Exact CIM-versus-StartTime creation-time
+comparisons allow one microsecond (10 ticks) for CIM rounding or truncation.
+Torn, invalid or oversized
+lock-owner metadata is stale once the caller holds the exclusive handle.
+Persisted PIDs must be positive integers. An unavailable creation time is
+persisted as the explicit string `UNKNOWN`. This marker, or a legacy null or
+absent creation time with a valid PID, still requires querying the OS. A gone
+PID is stale. A running process created more than two seconds (20,000,000 ticks)
+after the owner file's last write time proves PID reuse and is also stale.
+This separate margin accounts for the different process-creation and NTFS
+last-write clocks; the exact creation-time comparison retains its one-microsecond
+tolerance. Read the owner timestamp once, without a separate existence check,
+and use it only when its year is greater than 1601. A missing file's 1601-01-01
+timestamp or any unavailable timestamp cannot establish reuse.
+Otherwise identity remains unknown. Lock owners use the lock file's timestamp;
+started markers use their own timestamp. A present malformed creation time
+(including an empty string or ticks outside the positive DateTime range) is
+stale before any OS query. A live delayed worker whose creation predates its
+owner file remains protected from replacement and loss. With both reservations
+held, start marks the previous
+attempt lost/WORKER_LOST unless it already has a terminal result, then publishes
+a new attempt. If current is absent or corrupt, start removes corrupt status
+under both locks after confirming owner death, before publishing the new
+attempt. A sharing or access failure during deletion returns running/30 and
+preserves current. The next worker replaces that phase's valid previous status record.
+
+Start releases its short entry reservation before waiting up to 20 seconds
+for the exact attempt's started marker. A marker yields start/WORKER_STARTED
+(0). If the marker is late but the process returned by Create is still alive,
+start returns running/WORKER_RUNNING (30) and launches nothing else. If that
+process is gone, it reacquires both reservations and checks current, the shared
+lock identity and the original attempt's status. A terminal result is returned;
+an existing nonterminal record is marked lost. Only a gone original attempt
+with no matching status permits a replacement through a one-shot scheduled
+task, after marking the original lost and publishing a new attempt.
+
+The task is named `CampaignBoard-<phase>-<attempt>`, registered for the current
+interactive user with limited privileges, and started immediately. Its wrapper
+unregisters itself in finally, including failures while decoding configuration
+or setting the working directory. Lost-marking and worker-clean also unregister
+tasks in the root task folder whose principal UserId resolves to the current
+user's SID, excluding Running and Queued tasks. Unverifiable ownership is
+preserved. Wait never performs account-name resolution and keeps tasks whose
+principal needs it. Start and worker-clean resolve account names in a background
+runspace with a five-second timeout; a timed-out lookup keeps the task and is
+cancelled asynchronously so native lookup delays cannot block the caller.
+Only the exact task's self-cleanup wrapper additionally accepts a UserId equal,
+case-insensitively, to the exact account name used when registering that task.
+That name is carried only inside the base64 JSON configuration, never spliced
+into PowerShell source, so ASCII and typographic apostrophes stay inert. The
+wrapper initializes the name to an empty string before decoding. If decoding
+fails, cleanup still checks ownership without the registered-name shortcut.
+Eligible task names match exactly
+`^CampaignBoard-(selftest|distro-install|distro-version)-[0-9a-f]{32}$`.
+The worker checks the shared lock before writing anything, so a delayed task cannot duplicate a live
+worker. Another bounded marker wait applies. A live returned process or occupied
+lock still yields running/30. If both paths fail, start publishes and returns
+need-user/WORKER_BLOCKED (10) and unregisters the task. A delayed task sees
+that terminal result and does no work. The wrapper carries state settings as
+base64-encoded JSON inside an encoded command because CIM and Task Scheduler
+do not inherit the foreground process environment.
+
+Every CIM call has an explicit OperationTimeoutSec; ScheduledTasks calls use
+an explicit CimSession with OperationTimeoutSec 20. Identity queries use five
+seconds, reduced to one second inside wait. Wait releases the phase lock before
+querying identity, then reacquires it and verifies the owner is unchanged.
+A timeout after Create uses the local StartTime fallback; if identity remains
+unknown, start returns running/30 without scheduling a replacement. Start can take up to roughly
+540 seconds in the worst timeout path: three 10-second entry reservations, two
+20-second marker waits, bounded identity and launch calls, task operations and
+up to three exact-task cleanup passes, plus bounded record retries. Claude must
+use a **600000 ms tool timeout** for start, as on Mac. This is an operational
+budget for the bounded calls, not a guarantee against a stalled filesystem.
+
+Wait shares one monotonic 110-second deadline across reads, entry locking,
+identity checks and publication, reserving two seconds for an in-flight
+operation. Lock and polling sleeps are clamped to the remaining time; each
+later operation checks the deadline. It reads only the status whose attempt
+matches current and rechecks current before returning a terminal result.
+Terminal results require matching phase and attempt, an allowed status, a code
+matching `^[A-Z][A-Z0-9_]{1,63}$` in the catalog, and one valid progress line
+agreeing with those fields. The recorded exitCode must equal the status-derived
+exit: ok/skip 0, need-user 10, fail/lost 20 (lost prints fail). Invalid terminal
+fields produce fail/STEP_NO_RESULT (20) with its Hebrew catalog message.
+Wait rebuilds the progress line from validated fields; it never replays raw
+record text. At the deadline it returns running/WORKER_RUNNING (30) without an
+attempt because current may have changed during the final sleep. A free lock
+whose saved process is confirmed gone without a matching terminal result is
+marked lost only after rereading current and status under both reservations.
+Current must be ABSENT, CORRUPT, or still name the same attempt; unavailable
+reads keep polling. Confirmed loss returns fail/WORKER_LOST
+(20). Start again to resume the idempotent phase. A busy kernel lock never
+authorizes loss or replacement.
+
+`worker.ps1 <phase> <attempt>` validates both ASCII tokens before state access.
+It emits no console lines and never changes stream encodings. The phase body
+runs in the worker's foreground; native children use Invoke-Native or Invoke-Wsl
+with hidden child creation. Unexpected exceptions after ownership write
+fail/WORKER_FAILED (20) without exception text, except ADDTYPE_TEMP and
+NATIVE_UNAVAILABLE, which retain their exact fail code (20). Startup CIM and
+task fallback catches rethrow either code to board.ps1, whose foreground
+catch prints that failure without another launch fallback. Wait uses the same
+foreground catch and preserves both terminal failure codes. The worker retains its exclusive
+handle through final publication and closes it in finally.
+
+`selftest` is refused unless CAMPAIGN_BOARD_TEST=1, including in beta CI.
+It sleeps CAMPAIGN_BOARD_SELFTEST_SECONDS (default 5), then records the exact
+WORKER_SELFTEST catalog message. Test-only settings additionally include
+CAMPAIGN_BOARD_WORKER_MARKER_MS (at most 20000), CAMPAIGN_BOARD_WAIT_MS (at most
+110000), CAMPAIGN_BOARD_WORKER_DELAY_MS, CAMPAIGN_BOARD_WORKER_START_HOOK and
+CAMPAIGN_BOARD_WORKER_TASK_HOOK, and CAMPAIGN_BOARD_WORKER_TRANSLATE_HOOK
+(the latter substitutes account translation inside the bounded runspace).
+Each arbitrary-script hook is guarded by
+CAMPAIGN_BOARD_TEST=1; production ignores them. Launch hooks receive
+EncodedCommand, and the task hook also receives TaskName, returning a PID/creation identity
+when available. Task cleanup invokes the test hook with Operation remove and
+TaskName, or Operation clean for a sweep. The fixtures record launch calls and
+run the real worker, including a late original racing its replacement and
+concurrent record readers during publication.
+Windows CI also exercises real CIM under both launcher versions and kills
+the launching PowerShell tree mid-phase, then verifies the worker's final JSON.
+PowerShell 7 coverage applies only to the launcher; the real CIM worker still
+runs System32 Windows PowerShell 5.1.
+
+`board.ps1 worker-clean` is the uninstall hook. Under each phase entry lock,
+it removes only the three known phases' inactive `.lock`, `.current`, `.json`
+and `.started.json` records, plus the `.unknown.json` wait counter. Live matching
+identities and held locks are preserved. When current exists, cleanup acquires
+the phase lock with OpenOrCreate before deleting anything, even if that lock
+file was missing. It removes that lock afterwards, removes stale entry locks
+after releasing them, and continues after a failed deletion. It deletes
+current first. If that fails, every other phase file is preserved and cleanup
+continues with the next phase, so delayed workers still see their terminal guard.
+Elevation
+records, unrelated files and other phase names are preserved. It also removes
+our verified inactive scheduled tasks even when their state files are already gone.
+It returns ok/WORKER_CLEAN (0).
+
+The foreground distro check requests distro-install only when Ubuntu-24.04 is
+not registered. A registered distro whose State is not 1 returns the Hebrew
+need-user/DISTRO_NOT_READY line instead of repeating installation.
+
 ## Installed board skill
 
 The packager moves `client/claude-skill/campaign-board/*` into
@@ -1973,7 +2336,13 @@ Failure to acquire or verify the safe compiler folder returns
 by `enable-wsl`, `wait-enable-wsl` (from the elevated worker), `distro`, `network`,
 `ca`, `net-probe`, `linux-name`, `root-script`, `provision`, `clone`, the Linux
 steps (`node`, `python`, `claude-install`, `deps`, `browser`, `configure`, `doctor`,
-`claude-status`), `claude-login`, `login-wait`, `shortcut` and `first-start`.
+`claude-status`), `answers-ready`, `claude-login`, `login-wait`, `shortcut` and `first-start`.
+Initialize-NativeAnswers uses Invoke-BoardAddType, like the other three source
+compilers. Answers-ready maps compiler-folder failures through
+Get-PhaseReleaseFailure. Configure retains the Windows answers file if the
+conditional delete cannot run; ordinary deletion failures still allow configure
+to continue, but ADDTYPE_TEMP stops it with fail/ADDTYPE_TEMP. The already
+received Linux answers remain available for a later retry.
 The elevated worker stores `code=ADDTYPE_TEMP` for a compiler-folder failure or
 `code=NATIVE_UNAVAILABLE` for a native-helper failure, with `exitCode=20` in
 either failed result, including the protocol line. The foreground maps either
@@ -2080,15 +2449,19 @@ maximum 65536 bytes, with success only after the Linux trust store is updated.
 The result is `ok/CA_IMPORTED` or `skip/CA_PRESENT`. Root-call `ROOT_BUSY` and
 `PROVISION_TIMEOUT` map to `fail/ROOT_WAIT`, as in `Confirm-PhaseOwner`.
 
-Once the owned Linux account is available, call `Invoke-PhaseNetProbe` for
-both clean and inspected connections before clone or other user downloads.
-The worker must sequence `network`, `distro`, `ca`, account provisioning, then
-`net-probe`; worker orchestration is separate from these phase bodies.
-`ca` and `net-probe` are exposed by the gated `phase-test.ps1` driver pending
-the worker merge. They are not public foreground board commands.
+Once the owned Linux account is available, net-probe runs before clone or other user downloads. However, provision's apt downloads necessarily precede net-probe because it needs /usr/bin/curl, so a filter blocking only inside Linux surfaces first as a provision package failure.
+Call `Invoke-PhaseNetProbe` for both clean and inspected connections; it needs
+only that account and the verified Windows release files, not a checkout.
+Claude sequences distro, network, consented ca, provision, net-probe, source,
+then clone. Each worker runs one body.
+`ca` and `net-probe` are exposed by start/wait and the gated phase-test.ps1
+test driver. They are not public foreground board commands.
 
 The probe verifies the release's `install/wsl/net-probe.sh` and endpoints,
 checks ownership of the saved Linux account and resolves its home via getent.
+Get-NetworkHosts accepts only lowercase names with the same grammar as the
+worker record reader: `[a-z0-9]+(?:[.-][a-z0-9]+)*`. Uppercase or malformed
+endpoints fail before producing an unreadable result record.
 As that user, it makes a private mktemp directory under the resolved home,
 stages each file through the shared `Copy-WslUserBytes` helper: create the
 empty target with `/usr/bin/install -m 0600 /dev/null <stage>/<file>`, fill it
@@ -2191,7 +2564,8 @@ Only a failed real-machine browser check permits a helper. The single marked
 comment in `login-window.sh` is the future insertion point. This check cannot
 be replaced by host fixtures.
 
-`Invoke-PhaseLoginWait` is the future worker phase body. It polls the status
+`Invoke-PhaseLoginWait` is a foreground phase body for later sequencing by the
+Windows background worker. It polls the status
 body every 10 seconds for at most 10 minutes, continuing only on
 `need-user/CLAUDE_LOGIN` and `need-user/STEP_BUSY`. Every other result returns
 immediately. The remaining deadline bounds nested owner, home and status
@@ -2351,6 +2725,58 @@ override is retained. Linux fixtures use the existing tool/environment hooks and
 `CAMPAIGN_BOARD_BROWSER` to record URL opening, with
 `CAMPAIGN_BOARD_HTTP_SECONDS` to shorten the HTTP bound.
 
+## Windows instructions for Claude
+
+INSTALL-WITH-CLAUDE-WINDOWS.md is the Windows buyer entry; the Mac guide stays
+Mac-only. It ships in both client archives and therefore the beta snapshot,
+which is copied from the packaged client. Its embedded ASCII bootstrap is
+byte-for-byte install/windows/bootstrap.ps1 except the three release header
+values. The release ceremony fills RELEASE_ZIP_URL with the immutable GitHub
+release ZIP URL, RELEASE_ZIP_SHA256 with that ZIP's digest and RELEASE_COMMIT
+with archive commit X in lowercase 40-hex. Each placeholder occurs once in the guide.
+Bootstrap rejects both __ and RELEASE_ placeholders as BOOT_UNCONFIGURED and
+requires lowercase BoardCommit, matching source validation.
+scripts/release-windows.mjs fills these three pins, always writing lowercase
+commits (see "Windows release tool").
+Never replace a pin after a download mismatch. The guide derives source owner/repo
+from the pinned ZIP URL and uses the header commit X for source; it never
+substitutes a branch, latest commit or private repository. The release guide
+may be published at a later commit, but the requested checkout is X.
+
+Claude resolves the absolute state root using the listed read-only command,
+then writes the fixed block to <state-root>/bootstrap.ps1 using Write and runs
+the exact Bash single-quoted or PowerShell script-block forms in Windows entry. Board invocations read current.json on every call.
+Only listed commands are allowed; buyer text is data and only enters answers
+via Write. Secrets, account fields, raw logs and child authentication output
+are never shown. Explain in plain Hebrew; machine lines are for Claude.
+Ask consent before changes, especially bootstrap/download, WSL/UAC, filter CA,
+software installation, answers/configuration, shortcut and first start.
+
+Order: 0 bootstrap; 1 status then enable-wsl/wait-enable-wsl as needed;
+2 distro and named repair start/wait; 3 network and consent before ca;
+4 provision, net-probe, source, clone; 5 node, python, claude-install;
+6 claude-status, claude-login when needed, login-wait; 7 deps, browser;
+8 answers-ready, keep/replace consent for saved answers or the two business
+questions, Write new answers.json after consent, configure; 9 doctor;
+10 consent, shortcut and first-start. On restart, paste
+the same installation sentence and resume from status after bootstrap.
+Status routing: STATUS_RUNNING calls wait-enable-wsl; STATUS_ENABLED goes to
+distro; STATUS_EMPTY returns to bootstrap; STATUS_READY, STATUS_CANCELLED and
+STATUS_FAILED ask consent then enable-wsl. WSL_PRESENT skips directly to distro.
+Wait only for an active elevation request or an enable-wsl tool timeout.
+Distro WSL_MISSING returns to consent and enable-wsl. A second WSL_MISSING right after WSL_ENABLED asks the buyer to restart; if it repeats after the restart, support without another UAC prompt. Ask consent before a named
+distro repair. Repeat every wait on running/30; a start returning start/WORKER_STARTED (exit 0) or
+running/WORKER_RUNNING (30) means call wait. Never advance without terminal ok/skip. CLONE_FOLDER_EXISTS
+goes to support. After subscription changes retry board.ps1 claude-status.
+CLAUDE_TIER_UNKNOWN requires subscription confirmation; CLAUDE_TIER requires
+buyer action. NET_BLOCKED names the hosts to ask the filter provider to allow.
+The first-start window owns the board: closing it stops the board. Explain
+shortcut folder fallback and OneDrive desktop sync without changing settings.
+On need-user follow the returned Hebrew line; on failure stop for support.
+Windows has no support bundle yet: send the last Hebrew and machine lines.
+worker-clean is a consented support-only cleanup command. Uninstall is not
+available yet on Windows; ask support. Update is not available yet on Windows.
+
 ## Windows release tool
 
 X is a commit in the public client repository containing the approved packaged
@@ -2462,11 +2888,14 @@ in `RUNNER_TEMP/job-a/distro-registered` for cleanup.
 
 The driver builds the release ZIP at `GITHUB_SHA` and runs the real bootstrap
 through a local fake-curl copy. Before enable-wsl, it runs production
-`board.ps1 network` without TEST and requires `ok/NET_CLEAN`. After `distro`,
-it runs `phase-test.ps1 ca` and requires `skip/NET_CLEAN`, before provisioning
-or any Linux downloads. Default Job A assumes a clean network. The separate
-filter variant below exercises an inspecting root. It then exercises the foreground Windows entry and
-phase-test bodies with PowerShell 5.1: real WSL and Ubuntu provisioning,
+`board.ps1 network` without TEST and accepts `ok/NET_CLEAN` or
+`ok/NET_INSPECTED`. After `distro`, NET_INSPECTED runs production start/wait ca
+and requires `ok/CA_IMPORTED` or `skip/CA_PRESENT`. NET_CLEAN records the fixed
+`ca` result `skip/NET_CLEAN` without a product call. Blocked or failed network
+results stop the job. Clean hosted runners normally take the skip path. The separate filter variant
+below exercises an inspecting root and requires the CA path.
+The driver exercises production Windows workers with PowerShell 5.1:
+real WSL and Ubuntu provisioning,
 public source clone, Linux tools including the official Claude installer,
 configuration, doctor and the real Desktop shortcut. The wsl.conf fixture is
 appended to the distro's shipped file, retaining its boot/systemd settings;
@@ -2483,7 +2912,9 @@ On `fail/CLONE_STAGE_FAILED` from net-probe or clone, Job A uses the product lau
 
 This does not prove the real release download (windows-release-check and beta
 testers cover that), a buyer's UAC prompt, Windows 11 compatibility, real Claude
-account authentication, or the background worker. Nothing in Job A reads
+account authentication, or a successful worker launch on a buyer machine.
+A successful CI run now exercises the production background worker launch; A2
+runs that launch under its standard Hebrew account. Nothing in Job A reads
 `CAMPAIGN_BOARD_CI_RUNNER`: check-windows is not run, and doctor's resource
 checks run unsoftened inside WSL. Only bootstrap gets the fake-curl hooks;
 phase-test gets only the TEST gate, and every product call keeps CI_RUNNER.
@@ -2492,9 +2923,50 @@ on product calls or the shortcut launch. Initially no login credential is suppli
 claude-status must return `need-user/CLAUDE_LOGIN`. Doctor must append exactly
 one new doctor.log line after the run's baseline and report the existing
 `fail/DOCTOR_FAIL` result with only the missing OAuth check failing; stale,
-replaced or multiple new reports and other failures are red. Configure has
-a 34-minute outer bound, including the two-minute answers receive and the
-30-minute step plus margin.
+replaced or multiple new reports and other failures are red.
+
+Worker phases run `board.ps1 start <phase>` followed by repeated
+`board.ps1 wait <phase>` using the same Bash-tool payload as the buyer guide,
+without TEST or a Linux-name argument. Start accepts start/WORKER_STARTED (0),
+running/WORKER_RUNNING (30), or an already published accepted terminal result;
+wait repeats only on running/WORKER_RUNNING (30). Each phase has the exact
+Get-WorkerPhaseTimeout ceiling from the Windows background worker table,
+including start time. The worker's internal wait limit is 110000 ms. Each
+foreground call uses at most the guide's 600000 ms tool budget (or remaining
+phase time), leaving room for process startup around the internal wait.
+One-second pauses prevent busy polling; an additional ceiling of
+ceil(phase deadline / 1000) waits bounds even a stalled driver clock.
+Deadline or iteration exhaustion is CI_WORKER_TIMEOUT. A2's existing 54-minute
+controller and the workflows' 60-minute caps can stop earlier than the
+worst-case per-phase ceiling; these caps are unchanged.
+
+The shared sequence after distro/conditional CA is source, seed-wslconf,
+linux-name, provision, check-wslconf, net-probe, clone, node, python,
+claude-install, claude-status, deps, browser, answers-ready, answers, configure,
+answers-gone, doctor, shortcut/check, launch-gate, stand-in-login, login-wait, doctor,
+launch-board, stop-board. Linux-user is reread before and after provision.
+Provision, net-probe, clone, node, python, claude-install, deps, browser,
+configure, doctor and login-wait use start/wait; ca does too when inspected.
+Linux-name and claude-status retain phase-test.ps1, so that TEST-only file is
+still shipped and called for those two foreground checks. Source, network,
+distro, enable-wsl, shortcut and the launch checks retain their existing routes.
+
+The driver follows guide step 8 for a fresh installation: production
+answers-ready must return need-user/ANSWERS_NONE (exit 10) on the fresh runner;
+any other result fails the step (stale state or a fault). Only then the driver
+writes the fixed fixture JSON to <state-root>/answers.json and starts configure.
+After configure the driver requires that answers.json is gone (configure's
+receipt deletes the unchanged file; a leftover fails with CI_ANSWERS_LEFT, so a
+swallowed delete failure cannot leave buyer answers behind while CI is green).
+No answers appear on argv.
+Configure accepts ok/CONFIGURE_OK or ok/CONFIGURE_PRESENT.
+Each worker invocation emits exactly one safe evidence line:
+`@@ci worker step=<phase> start=<integer> waits=<integer> got=<status>/<CODE>`.
+The start field is -1 if no integer exit was captured. Unexpected parsed pairs
+are retained; parser, timeout or runner errors use fixed failure codes.
+All other terminal acceptance rules are unchanged, including the initial
+fail/DOCTOR_FAIL with only claude-oauth failing. After stand-in-login,
+login-wait requires ok/CLAUDE_READY and the second doctor requires ok/DOCTOR_OK.
 
 Before creating the shortcut, Job A redirects Desktop to a OneDrive folder
 with spaces and Hebrew names (`%USERPROFILE%\OneDrive - דוגמה\שולחן העבודה`). A fresh
@@ -2616,8 +3088,7 @@ timeout remains 60 minutes.
 
 `RESTART_REQUIRED` is also a red installation finding because this runner
 cannot restart. Cleanup terminates only Ubuntu registered by this job, as
-recorded in the job folder, and never unregisters it. The driver switches to
-`board.ps1 start/wait` when the Windows worker merges.
+recorded in the job folder, and never unregisters it.
 
 ### Job A with a simulated HTTPS-inspecting filter
 
@@ -2747,7 +3218,8 @@ Require `network` -> `ok/NET_INSPECTED` and `ca` -> `ok/CA_IMPORTED`. Each measu
 phase accepts only its fresh success pair, never `skip/*_PRESENT`, even when a
 cached tool fetches metadata. Unexpected results retain the product phase/code
 and are labeled `unexpected/<status>/<code>` in CI evidence. Fresh WSL-only
-counter snapshots immediately before and after each phase require:
+counter snapshots immediately before the worker start and after its terminal wait
+(the whole start/wait cycle) require:
 
 | Phase | Result | Required new sessions |
 | --- | --- | --- |
@@ -2856,14 +3328,21 @@ release builder, bootstrap fake-curl, shortcut validation and stand-in login.
 
 One long-lived PowerShell controller creates the real local account named
 `דנה כהן`, with membership in Users only. It generates a random SecureString
-password in process and retains the PSCredential there through cleanup. There
-is no scheduled task, plaintext password conversion, password in Node, argv,
+password in process and retains the PSCredential there through cleanup. The controller uses no scheduled task or plaintext password conversion, and
+there is no password in Node, argv,
 environment, files or logs. Its request protocol consists only of an increasing
 integer ID, a fixed step name and an integer timeout. An ASCII stop marker asks
 for cleanup. Scripts are generated before startup; the account has read/execute
 access to them and write access only to shared capture files and its own profile.
 The controller owns request/result files, so the second user cannot replace
 commands or acknowledge requests. No caller-supplied command text is evaluated.
+Worker requests are fixed start-<phase> and wait-<phase> tokens. The generated
+per-user script stores Job A's exact productCommand text in a single-quoted
+PowerShell literal, converts it to UTF-16LE base64 with Text.Encoding.Unicode,
+and invokes PowerShell with -EncodedCommand. This preserves embedded double
+quotes across Windows PowerShell 5.1 native argv processing. The product's CIM
+launch and limited scheduled-task fallback are exercised as that standard user;
+this does not change the controller's credential handling.
 
 Every product command and per-user check starts through
 `Start-Process -Credential -LoadUserProfile`. Each worker checks its SID, actual
@@ -2887,11 +3366,12 @@ The account's own registry, state files, release directory, shell Desktop and
 WSL registration are used throughout; the product exercises its normal
 `\\wsl.localhost` transfers and Hebrew messages.
 
-The sequence and accepted results are:
+A2 uses the same bounded start/wait loops and fixed worker evidence lines
+documented for Job A above. The sequence and accepted results are:
 
 1. Check identity and absence of Ubuntu-24.04 for both runner and account; build
    and stage the pinned release under the account; bootstrap `ok/BOOT_OK`;
-   production network `ok/NET_CLEAN` twice. The second call must return the same
+   production network `ok/NET_CLEAN` or `ok/NET_INSPECTED` twice. The second call must return the same
    accepted pair and exercises replacement of the existing private record;
    any failure stops before import and retains the normal failure evidence.
 2. Runner install `wsl --install -d Ubuntu-24.04 --no-launch --web-download`,
@@ -2906,7 +3386,8 @@ The sequence and accepted results are:
    for at most three retries, five seconds apart, with the fourth call requiring
    DISTRO_OK. The product checks registration state 1, WSL version 2, Ubuntu 24.04
    and a successful root probe. WSL_MISSING, WORKER_PENDING and all failures are red.
-4. CA `skip/NET_CLEAN`; source `ok/SOURCE_SAVED`; seed the shipped wsl.conf;
+4. On NET_CLEAN record CA `skip/NET_CLEAN`; on NET_INSPECTED run start/wait ca
+   accepting `ok/CA_IMPORTED` or `skip/CA_PRESENT`. Then source `ok/SOURCE_SAVED`; seed the shipped wsl.conf;
    linux-name `ok/LINUX_NAME_SAVED`; provision `ok/WSLCONF_UPDATED` or
    `skip/WSLCONF_PRESENT`; reread the selected Linux name and compare wsl.conf
    bytes. Hebrew is not a valid Linux name, so the product's normal candidate
@@ -2918,8 +3399,11 @@ The sequence and accepted results are:
    `skip/PYTHON_PRESENT`; claude-install `ok/CLAUDE_INSTALLED` or
    `skip/CLAUDE_PRESENT`; claude-status `need-user/CLAUDE_LOGIN`;
    deps `ok/DEPS_OK` or `skip/DEPS_PRESENT`; browser `ok/BROWSER_OK` or
-   `skip/BROWSER_PRESENT`; fixture answers; configure `ok/CONFIGURE_OK` or
-   `ok/CONFIGURE_PRESENT`.
+   `skip/BROWSER_PRESENT`; production answers-ready `need-user/ANSWERS_NONE`
+   (guide step 8 on a fresh account); then write fixture answers to the
+   account state root; configure `ok/CONFIGURE_OK` or `ok/CONFIGURE_PRESENT`;
+   then the account's answers.json must be gone (configure's receipt deletes
+   the unchanged file; worker token ANSWERS_LEFT, exit 118).
 6. Fresh doctor baseline; doctor `fail/DOCTOR_FAIL`, with exactly one appended
    report whose only failed check is claude-oauth. Create and check the actual
    unredirected `<account profile>/Desktop`; shortcut `ok/SHORTCUT_CREATED` or
@@ -2927,7 +3411,8 @@ The sequence and accepted results are:
 7. Run the stored shortcut command as the account. Require exit 20 within five
    minutes, the release's exact Hebrew doctor-gate message, and no HTTP answer
    on ports 4310..4319 in that user's session. Then install the fixed stand-in
-   credentials, require the real CLI's loggedIn/Max result, and rerun doctor for
+   credentials, require the real CLI's loggedIn/Max result, run start/wait
+   login-wait for `ok/CLAUDE_READY`, and rerun doctor for
    `ok/DOCTOR_OK` and one fresh report with OAuth/Max passing and no failures.
 8. Launch the stored shortcut as the account, preserving its PID and creation
    time. Require a live launcher and two HTTP 200 responses with the board's
@@ -2966,7 +3451,7 @@ remaining six minutes. Exhausting any bound is a failure, not a skipped phase.
 Public driver output is only fixed `@@ci` words/codes and integers, plus the
 fixed Linux-name token `board`. Strictly parsed unexpected phase pairs are
 reported as `result=unexpected/<status>/<CODE>` before failure; worker failures
-use numeric exits (101-117 for fixed worker tokens, 124 for timeout/cancel,
+use numeric exits (101-118 for fixed worker tokens, 124 for timeout/cancel,
 125 for an unclassified failure). Raw product `@@board` lines, host lists,
 usernames, paths and Hebrew text are never forwarded. A2 disables raw-tail
 diagnostics instead of extending Job A's runner-home redactor to another home. No raw log,

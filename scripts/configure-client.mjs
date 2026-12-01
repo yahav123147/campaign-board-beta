@@ -123,10 +123,11 @@ async function unlinkIfSame(file, identity) {
 // file of the current user before its mode is touched (round 3 security finding).
 const CONFIGURE_LOCK_PROGRAM = `
   umask 077;
-  sysopen(my $lock, $ARGV[0], O_WRONLY|O_APPEND|O_CREAT|O_NOFOLLOW, 0600) or exit 2;
+  my $read_only = $ARGV[1] eq 'read-only';
+  sysopen(my $lock, $ARGV[0], ($read_only ? O_RDONLY : O_WRONLY|O_APPEND|O_CREAT)|O_NOFOLLOW|O_NONBLOCK, 0600) or exit 2;
   my @info = stat($lock) or exit 2;
   exit 2 unless -f _ && $info[4] == $< && $info[3] == 1;
-  chmod(0600, $lock) or exit 2;
+  if (!$read_only) { chmod(0600, $lock) or exit 2; }
   $SIG{ALRM} = sub { exit 30 };
   alarm(30);
   flock($lock, LOCK_EX) or exit 2;
@@ -136,9 +137,9 @@ const CONFIGURE_LOCK_PROGRAM = `
   while (<STDIN>) {}
 `;
 
-export async function withConfigurationLock(projectRoot, operation, start = spawn) {
+export async function withConfigurationLock(projectRoot, operation, start = spawn, readOnly = false) {
   const child = start("/usr/bin/perl", ["-MFcntl=:DEFAULT,:flock", "-e", CONFIGURE_LOCK_PROGRAM,
-    path.join(projectRoot, ".campaign-board-configure.lock")], { stdio: ["pipe", "pipe", "ignore"] });
+    path.join(projectRoot, ".campaign-board-configure.lock"), readOnly ? "read-only" : "write"], { stdio: ["pipe", "pipe", "ignore"] });
   const closed = new Promise(resolve => child.once("close", resolve));
   // A failed spawn or early child exit can close this pipe before cleanup.
   child.stdin.on("error", () => {});

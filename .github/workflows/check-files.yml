@@ -10,7 +10,6 @@ permissions:
 jobs:
   windows:
     runs-on: windows-latest
-    # Evidence rounds; lower again once the worker start is chosen.
     timeout-minutes: 30
     env:
       CAMPAIGN_BOARD_REQUIRE_POWERSHELL: "1"
@@ -58,8 +57,8 @@ jobs:
         shell: pwsh
   mac:
     runs-on: macos-15
-    # The Mac install tests (worker, ops, update) need about 12 minutes on macos-15.
-    timeout-minutes: 30
+    # The Mac install tests (worker, ops, update) plus the Windows worker suite under pwsh need about 28 minutes on macos-15; run 46669035666 was cancelled twice at 30.
+    timeout-minutes: 45
     env:
       CAMPAIGN_BOARD_CHECK_NO_NETWORK: "1"
     steps:

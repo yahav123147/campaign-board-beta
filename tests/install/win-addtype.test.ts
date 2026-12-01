@@ -56,7 +56,7 @@ it("routes every Windows source compilation through the common helper", async ()
     expect(allowed, file).not.toMatch(unwrappedCompilation);
     calls += [...source.matchAll(/Invoke-BoardAddType -TypeDefinition @'/g)].length;
   }
-  expect(calls).toBe(3);
+  expect(calls).toBe(4);
   expect(messages.ADDTYPE_TEMP).toMatch(/[\u0590-\u05ff]/);
   expect(messages.ADDTYPE_TEMP).toContain("לתמיכה");
   const protocol = await fs.readFile("install/PROTOCOL.md", "utf8");
@@ -424,5 +424,38 @@ try {
 }
 `);
     });
+  });
+}
+
+it("preserves ADDTYPE_TEMP through answers-ready and worker failure boundaries", async () => {
+  const phases = await fs.readFile("install/windows/lib/phases.ps1", "utf8");
+  const ready = phases.split("function Invoke-PhaseAnswersReady")[1].split("function Invoke-PhaseLinuxStep")[0];
+  expect(ready).toContain("Initialize-NativeAnswers");
+  expect(ready).toContain("Get-PhaseReleaseFailure $_ 'ENTRY_STATE'");
+  const configure = phases.split("function Invoke-PhaseLinuxStep")[1].split("function Invoke-PhaseClaudeLogin")[0];
+  expect(configure).toContain("catch { if ($_.Exception.Message -ceq 'ADDTYPE_TEMP') { throw } }");
+  const worker = await fs.readFile("install/windows/worker.ps1", "utf8");
+  expect(worker).toContain("$failure = if ($_.Exception.Message -cin @('ADDTYPE_TEMP', 'NATIVE_UNAVAILABLE')) { $_.Exception.Message } else { 'WORKER_FAILED' }");
+  expect(worker).toContain("'fail' $failure 20 $started");
+  const board = await fs.readFile("install/windows/board.ps1", "utf8");
+  expect(board).toContain("if ($_.Exception.Message -ceq 'ADDTYPE_TEMP') { Complete-Board 'fail' 'ADDTYPE_TEMP' 20 }");
+});
+
+it('preserves compiler and native failures in both worker launch fallback catches', async () => {
+  const source = await fs.readFile('install/windows/lib/worker.ps1', 'utf8');
+  for (const variable of ['$created', '$taskCreated']) {
+    expect(source).toContain(`catch { if ($_.Exception.Message -cin @('ADDTYPE_TEMP', 'NATIVE_UNAVAILABLE')) { throw }; ${variable} = $null }`);
+  }
+});
+for (const shell of powershells.length ? powershells : ['unavailable']) {
+  it.skipIf(!powershells.length)(`answers-ready propagates Initialize-NativeAnswers failure (${shell})`, async () => {
+    await run(shell, `
+. (Join-Path (Split-Path $env:NATIVE_LIBRARY) 'phases.ps1')
+function Open-PhaseAnswersLock { return (New-Object IO.MemoryStream) }
+function Get-PhaseAnswersFile { return 'fixture-answers.json' }
+function Invoke-BoardAddType { throw 'ADDTYPE_TEMP' }
+$result = Invoke-PhaseAnswersReady -Replace
+if ($result.Status -cne 'fail' -or $result.Code -cne 'ADDTYPE_TEMP' -or $result.ExitCode -ne 20) { throw 'ANSWERS_MAPPED' }
+`);
   });
 }

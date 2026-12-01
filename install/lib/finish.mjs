@@ -91,12 +91,14 @@ async function main([command, file, value]) {
   }
   if (command === 'claude-path') { claudeValue(file); return; }
   if (command === 'configure-present') {
+    const readOnly = value === '--read-only';
     const { withConfigurationLock, readAnswers, clearIncompleteMarker } = await import('../../scripts/configure-client.mjs');
     const { importTypeScriptModule } = await import('../../scripts/doctor.mjs');
     const { default: nextEnv } = await import('@next/env');
     await withConfigurationLock(file, async () => {
       const envFile = path.join(file, '.env.local');
       let original = fs.lstatSync(envFile);
+      let retainedLinks = 0;
       if (!original.isFile() || original.uid !== process.getuid()) throw new Error();
       // A killed publisher may leave its exclusive staging name linked here.
       // Recover only matching, owned regular files while holding configure's lock.
@@ -104,11 +106,14 @@ async function main([command, file, value]) {
         for (const name of fs.readdirSync(file)) {
           if (!/^\.env\.local\.[a-f0-9]{32}\.tmp$/.test(name)) continue;
           const staging = path.join(file, name), stat = fs.lstatSync(staging);
-          if (stat.isFile() && stat.uid === original.uid && stat.dev === original.dev && stat.ino === original.ino) fs.unlinkSync(staging);
+          if (stat.isFile() && stat.uid === original.uid && stat.dev === original.dev && stat.ino === original.ino) {
+            if (readOnly) retainedLinks++;
+            else fs.unlinkSync(staging);
+          }
         }
         original = fs.lstatSync(envFile);
       }
-      if (!original.isFile() || original.uid !== process.getuid() || original.nlink !== 1) throw new Error();
+      if (!original.isFile() || original.uid !== process.getuid() || original.nlink !== 1 + retainedLinks) throw new Error();
       const fd = fs.openSync(envFile, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
       let contents;
       try {
@@ -126,14 +131,14 @@ async function main([command, file, value]) {
       if (!env.CAMPAIGN_COUNCIL_CLIENT_PROFILE) throw new Error();
       const { loadClientProfile } = await importTypeScriptModule(file, 'config/clientProfile');
       const profile = await loadClientProfile({ env, cwd: file });
-      if (value) {
+      if (value && !readOnly) {
         const answers = await readAnswers(value);
         if (profile.tenant.displayName !== answers.name.trim() || profile.brand.publicName !== answers.name.trim()
           || profile.brand.facts.length !== 1 || profile.brand.facts[0] !== answers.fact.trim()) throw new Error();
       }
-      await clearIncompleteMarker(path.dirname(path.resolve(file, env.CAMPAIGN_COUNCIL_CLIENT_PROFILE)), file,
+      if (!readOnly) await clearIncompleteMarker(path.dirname(path.resolve(file, env.CAMPAIGN_COUNCIL_CLIENT_PROFILE)), file,
         profile.tenant.displayName, profile.brand.facts[0]);
-    });
+    }, undefined, readOnly);
     return;
   }
   if (command === 'port') {

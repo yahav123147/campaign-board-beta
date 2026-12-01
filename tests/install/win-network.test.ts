@@ -641,3 +641,51 @@ it("tells buyers to rerun installation after untrusted or multiple-root help", a
   const messages = JSON.parse(await fs.readFile("install/messages-he.json", "utf8"));
   for (const code of ["NET_UNTRUSTED", "NET_MULTIPLE_ROOTS"]) expect(messages[code]).toMatch(/ואז להדביק שוב את משפט ההתקנה\.$/);
 });
+
+for (const shell of powershells.length ? powershells : ['unavailable']) describe.skipIf(!powershells.length)(`Network budget regression (${shell})`, () => {
+  it('rejects uppercase and malformed hosts before they can become worker records', async () => {
+    const dir = await directory();
+    const r = await run(shell, ['-NoProfile', '-NonInteractive', '-Command', `
+$ErrorActionPreference = 'Stop'
+. $env:NETWORK_LIBRARY
+foreach ($hostName in @('GitHub.com', 'a..b', 'a--b', '-a', 'a.')) {
+    $rejected = $false
+    try { $null = Get-NetworkHosts ([Text.Encoding]::UTF8.GetBytes("$hostName both")) }
+    catch { if ($_.Exception.Message -ceq 'ENTRY_STATE') { $rejected = $true } else { throw } }
+    if (!$rejected) { throw 'Invalid host accepted' }
+}
+$hostsList = @(Get-NetworkHosts ([Text.Encoding]::UTF8.GetBytes("github.com both\`nnodejs.org windows\`nignored mac")))
+if (($hostsList -join ',') -cne 'github.com,nodejs.org') { throw 'Wrong hosts' }
+`], dir, { ...process.env, NETWORK_LIBRARY: path.join(root, 'install/windows/lib/network.ps1') });
+    expect(r).toMatchObject({ code: 0, stdout: '', stderr: '' });
+  });
+  it('still removes its stage with a fixed bound when the worker budget expires', async () => {
+    const dir = await directory();
+    const r = await run(shell, ['-NoProfile', '-NonInteractive', '-Command', `
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 2
+. (Join-Path $env:PHASE_LIB 'phases.ps1')
+. (Join-Path $env:PHASE_LIB 'network.ps1')
+function Get-PhaseReleaseData { return @{ Files = @{ 'install/endpoints.txt' = @{ Bytes = [Text.Encoding]::UTF8.GetBytes('github.com both') }; 'install/wsl/net-probe.sh' = @{ Bytes = [byte[]](1) } } } }
+function Resolve-PhaseName { return @{ Name = 'board'; Result = $null } }
+function Confirm-PhaseOwner { return (New-PhaseResult 'ok' 'USER_OURS') }
+function Resolve-WslHome { return @{ Success = $true; Home = '/home/board' } }
+$script:removed = @()
+$script:phaseWorkerBudget = @{ Clock = [Diagnostics.Stopwatch]::StartNew(); Deadline = 60000 }
+function Invoke-Wsl {
+    param($User, [Alias('Home')][string]$LinuxHome, $Arguments, $Stdin, $TimeoutMs)
+    if ($Arguments[0] -ceq '/usr/bin/mktemp') { return @{ TimedOut = $false; Code = ''; StdoutTruncated = $false; ExitCode = 0; Stdout = '/home/board/.campaign-board-stage-Abcd1234' } }
+    if ($Arguments[0] -ceq '/usr/bin/install') {
+        $script:phaseWorkerBudget.Deadline = 0
+        return @{ TimedOut = $false; Code = ''; ExitCode = 0 }
+    }
+    if ($Arguments[0] -ceq '/usr/bin/rm') { $script:removed += @{ Arguments = $Arguments; TimeoutMs = $TimeoutMs }; return }
+    throw 'Unexpected native call'
+}
+$null = Invoke-PhaseNetProbe
+@($script:removed) | ConvertTo-Json -Depth 5 -Compress
+`], dir, { ...process.env, PHASE_LIB: path.join(root, 'install/windows/lib') });
+    expect(r.code, r.stderr).toBe(0);
+    expect(JSON.parse(r.stdout)).toEqual({ Arguments: ['/usr/bin/rm', '-rf', '--', '/home/board/.campaign-board-stage-Abcd1234'], TimeoutMs: 30000 });
+  });
+});

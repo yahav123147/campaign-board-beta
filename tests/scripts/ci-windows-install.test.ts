@@ -7,11 +7,11 @@ import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   runInstallation, selectMode, productCommand, parseProtocol, productEnvironment, assertProductEnvironment,
-  stageBootstrap, fakeCurlSource, redactTail, summaryRow, WSL_CONF,
+  stageBootstrap, parseBootstrapTokens, fakeCurlSource, redactTail, summaryRow, WSL_CONF,
   verifyWslConf, doctorWithoutLogin, doctorAllPass, STAND_IN_CREDENTIALS, standInLoginCommand, PHASE_MINUTES, BOARD_MARKER,
   createActions, createCapture, probeBoard, diagnosticFiles,
   PRODUCT_STATUS_SCRIPT, stageProbeScript,
-  PREVIEW_FIXTURE_SCRIPT, PREVIEW_MARKER, previewFixtureCommand,
+  PREVIEW_FIXTURE_SCRIPT, PREVIEW_MARKER, previewFixtureCommand, WORKER_TIMEOUT_MS,
 } from '../../scripts/ci-windows-install.mjs';
 import { validateClientArchiveContents } from '../../scripts/package-client.mjs';
 import { cleanup, snapshot, temporaryRoots } from './release-fixture';
@@ -27,19 +27,20 @@ const successful: Record<string, string> = {
   provision: 'ok/WSLCONF_UPDATED', network: 'ok/NET_CLEAN', 'net-probe': 'ok/NET_OK', clone: 'ok/CLONE_OK',
   node: 'ok/NODE_OK', python: 'ok/PYTHON_OK', 'claude-install': 'ok/CLAUDE_INSTALLED',
   'claude-status': 'need-user/CLAUDE_LOGIN', deps: 'ok/DEPS_OK', browser: 'ok/BROWSER_OK',
-  configure: 'ok/CONFIGURE_OK', doctor: 'fail/DOCTOR_FAIL', shortcut: 'ok/SHORTCUT_CREATED',
+  'answers-ready': 'need-user/ANSWERS_NONE', 'login-wait': 'ok/CLAUDE_READY', configure: 'ok/CONFIGURE_OK', doctor: 'fail/DOCTOR_FAIL', shortcut: 'ok/SHORTCUT_CREATED',
 };
 const native = (step: string, pair: string) => {
   const [status, code] = pair.split('/');
   return { stdout: `notice\n@@board step=${step} status=${status} code=${code}\n`, stderr: '',
-    exitCode: ({ ok: 0, skip: 0, 'need-user': 10, fail: 20, running: 30 } as Record<string, number>)[status] };
+    exitCode: ({ start: 0, ok: 0, skip: 0, 'need-user': 10, fail: 20, running: 30 } as Record<string, number>)[status] };
 };
 function harness(overrides: Record<string, string[] | undefined> = {}) {
   let time = 0, doctorCalls = 0;
   const calls: any[] = [], events: string[] = [], rows: any[] = [], output: string[] = [];
   const options = { platform: 'win32', env, clock: { now: () => time, sleep: async (ms: number) => { time += ms; } },
     runner: async (spec: any) => {
-      calls.push(spec); events.push(spec.step); time += 1000;
+      calls.push(spec); events.push(spec.operation ? `${spec.operation}-${spec.step}` : spec.step); time += 1000;
+      if (spec.operation === 'start') return native(spec.step, overrides[`start-${spec.step}`]?.shift() ?? 'start/WORKER_STARTED');
       if (spec.step.startsWith('probe-')) return { stdout: '', stderr: '', exitCode: 0 };
       return native(spec.step, overrides[spec.step]?.shift() ?? (spec.step === 'doctor' && doctorCalls++ > 0 ? 'ok/DOCTOR_OK' : successful[spec.step]));
     },
@@ -68,11 +69,11 @@ describe('Job A core, with no network or Windows processes', () => {
 
   it('executes the required chain, configuration and checks in order, then stops the board', async () => {
     const h = harness(); expect(await runInstallation(h.options)).toBe(0);
-    expect(h.events).toEqual(['preflight', 'release', 'bootstrap', 'network', 'enable-wsl', 'wait-enable-wsl', 'record-distro', 'distro', 'ca', 'source',
-      'seed-wslconf', 'linux-name', 'linux-user', 'provision', 'linux-user', 'check-wslconf', 'net-probe',
-      'clone', 'node', 'python', 'claude-install', 'claude-status', 'deps', 'browser', 'answers', 'configure',
-      'doctor-baseline', 'doctor', 'doctor-report', 'onedrive-desktop', 'shortcut', 'check-shortcut', 'launch-gate',
-      'stand-in-login', 'doctor-baseline', 'doctor', 'doctor-report', 'launch-board', 'stop-board', 'preview-fixture', 'cleanup']);
+    expect(h.events).toEqual(['preflight', 'release', 'bootstrap', 'network', 'enable-wsl', 'wait-enable-wsl', 'record-distro', 'distro', 'source',
+      'seed-wslconf', 'linux-name', 'linux-user', 'start-provision', 'wait-provision', 'linux-user', 'check-wslconf', 'start-net-probe', 'wait-net-probe',
+      'start-clone', 'wait-clone', 'start-node', 'wait-node', 'start-python', 'wait-python', 'start-claude-install', 'wait-claude-install', 'claude-status', 'start-deps', 'wait-deps', 'start-browser', 'wait-browser', 'answers-ready', 'answers', 'start-configure', 'wait-configure', 'answers-gone',
+      'doctor-baseline', 'start-doctor', 'wait-doctor', 'doctor-report', 'onedrive-desktop', 'shortcut', 'check-shortcut', 'launch-gate',
+      'stand-in-login', 'start-login-wait', 'wait-login-wait', 'doctor-baseline', 'start-doctor', 'wait-doctor', 'doctor-report', 'launch-board', 'stop-board', 'preview-fixture', 'cleanup']);
     for (const call of h.calls) {
       expect(call.timeoutMs).toBeGreaterThan(0);
       if (['network', 'shortcut'].includes(call.step)) expect(call.kind).toBe('board');
@@ -92,12 +93,13 @@ describe('Job A core, with no network or Windows processes', () => {
     expect(await runInstallation({ ...h.options, mode: 'filter' })).toBe(0);
     expect(h.events.indexOf('filter-setup')).toBeLessThan(h.events.indexOf('bootstrap'));
     expect(h.events.indexOf('filter-wsl-reach')).toBeGreaterThan(h.events.indexOf('distro'));
-    expect(h.events.indexOf('filter-wsl-reach')).toBeLessThan(h.events.indexOf('ca'));
+    expect(h.events.indexOf('filter-wsl-reach')).toBeLessThan(h.events.indexOf('start-ca'));
     expect(h.events.filter(e => e === 'filter-before-phase')).toHaveLength(7);
     expect(h.events.filter(e => e === 'filter-after-phase')).toHaveLength(7);
     for (const step of ['net-probe', 'clone', 'node', 'python', 'claude-install', 'deps', 'browser']) {
-      const index = h.events.indexOf(step);
-      expect(h.events.slice(index - 1, index + 2)).toEqual(['filter-before-phase', step, 'filter-after-phase']);
+      // The measurement spans the whole worker start/wait cycle.
+      const index = h.events.indexOf(`start-${step}`);
+      expect(h.events.slice(index - 1, index + 3)).toEqual(['filter-before-phase', `start-${step}`, `wait-${step}`, 'filter-after-phase']);
     }
     expect(h.events).toContain('stand-in-login');
     expect(h.events).toContain('launch-board');
@@ -108,7 +110,7 @@ describe('Job A core, with no network or Windows processes', () => {
     const h = harness({ network: [network] });
     expect(await runInstallation({ ...h.options, mode: 'filter' })).toBe(1);
     expect(h.events.slice(-2)).toEqual(['diagnose', 'cleanup']);
-    expect(h.events).not.toContain('ca');
+    expect(h.events).not.toContain('start-ca');
   });
   it('reports the fixed bypass code and cleans up after a filtered download', async () => {
     const h = harness({ network: ['ok/NET_INSPECTED'], ca: ['ok/CA_IMPORTED'] });
@@ -122,22 +124,32 @@ describe('Job A core, with no network or Windows processes', () => {
     expect(h.events.slice(-2)).toEqual(['diagnose', 'cleanup']);
   });
 
-  it('uses byte-exact documented PowerShell wrappers for every product phase', async () => {
+  it('uses byte-exact documented Bash-tool payloads for every product phase', async () => {
     const protocol = await fs.readFile('install/PROTOCOL.md', 'utf8');
-    const block = protocol.slice(protocol.indexOf('Use these exact invocations in the PowerShell tool.'))
-      .match(/```powershell\n([\s\S]*?)```/)![1].trim().split('\n');
+    const start = protocol.indexOf('Use these exact invocations in the Bash tool');
+    expect(start).toBeGreaterThanOrEqual(0);
+    const block = protocol.slice(start).match(/```bash\n([\s\S]*?)```/);
+    expect(block).not.toBeNull();
+    const lines = block![1].trim().split('\n');
+    expect(lines).toHaveLength(3);
+    const payloads = lines.slice(1).map(line => {
+      const match = /^powershell\.exe -NoProfile -ExecutionPolicy Bypass -Command '([^']*)'$/.exec(line);
+      expect(match).not.toBeNull();
+      return match![1];
+    });
     const h = harness(); await runInstallation(h.options);
     for (const call of h.calls) {
-      const tail = call.step === 'source' ? `source ${repository} ${commit}`
+      const tail = call.operation ? `${call.operation} ${call.step}` : call.step === 'source' ? `source ${repository} ${commit}`
         : call.step === 'shortcut' ? 'shortcut runner'
         : ['board', 'bootstrap'].includes(call.kind) || ['linux-name', 'network', 'ca'].includes(call.step)
           ? call.step : `${call.step} runner`;
-      const expected = call.kind === 'bootstrap' ? block[0]
-        : block[1].replace('enable-wsl', tail).replace('install/windows/board.ps1',
+      const expected = call.kind === 'bootstrap' ? payloads[0]
+        : payloads[1].replace('enable-wsl', tail).replace('install/windows/board.ps1',
           call.kind === 'phase' ? 'install/windows/phase-test.ps1' : 'install/windows/board.ps1');
       expect(call.command).toBe(expected);
       expect(call.executable).toBe('powershell.exe');
-      expect(call.args).toEqual(['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', expected + '; exit $LASTEXITCODE']);
+      expect(call.args).toEqual(['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', expected]);
+      expect(call.verbatim).not.toBe(true);
     }
     expect(() => productCommand('board', 'source', [repository + "';bad", commit])).toThrow();
   });
@@ -220,7 +232,7 @@ describe('Job A core, with no network or Windows processes', () => {
   it('preserves wsl.conf bytes and uses the documented timeout margins', () => {
     expect(verifyWslConf('[boot]\nsystemd=true\n' + WSL_CONF + '[user]\ndefault=runner\n', 'runner', '[boot]\nsystemd=true\n')).toBe(true);
     expect(verifyWslConf(WSL_CONF + '[user]\ndefault=runner\n', 'runner', '[boot]\nsystemd=true\n')).toBe(false);
-    expect(PHASE_MINUTES).toMatchObject({ node: 17, python: 17, 'claude-install': 22, 'claude-status': 4, deps: 32, browser: 32, configure: 34, doctor: 7, clone: 17 });
+    expect(PHASE_MINUTES).toMatchObject({ 'linux-name': 42, network: 4, 'claude-status': 4, shortcut: 17 });
   });
   it('stops and cleans up when an evidence check or launch gate fails', async () => {
     for (const failed of ['check-wslconf', 'doctor-report', 'check-shortcut', 'launch-gate']) {
@@ -241,15 +253,25 @@ it('substitutes exactly the three bootstrap pins and nothing else', async () => 
   expect(() => stageBootstrap(template.replace('__BOARD_COMMIT__', ''), pins)).toThrow();
 });
 
+it.each(["'--unknown'", "'--retry', '1024'", '$dynamic', "'-q', '-q'"])(
+  'refuses unknown or malformed bootstrap tokens: %s', async replacement => {
+    const template = await fs.readFile('install/windows/bootstrap.ps1', 'utf8');
+    expect(() => parseBootstrapTokens(template.replace("'-q'", replacement))).toThrow('CI_BOOTSTRAP_TOKENS');
+    expect(() => parseBootstrapTokens('')).toThrow('CI_BOOTSTRAP_TOKENS');
+    expect(() => parseBootstrapTokens(template + template)).toThrow('CI_BOOTSTRAP_TOKENS');
+  },
+);
+
 it('fake curl copies only the pinned zip to a new relative -o name and refuses other input', async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'job-a-test-')); temporaryRoots.push(root);
   const zip = path.join(root, 'source.zip'), script = path.join(root, 'curl.mjs');
   const url = `https://github.com/${repository}/releases/download/ci-job-a/board.zip`;
-  await fs.writeFile(zip, 'zip bytes'); await fs.writeFile(script, fakeCurlSource(zip, url));
-  const flags = ['-q', '-fsSL', '--proto', '=https', '--proto-redir', '=https', '--max-filesize', '268435456', '--ssl-revoke-best-effort', '--retry', '3'];
+  const flags = parseBootstrapTokens(await fs.readFile('install/windows/bootstrap.ps1', 'utf8'));
+  await fs.writeFile(zip, 'zip bytes'); await fs.writeFile(script, fakeCurlSource(zip, url, flags));
   await exec(process.execPath, [script, ...flags, '-o', 'board-' + 'a'.repeat(32) + '.zip.part', url], { cwd: root });
   expect(await fs.readFile(path.join(root, 'board-' + 'a'.repeat(32) + '.zip.part'), 'utf8')).toBe('zip bytes');
   for (const args of [[...flags, '-o', 'board-' + 'b'.repeat(32) + '.zip.part', url + 'bad'],
+    [...flags.slice(1), '-o', 'board-' + 'b'.repeat(32) + '.zip.part', url],
     [...flags, '-o', 'board-' + 'a'.repeat(32) + '.zip.part', url], [...flags, '-o', '../escape.zip', url],
     [...flags, '-o', path.join(root, 'absolute.zip'), url], [...flags, '-o', 'source.zip', url], ['--version'], [...flags, '-o', 'x', url, 'extra']]) {
     await expect(exec(process.execPath, [script, ...args], { cwd: root })).rejects.toThrow();
@@ -1197,3 +1219,118 @@ it('loads the real fixture product modules through the plain Node product loader
   `], { cwd: process.cwd(), timeout: 10000, env: { ...process.env, NODE_OPTIONS: '', NODE_PATH: '' } });
   expect(result.stderr).toBe('');
 }, 12000);
+
+it('ties worker budgets to production, protocol and the buyer wait limit', async () => {
+  const source = await fs.readFile('install/windows/lib/worker.ps1', 'utf8');
+  const protocol = await fs.readFile('install/PROTOCOL.md', 'utf8');
+  const guide = await fs.readFile('INSTALL-WITH-CLAUDE-WINDOWS.md', 'utf8');
+  for (const [phase, budget] of Object.entries(WORKER_TIMEOUT_MS)) {
+    const entry = source.match(new RegExp("(?:'" + phase + "'|\\b" + phase + ") = @\\(([^)]+)\\)"))!;
+    expect(entry, phase).not.toBeNull();
+    expect(budget).toBe(300000 + entry[1].split(',').map(Number).reduce((a, b) => a + b, 0));
+    const row = protocol.split('## Windows background worker')[1].split('\n').find(line => line.startsWith('| ') && line.split(' | ')[0].slice(2).split(', ').includes(phase));
+    expect(row, phase).toBeDefined();
+    expect(row, phase).toMatch(new RegExp(' \\| ' + budget + ' \\|$'));
+    expect(guide).toContain('start ' + phase);
+  }
+  expect(protocol).toContain('| net-probe | selection 3000000 + owner 720000 + home 120000 + mktemp 120000 + two staged files 720000 (three calls each) + probe 330000 (30000 + 20000 per Windows endpoint, 15 hosts) + cleanup 30000 | 5340000 |');
+  expect(source).toContain('$budget = 110000');
+  expect(guide).toContain('110 seconds per worker wait');
+});
+it.each(['start/WORKER_STARTED', 'running/WORKER_RUNNING'])('polls production workers after %s and emits fixed evidence', async started => {
+  const h = harness({ 'start-node': [started], node: ['running/WORKER_RUNNING', 'skip/NODE_PRESENT'] });
+  expect(await runInstallation(h.options)).toBe(0);
+  const calls = h.calls.filter(c => c.step === 'node');
+  expect(calls.map(c => c.operation)).toEqual(['start', 'wait', 'wait']);
+  for (const c of calls) { expect(c.kind).toBe('board'); expect(c.env.CAMPAIGN_BOARD_TEST).toBeUndefined(); }
+  expect(h.output).toContain(`@@ci worker step=node start=${started.startsWith('start') ? 0 : 30} waits=2 got=skip/NODE_PRESENT`);
+  expect(h.output).toContain('@@ci step=ca got=skip/NET_CLEAN seconds=0.00');
+  expect(h.calls.some(c => c.step === 'ca')).toBe(false);
+});
+it('bounds repeated worker waits and never starts the next phase on timeout', async () => {
+  const h = harness({ node: Array(10000).fill('running/WORKER_RUNNING') });
+  expect(await runInstallation(h.options)).toBe(1);
+  expect(h.calls.filter(c => c.step === 'node' && c.operation === 'wait').length).toBeLessThanOrEqual(WORKER_TIMEOUT_MS.node / 1000);
+  expect(h.calls.some(c => c.step === 'python')).toBe(false);
+  expect(h.rows.at(-1).got).toBe('CI_WORKER_TIMEOUT');
+});
+it.each(['ok/NODE_OK', 'skip/NODE_PRESENT', 'fail/ADDTYPE_TEMP', 'need-user/CLAUDE_LOGIN', 'running/WRONG'])('checks worker terminal and running results: %s', async pair => {
+  const h = harness({ node: [pair] });
+  expect(await runInstallation(h.options)).toBe(['ok/NODE_OK', 'skip/NODE_PRESENT'].includes(pair) ? 0 : 1);
+});
+it('writes fixture answers in the state root after answers-ready reports none (guide step 8) and keeps them off argv', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'job-a-answers-')); temporaryRoots.push(root);
+  await fs.mkdir(path.join(root, 'CampaignBoard'));
+  const actions = createActions({ root: process.cwd(), directory: root, env: { ...env, LOCALAPPDATA: root }, emit: () => {}, capture: async () => {} });
+  await actions('answers', {});
+  expect(JSON.parse(await fs.readFile(path.join(root, 'CampaignBoard/answers.json'), 'utf8'))).toEqual({ name: 'Example Paper Kites', fact: 'A fictional shop making paper kites for workshops.' });
+  const h = harness(); expect(await runInstallation(h.options)).toBe(0);
+  expect(h.events.indexOf('answers-ready')).toBeLessThan(h.events.indexOf('answers'));
+  expect(h.events.indexOf('answers')).toBeLessThan(h.events.indexOf('start-configure'));
+  expect(JSON.stringify(h.calls)).not.toMatch(/Paper Kites|fictional shop|answers.json/);
+});
+
+it.each([
+  ['provision', 'skip/WSLCONF_PRESENT'], ['net-probe', 'ok/NET_OK'],
+  ['clone', 'skip/CLONE_PRESENT'], ['node', 'skip/NODE_PRESENT'], ['python', 'skip/PYTHON_PRESENT'],
+  ['claude-install', 'skip/CLAUDE_PRESENT'], ['deps', 'skip/DEPS_PRESENT'], ['browser', 'skip/BROWSER_PRESENT'],
+  ['configure', 'ok/CONFIGURE_PRESENT'], ['doctor', 'fail/DOCTOR_FAIL'], ['login-wait', 'ok/CLAUDE_READY'],
+])('accepts only the phase-specific terminal contract for %s', async (phase, pair) => {
+  const h = harness({ [phase]: phase === 'doctor' ? [pair, 'ok/DOCTOR_OK'] : [pair] });
+  expect(await runInstallation(h.options)).toBe(0);
+  expect(h.output).toContain(`@@ci worker step=${phase} start=0 waits=1 got=${pair}`);
+  const wrong = harness({ [phase]: ['ok/WRONG_PHASE'] });
+  expect(await runInstallation(wrong.options)).toBe(1);
+  expect(wrong.rows.at(-1)).toMatchObject({ step: phase, got: 'ok/WRONG_PHASE' });
+});
+it.each(['ok/CA_IMPORTED', 'skip/CA_PRESENT', 'fail/NET_ROOT_CHANGED'])('runs CA only after inspected network and checks %s', async pair => {
+  const h = harness({ network: ['ok/NET_INSPECTED'], ca: [pair] });
+  expect(await runInstallation(h.options)).toBe(pair.startsWith('fail') ? 1 : 0);
+  expect(h.calls.filter(c => c.step === 'ca').map(c => [c.kind, c.operation])).toEqual([['board', 'start'], ['board', 'wait']]);
+  expect(h.events.indexOf('wait-ca')).toBeLessThan(h.events.indexOf('source') === -1 ? Infinity : h.events.indexOf('source'));
+});
+it.each(['need-user/ANSWERS_NONE', 'ok/ANSWERS_PRESENT', 'ok/CONFIGURE_READY', 'ok/ANSWERS_RETAINED', 'need-user/ANSWERS_BUSY', 'fail/ADDTYPE_TEMP'])('checks answers-ready before writing answers and starting configure: %s', async pair => {
+  // A fresh runner must report none; anything else means stale state or a fault.
+  const h = harness({ 'answers-ready': [pair] });
+  const fresh = pair === 'need-user/ANSWERS_NONE';
+  expect(await runInstallation(h.options)).toBe(fresh ? 0 : 1);
+  expect(h.events.includes('answers')).toBe(fresh);
+  expect(h.events.includes('start-configure')).toBe(fresh);
+});
+it.each(['ok/WRONG', 'start/WRONG', 'fail/ADDTYPE_TEMP'])('rejects an invalid worker start: %s', async pair => {
+  const h = harness({ 'start-node': [pair] });
+  expect(await runInstallation(h.options)).toBe(1);
+  expect(h.events).not.toContain('wait-node');
+  expect(h.output.filter(line => line.startsWith('@@ci worker step=node '))).toHaveLength(1);
+});
+it('validates worker attempt metadata, running codes and exit codes', () => {
+  const result = { ...native('node', 'running/WORKER_RUNNING'), stdout: `@@board step=node status=running code=WORKER_RUNNING attempt=${'a'.repeat(32)}\n` };
+  expect(parseProtocol(result, 'node', 'wait').pair).toBe('running/WORKER_RUNNING');
+  for (const changed of [{ ...result, exitCode: 0 }, { ...result, stdout: result.stdout.replace('WORKER_RUNNING', 'OTHER') },
+    { ...result, stdout: result.stdout.replace('a'.repeat(32), 'private-path') }]) {
+    expect(() => parseProtocol(changed, 'node', 'wait')).toThrow('PROTOCOL_ERROR');
+  }
+  expect(() => parseProtocol(native('node', 'start/WORKER_STARTED'), 'node', 'wait')).toThrow('PROTOCOL_ERROR');
+  expect(() => parseProtocol(result, 'node')).toThrow('PROTOCOL_ERROR');
+});
+
+it('records one complete worker duration across start and repeated waits', async () => {
+  const h = harness({ node: ['running/WORKER_RUNNING', 'ok/NODE_OK'] });
+  expect(await runInstallation(h.options)).toBe(0);
+  expect(h.rows.filter(row => row.step === 'node')).toEqual([
+    { step: 'node', expected: 'ok/NODE_OK, skip/NODE_PRESENT', got: 'ok/NODE_OK', seconds: 4 },
+  ]);
+});
+
+it('fails when the answers file is still in the state root after configure (buyer data left behind)', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'job-a-answers-gone-')); temporaryRoots.push(root);
+  await fs.mkdir(path.join(root, 'CampaignBoard'));
+  const actions = createActions({ root: process.cwd(), directory: root, env: { ...env, LOCALAPPDATA: root }, emit: () => {}, capture: async () => {} });
+  await actions('answers', {});
+  await expect(actions('answers-gone', {})).rejects.toThrow('CI_ANSWERS_LEFT');
+  await fs.rm(path.join(root, 'CampaignBoard/answers.json'));
+  await expect(actions('answers-gone', {})).resolves.toBeUndefined();
+  const h = harness(); expect(await runInstallation(h.options)).toBe(0);
+  expect(h.events.indexOf('wait-configure')).toBeLessThan(h.events.indexOf('answers-gone'));
+  expect(h.events.indexOf('answers-gone')).toBeLessThan(h.events.indexOf('start-doctor'));
+});

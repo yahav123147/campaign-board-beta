@@ -15,14 +15,15 @@ const env = { GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted', GITHU
 const roots: string[] = [];
 afterEach(async () => { vi.useRealTimers(); await Promise.all(roots.splice(0).map(root => fs.rm(root, { recursive: true, force: true }))); });
 const temp = async () => { const root = await fs.mkdtemp(path.join(os.tmpdir(), 'a2-install-')); roots.push(root); return root; };
-const publicLine = /^@@ci (?:step=[a-z0-9-]+ result=(?:unexpected\/)?(?:[a-z-]+|[A-Z0-9_]+)(?:\/[A-Z0-9_]+)? seconds=\d+|a2-[a-z-]+=(?:[a-z0-9_-]+|\d+))$/;
+const publicLine = /^@@ci (?:step=[a-z0-9-]+ result=(?:unexpected\/)?(?:[a-z-]+|[A-Z0-9_]+)(?:\/[A-Z0-9_]+)? seconds=\d+|worker step=[a-z-]+ start=-?\d+ waits=\d+ got=[a-z-]+\/[A-Z0-9_]+|a2-[a-z-]+=(?:[a-z0-9_-]+|\d+))$/;
 function harness(overrides: Record<string, string[]> = {}) {
   const events: string[] = [], output: string[] = [];
   let doctors = 0;
-  const pairs: Record<string, string> = { bootstrap: 'ok/BOOT_OK', network: 'ok/NET_CLEAN', 'enable-wsl': 'skip/WSL_PRESENT', distro: 'ok/DISTRO_OK', ca: 'skip/NET_CLEAN', source: 'ok/SOURCE_SAVED', 'linux-name': 'ok/LINUX_NAME_SAVED', provision: 'ok/WSLCONF_UPDATED', 'net-probe': 'ok/NET_OK', clone: 'ok/CLONE_OK', node: 'ok/NODE_OK', python: 'ok/PYTHON_OK', 'claude-install': 'ok/CLAUDE_INSTALLED', 'claude-status': 'need-user/CLAUDE_LOGIN', deps: 'ok/DEPS_OK', browser: 'ok/BROWSER_OK', configure: 'ok/CONFIGURE_OK', shortcut: 'ok/SHORTCUT_CREATED' };
+  const pairs: Record<string, string> = { bootstrap: 'ok/BOOT_OK', network: 'ok/NET_CLEAN', 'enable-wsl': 'skip/WSL_PRESENT', distro: 'ok/DISTRO_OK', ca: 'skip/NET_CLEAN', source: 'ok/SOURCE_SAVED', 'linux-name': 'ok/LINUX_NAME_SAVED', provision: 'ok/WSLCONF_UPDATED', 'net-probe': 'ok/NET_OK', clone: 'ok/CLONE_OK', node: 'ok/NODE_OK', python: 'ok/PYTHON_OK', 'claude-install': 'ok/CLAUDE_INSTALLED', 'claude-status': 'need-user/CLAUDE_LOGIN', deps: 'ok/DEPS_OK', browser: 'ok/BROWSER_OK', 'answers-ready': 'need-user/ANSWERS_NONE', 'login-wait': 'ok/CLAUDE_READY', configure: 'ok/CONFIGURE_OK', shortcut: 'ok/SHORTCUT_CREATED' };
   const options = { mode: 'a2', platform: 'win32', env, clock: { now: () => 0, sleep: async () => {} },
-    runner: async (spec: { step: string }) => {
-      events.push(spec.step);
+    runner: async (spec: { step: string; operation?: string }) => {
+      events.push(spec.operation ? `${spec.operation}-${spec.step}` : spec.step);
+      if (spec.operation === 'start') return { stdout: `@@board step=${spec.step} status=start code=WORKER_STARTED\n`, exitCode: 0 };
       const [status, code] = (overrides[spec.step]?.shift() ?? (spec.step === 'doctor' ? doctors++ ? 'ok/DOCTOR_OK' : 'fail/DOCTOR_FAIL' : pairs[spec.step])).split('/');
       return { stdout: `private Hebrew path\n@@board step=${spec.step} status=${status} code=${code}\n`, exitCode: ({ ok: 0, skip: 0, 'need-user': 10, fail: 20, running: 30 } as Record<string, number>)[status] };
     }, actions: async (step: string) => { events.push(step); if (step === 'linux-user') return 'board'; if (step === 'release') return { curlPrefix: 'C:/temp/fake-curl.mjs' }; },
@@ -42,7 +43,7 @@ it.each(['darwin', 'linux', 'win32'])('refuses unsupported A2 execution before a
 });
 it('reuses Job A phases with import before enable, native Desktop, login and HTTP, without preview', async () => {
   const h = harness(); expect(await runInstallation(h.options)).toBe(0);
-  expect(h.events).toEqual(['preflight', 'release', 'bootstrap', 'network', 'network', 'a2-import', 'enable-wsl', 'record-distro', 'distro', 'ca', 'source', 'seed-wslconf', 'linux-name', 'linux-user', 'provision', 'linux-user', 'check-wslconf', 'net-probe', 'clone', 'node', 'python', 'claude-install', 'claude-status', 'deps', 'browser', 'answers', 'configure', 'doctor-baseline', 'doctor', 'doctor-report', 'native-desktop', 'shortcut', 'check-shortcut', 'launch-gate', 'stand-in-login', 'doctor-baseline', 'doctor', 'doctor-report', 'launch-board', 'stop-board', 'cleanup']);
+  expect(h.events).toEqual(['preflight', 'release', 'bootstrap', 'network', 'network', 'a2-import', 'enable-wsl', 'record-distro', 'distro', 'source', 'seed-wslconf', 'linux-name', 'linux-user', 'start-provision', 'wait-provision', 'linux-user', 'check-wslconf', 'start-net-probe', 'wait-net-probe', 'start-clone', 'wait-clone', 'start-node', 'wait-node', 'start-python', 'wait-python', 'start-claude-install', 'wait-claude-install', 'claude-status', 'start-deps', 'wait-deps', 'start-browser', 'wait-browser', 'answers-ready', 'answers', 'start-configure', 'wait-configure', 'answers-gone', 'doctor-baseline', 'start-doctor', 'wait-doctor', 'doctor-report', 'native-desktop', 'shortcut', 'check-shortcut', 'launch-gate', 'stand-in-login', 'start-login-wait', 'wait-login-wait', 'doctor-baseline', 'start-doctor', 'wait-doctor', 'doctor-report', 'launch-board', 'stop-board', 'cleanup']);
   for (const line of h.output) expect(line).toMatch(publicLine);
   expect(h.output).toContain('@@ci a2-preview=skipped');
 });
@@ -78,7 +79,7 @@ it('keeps credentials inside one controller, uses only Start-Process, and preser
   expect(all).toContain("@('--import', 'Ubuntu-24.04', $destination");
   expect(all).toContain("@('-d', 'Ubuntu-24.04', '-u', 'root', '--', '/usr/bin/true')");
   expect(all).not.toContain('CAMPAIGN_BOARD_WINDOWS_NAME');
-  for (const [kind, step, args] of [['bootstrap', 'bootstrap', []], ['board', 'source', [env.GITHUB_REPOSITORY, env.GITHUB_SHA]], ['phase', 'node', ['a2_linux_name']]] as const) {
+  for (const [kind, step, args] of [['bootstrap', 'bootstrap', []], ['board', 'source', [env.GITHUB_REPOSITORY, env.GITHUB_SHA]], ['board', 'start', ['node']], ['board', 'wait', ['node']]] as const) {
     expect(scripts['worker.ps1']).toContain(productCommand(kind, step, [...args]).args.at(-1)!.replaceAll("'", "''"));
   }
   expect(scripts['worker.ps1']).toContain('[Environment]::GetFolderPath');
@@ -410,10 +411,10 @@ it.each(['network', 'bootstrap', 'source', 'node', 'doctor'])('collects unexpect
   };
   expect(await runInstallation({ ...h.options, actions })).toBe(1);
   expect(observed).toEqual([phase]);
-  expect(h.events.slice(-3)).toEqual([phase, 'a2-evidence', 'cleanup']);
+  expect(h.events.slice(-3)).toEqual([['node', 'doctor'].includes(phase) ? `wait-${phase}` : phase, 'a2-evidence', 'cleanup']);
   expect(h.output).toContain(`@@ci step=${phase} result=unexpected/fail/ENTRY_STATE seconds=0`);
 });
-it.each(['ok/NET_INSPECTED', 'need-user/NET_BLOCKED'])('does not collect failure evidence for unexpected %s', async pair => {
+it.each(['ok/UNEXPECTED', 'need-user/NET_BLOCKED'])('does not collect failure evidence for unexpected %s', async pair => {
   const h = harness({ network: [pair] });
   expect(await runInstallation(h.options)).toBe(1);
   expect(h.events).not.toContain('a2-evidence');
@@ -486,7 +487,9 @@ it('generates fixed ASCII evidence scripts with current-release libraries, safe 
   const worker = scripts['worker.ps1'];
   const payloads = [...worker.matchAll(/\$command = '((?:[^']|'')*)'/g)];
   expect(payloads.length).toBeGreaterThan(0);
-  for (const [, payload] of payloads) expect(payload).not.toContain('"');
+  for (const [, payload] of payloads) expect(payload.replaceAll("''", "'")).toMatch(/^\$ProgressPreference="SilentlyContinue";/);
+  expect(worker).toContain('-EncodedCommand $encoded');
+  expect(worker).not.toContain('-Command $command');
   expect(worker).toContain("'evidence-network' {\n        & (Join-Path $PSScriptRoot 'evidence.ps1') -Phase 'network'");
   expect(worker.indexOf('$env:LOCALAPPDATA = $local')).toBeLessThan(worker.indexOf("'evidence-network' {"));
   expect(evidence).toContain("'current.json'");
@@ -742,4 +745,84 @@ it('runs independent user TEMP variants with restoration and the product helper'
   expect(variants.match(/\$env:TEMP = \$originalTemp; \$env:TMP = \$originalTmp/g)).toHaveLength(2);
   expect(variants).toContain('[IO.Directory]::Delete($asciiScratch, $false)');
   expect(variants).not.toMatch(/-Recurse|::Delete\([^\n]*\$true\)|-Command/);
+});
+
+it('encodes the exact Job A start/wait payload after the PowerShell literal is decoded', () => {
+  const worker = a2Scripts({ repository: env.GITHUB_REPOSITORY, commit: env.GITHUB_SHA, node: 'C:/node/node.exe' })['worker.ps1'];
+  expect(worker).toContain('$encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))');
+  expect(worker).toContain('-EncodedCommand $encoded');
+  expect(worker).not.toContain('-Command $command');
+  for (const phase of ['ca', 'provision', 'net-probe', 'clone', 'node', 'python', 'claude-install', 'deps', 'browser', 'configure', 'doctor', 'login-wait']) {
+    for (const operation of ['start', 'wait']) {
+      const block = worker.split(`'${operation}-${phase}' {`)[1].split('\n    }')[0];
+      const literal = block.match(/\$command = '((?:[^']|'')*)'/)![1].replaceAll("''", "'");
+      expect(literal).toBe(productCommand('board', operation, [phase]).command);
+    }
+  }
+  expect(worker).toContain("Join-Path $state 'answers.json'");
+});
+it('routes worker operations through fixed controller requests', async () => {
+  const requests: string[] = [];
+  const runner = createA2Runner({ bridge: { request: async (step: string) => { requests.push(step); return {}; } }, emit: () => {} });
+  for (const operation of ['start', 'wait']) await runner({ kind: 'board', step: 'node', operation, timeoutMs: 120000, env: { CAMPAIGN_BOARD_CI_RUNNER: '1' } });
+  expect(requests).toEqual(['start-node', 'wait-node']);
+});
+
+it('runs the shared sequence through the A2 request bridge, including repeated waits', async () => {
+  const h = harness({ node: ['running/WORKER_RUNNING', 'skip/NODE_PRESENT'] });
+  const requests: string[] = [];
+  const runner = createA2Runner({ emit: h.options.emit, bridge: { request: async (request: string) => {
+    requests.push(request);
+    const match = /^(start|wait)-(.+)$/.exec(request);
+    return h.options.runner({ step: match ? match[2] : request, operation: match?.[1] });
+  } } });
+  expect(await runInstallation({ ...h.options, runner })).toBe(0);
+  expect(requests.filter(step => step.endsWith('-node'))).toEqual(['start-node', 'wait-node', 'wait-node']);
+  expect(requests.indexOf('answers-ready')).toBeLessThan(requests.indexOf('start-configure'));
+  expect(h.events.indexOf('answers-ready')).toBeLessThan(h.events.indexOf('answers'));
+  expect(requests.indexOf('start-login-wait')).toBeGreaterThan(requests.indexOf('wait-configure'));
+  expect(h.output).toContain('@@ci worker step=node start=0 waits=2 got=skip/NODE_PRESENT');
+  for (const line of h.output) expect(line).toMatch(publicLine);
+});
+it('bounds A2 waits even when the injected clock never advances', async () => {
+  const h = harness({ 'login-wait': Array(10000).fill('running/WORKER_RUNNING') });
+  expect(await runInstallation(h.options)).toBe(1);
+  expect(h.events.filter(step => step === 'wait-login-wait')).toHaveLength(900);
+  expect(h.events).not.toContain('launch-board');
+  expect(h.output).toContain('@@ci worker step=login-wait start=0 waits=900 got=fail/CI_WORKER_TIMEOUT');
+  expect(h.events.at(-1)).toBe('cleanup');
+});
+
+it.each(['ok/CA_IMPORTED', 'skip/CA_PRESENT'])('uses A2 start/wait CA after two inspected observations: %s', async pair => {
+  const h = harness({ network: ['ok/NET_INSPECTED', 'ok/NET_INSPECTED'], ca: [pair] });
+  expect(await runInstallation(h.options)).toBe(0);
+  expect(h.events).toContain('start-ca');
+  expect(h.events).toContain('wait-ca');
+  expect(h.output).toContain(`@@ci worker step=ca start=0 waits=1 got=${pair}`);
+});
+
+it('prepares the A2 release with the fake curl token list parsed from the release bootstrap (as Job A)', async () => {
+  const runnerTemp = await temp(), directory = await temp();
+  const steps: string[] = [];
+  const capture = async () => {
+    await fs.mkdir(path.join(runnerTemp, 'job-a'), { recursive: true });
+    const zip = path.join(runnerTemp, 'job-a', 'board.zip'); await fs.writeFile(zip, 'zip');
+    await fs.writeFile(path.join(runnerTemp, 'job-a', 'release.json'), JSON.stringify({ zip, sha256: 'b'.repeat(64) }));
+    return { exitCode: 0, timedOut: false, stdout: '', stderr: '' };
+  };
+  const bridge = { request: async (step: string) => { steps.push(step); return { exitCode: 0, timedOut: false, stdout: '' }; } };
+  const actions = createA2Actions({ bridge, directory, root: process.cwd(), env: { ...env, RUNNER_TEMP: runnerTemp, PATH: process.env.PATH }, capture, emit: () => {} });
+  const result = await actions('release', { repository: env.GITHUB_REPOSITORY, commit: env.GITHUB_SHA });
+  expect(steps).toEqual(['stage-bootstrap']);
+  expect(result.hostCount).toBeGreaterThan(0);
+  const fake = await fs.readFile(path.join(directory, 'fake-curl.mjs'), 'utf8');
+  const template = await fs.readFile('install/windows/bootstrap.ps1', 'utf8');
+  for (const token of (await import('../../scripts/ci-windows-install.mjs')).parseBootstrapTokens(template)) expect(fake).toContain(JSON.stringify(token));
+});
+
+it('A2 checks the user state answers file is gone after configure (worker token ANSWERS_LEFT = 118)', () => {
+  const worker = a2Scripts({ repository: env.GITHUB_REPOSITORY, commit: env.GITHUB_SHA, node: 'C:/node/node.exe' })['worker.ps1'];
+  expect(worker).toContain("'answers-gone' { if ([IO.File]::Exists((Join-Path $state 'answers.json'))) { throw 'ANSWERS_LEFT' } }");
+  expect(worker).toContain('ANSWERS_LEFT = 118');
+  expect(A2_STEPS).toContain('answers-gone');
 });

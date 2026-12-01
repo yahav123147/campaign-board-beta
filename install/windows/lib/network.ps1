@@ -4,7 +4,7 @@ function Get-NetworkHosts {
     $hostsList = @()
     foreach ($line in ([Text.Encoding]::UTF8.GetString($Bytes) -split '\r?\n')) {
         if ($line -match '^\s*(#|$)') { continue }
-        if ($line -cnotmatch '\A\s*([A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)\s+(both|windows|mac)\s*\z') { throw 'ENTRY_STATE' }
+        if ($line -cnotmatch '\A\s*([a-z0-9]+(?:[.-][a-z0-9]+)*)\s+(both|windows|mac)\s*\z') { throw 'ENTRY_STATE' }
         if ($Matches[2] -cne 'mac' -and $Matches[1] -cnotin $hostsList) { $hostsList += $Matches[1] }
     }
     if (!$hostsList.Count) { throw 'ENTRY_STATE' }
@@ -391,6 +391,8 @@ function Invoke-PhaseCa {
 function Invoke-PhaseNetProbe {
     param([string]$Name = '')
     $stage = $null; $resolved = $null; $account = $null
+    # Cleanup has its own fixed reserve, even after the body budget is spent.
+    $cleanupTimeout = 30000
     try {
         $release = Get-PhaseReleaseData @('install/wsl/net-probe.sh', 'install/endpoints.txt')
         $hostsList = @(Get-NetworkHosts $release.Files['install/endpoints.txt'].Bytes)
@@ -417,7 +419,7 @@ function Invoke-PhaseNetProbe {
         if ($native.Code -or $native.StdoutTruncated) { return (New-PhaseResult 'fail' 'PROTOCOL_ERROR') }
         $line = $native.Stdout -replace '\r?\n\z', ''
         if ($line -ceq '@@board step=net-probe status=ok code=NET_OK hosts=' -and $native.ExitCode -eq 0) { return (New-PhaseResult 'ok' 'NET_OK') }
-        if ($line -cmatch '\A@@board step=net-probe status=need-user code=NET_BLOCKED hosts=([A-Za-z0-9.,-]+)\z' -and $native.ExitCode -eq 10) {
+        if ($line -cmatch '\A@@board step=net-probe status=need-user code=NET_BLOCKED hosts=([a-z0-9]+(?:[.-][a-z0-9]+)*(?:,[a-z0-9]+(?:[.-][a-z0-9]+)*)*)\z' -and $native.ExitCode -eq 10) {
             $blocked = $Matches[1]
             foreach ($hostName in $blocked.Split(',')) { if ($hostName -cnotin $hostsList) { return (New-PhaseResult 'fail' 'PROTOCOL_ERROR') } }
             $result = New-PhaseResult 'need-user' 'NET_BLOCKED'
@@ -429,7 +431,7 @@ function Invoke-PhaseNetProbe {
     } catch { return (Get-PhaseReleaseFailure $_ 'ENTRY_STATE') }
     finally {
         if ($stage -and $resolved -and $account) {
-            try { $cleanup = Invoke-Wsl -User $account.Name -Home $resolved.Home -Arguments @('/usr/bin/rm', '-rf', '--', $stage) -TimeoutMs (Get-PhaseTimeout 120000) } catch {}
+            try { $cleanup = Invoke-Wsl -User $account.Name -Home $resolved.Home -Arguments @('/usr/bin/rm', '-rf', '--', $stage) -TimeoutMs $cleanupTimeout } catch {}
         }
     }
 }

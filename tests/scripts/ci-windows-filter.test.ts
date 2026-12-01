@@ -505,13 +505,17 @@ async function installation(overrides: Record<string, string> = {}) {
     ca: 'ok/CA_IMPORTED', source: 'ok/SOURCE_SAVED', 'linux-name': 'ok/LINUX_NAME_SAVED', provision: 'ok/WSLCONF_UPDATED',
     'net-probe': 'ok/NET_OK', clone: 'ok/CLONE_OK', node: 'ok/NODE_OK', python: 'ok/PYTHON_OK',
     'claude-install': 'ok/CLAUDE_INSTALLED', 'claude-status': 'need-user/CLAUDE_LOGIN', deps: 'ok/DEPS_OK',
-    browser: 'ok/BROWSER_OK', configure: 'ok/CONFIGURE_OK', shortcut: 'ok/SHORTCUT_CREATED', ...overrides,
+    browser: 'ok/BROWSER_OK', configure: 'ok/CONFIGURE_OK', shortcut: 'ok/SHORTCUT_CREATED',
+    'answers-ready': 'need-user/ANSWERS_NONE', 'login-wait': 'ok/CLAUDE_READY', ...overrides,
   };
   let doctor = 0;
   const exit = await runInstallation({ mode: 'filter', platform: 'win32',
     env: { GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted', GITHUB_REPOSITORY: 'fixture/project', GITHUB_SHA: 'a'.repeat(40) },
     clock: { now: () => 0, sleep: async () => {} }, actions: f.actions,
-    runner: async ({ step }: { step: string }) => {
+    runner: async ({ step, operation }: { step: string, operation?: string }) => {
+      // Worker phases run as board.ps1 start then wait; the worker downloads
+      // between them, so counters advance on the terminal wait.
+      if (operation === 'start') return { stdout: `@@board step=${step} status=start code=WORKER_STARTED\n`, stderr: '', exitCode: 0 };
       // Counters advance inside the product call, exactly where each real
       // shell step downloads, never inside the fixture's measurement hooks.
       for (const host of phases[step] ?? []) f.counts.set(host, f.counts.get(host)! + 1);

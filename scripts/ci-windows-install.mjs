@@ -9,29 +9,35 @@ import { createFilterActions, FILTER_PHASES } from './ci-windows-filter.mjs';
 
 const MINUTE = 60000;
 const PS_ARGS = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command'];
-const PS_PREFIX = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ';
 const CURRENT = "$current = Get-Content -LiteralPath (Join-Path $env:LOCALAPPDATA 'CampaignBoard/current.json') -Raw -Encoding UTF8 | ConvertFrom-Json; ";
 const RELEASE = "(Join-Path (Join-Path $env:LOCALAPPDATA 'CampaignBoard/releases') $current.commit)";
 export const BOARD_MARKER = '<html lang="he" dir="rtl">'; // app/layout.tsx root layout.
 export const PREVIEW_MARKER = '\u05e1\u05d1\u05d9\u05d1\u05ea \u05d3\u05e4\u05d9 \u05d4\u05e0\u05d7\u05d9\u05ea\u05d4 \u05de\u05d5\u05db\u05e0\u05d4';
 export const WSL_CONF = '# Job A preserves this comment byte-for-byte\n[automount]\nenabled=true\n';
 export const ANSWERS = { name: 'Example Paper Kites', fact: 'A fictional shop making paper kites for workshops.' };
-// PROTOCOL phase bounds plus two minutes. Provision includes script install/readback
-// (5 + 5), packages (30), user (5), wslconf (5). No aggregate phase bound is
-// documented for linux-name or shortcut; use a conservative 40 and 15 minutes.
-export const PHASE_MINUTES = Object.freeze({ 'linux-name': 42, provision: 52, network: 4, ca: 7,
-  clone: 17, node: 17, python: 17, 'claude-install': 22, 'claude-status': 4,
-  deps: 32, browser: 32, configure: 34, doctor: 7, shortcut: 17 });
+// Retained foreground bounds, including the existing two-minute margin.
+export const PHASE_MINUTES = Object.freeze({ 'linux-name': 42, network: 4,
+  'claude-status': 4, shortcut: 17 });
+// Production worker ceilings include setup, cleanup and publication. Tests tie
+// these values to Get-WorkerPhaseTimeout and the protocol table.
+export const WORKER_TIMEOUT_MS = Object.freeze({ ca: 1215000, provision: 9300000,
+  'net-probe': 5340000, clone: 5880000, node: 5040000, python: 5040000,
+  'claude-install': 5340000, deps: 5940000, browser: 5940000, configure: 6060000,
+  doctor: 4440000, 'login-wait': 900000 });
+const WORKER_CALL_MS = 600000; // Buyer's maximum tool timeout, including startup.
+const WORKER_POLL_MS = 1000;
 const EXPECTED = {
   bootstrap: ['ok/BOOT_OK'], 'enable-wsl': ['ok/WSL_ENABLED', 'skip/WSL_PRESENT', 'running/UAC_STARTED'],
   'wait-enable-wsl': ['ok/WSL_ENABLED', 'running/WSL_INSTALLING', 'running/UAC_WAITING'],
   distro: ['ok/DISTRO_OK', 'need-user/DISTRO_FIRST_RUN'], source: ['ok/SOURCE_SAVED'],
   'linux-name': ['ok/LINUX_NAME_SAVED'], provision: ['ok/WSLCONF_UPDATED', 'skip/WSLCONF_PRESENT'],
-  network: ['ok/NET_CLEAN'], ca: ['skip/NET_CLEAN'], 'net-probe': ['ok/NET_OK'], clone: ['ok/CLONE_OK', 'skip/CLONE_PRESENT'],
+  network: ['ok/NET_CLEAN', 'ok/NET_INSPECTED'], ca: ['ok/CA_IMPORTED', 'skip/CA_PRESENT'], 'net-probe': ['ok/NET_OK'], clone: ['ok/CLONE_OK', 'skip/CLONE_PRESENT'],
   node: ['ok/NODE_OK', 'skip/NODE_PRESENT'], python: ['ok/PYTHON_OK', 'skip/PYTHON_PRESENT'],
   'claude-install': ['ok/CLAUDE_INSTALLED', 'skip/CLAUDE_PRESENT'], 'claude-status': ['need-user/CLAUDE_LOGIN'],
   deps: ['ok/DEPS_OK', 'skip/DEPS_PRESENT'], browser: ['ok/BROWSER_OK', 'skip/BROWSER_PRESENT'],
   configure: ['ok/CONFIGURE_OK', 'ok/CONFIGURE_PRESENT'],
+  'answers-ready': ['need-user/ANSWERS_NONE'],
+  'login-wait': ['ok/CLAUDE_READY'],
   // PROTOCOL Linux core uses the shared doctor contract: DOCTOR_OK or DOCTOR_FAIL,
   // never need-user. scripts/doctor.mjs fails claude-oauth without login. Accept
   // only DOCTOR_FAIL here, then require its report to contain only that failure.
@@ -53,17 +59,18 @@ export function refusal(platform, env) {
   return '';
 }
 export function productCommand(kind, step, args = []) {
-  ensure(['bootstrap', 'board', 'phase'].includes(kind) && Object.hasOwn(EXPECTED, step), 'CI_COMMAND_INVALID');
+  ensure(['bootstrap', 'board', 'phase'].includes(kind) && (Object.hasOwn(EXPECTED, step) || (kind === 'board' && ['start', 'wait'].includes(step) && args.length === 1 && Object.hasOwn(WORKER_TIMEOUT_MS, args[0]))), 'CI_COMMAND_INVALID');
   for (const arg of args) ensure(full(/^[A-Za-z0-9_./-]+$/, arg) && !arg.includes('..'), 'CI_ARGUMENT_INVALID');
-  const body = kind === 'bootstrap'
-    ? "$ErrorActionPreference='Stop'; & (Join-Path $env:LOCALAPPDATA 'CampaignBoard/bootstrap.ps1'); exit $LASTEXITCODE"
-    : `$ErrorActionPreference='Stop'; ${CURRENT}& (Join-Path ${RELEASE} 'install/windows/${kind === 'phase' ? 'phase-test' : 'board'}.ps1') ${[step, ...args].join(' ')}; exit $LASTEXITCODE`;
-  // Run the literal PowerShell-tool wrapper in a PowerShell 5.1 outer shell.
-  // The outer shell decodes doubled single quotes before invoking the inner one.
-  const command = PS_PREFIX + "'" + body.replaceAll("'", "''") + "'";
-  // The extra outer exit also preserves 10/20/30 across our hosting shell;
-  // PowerShell otherwise translates a failing native command to exit 1.
-  return { executable: 'powershell.exe', args: [...PS_ARGS, command + '; exit $LASTEXITCODE'], command, kind, step };
+  const prefix = '$ProgressPreference="SilentlyContinue"; $ErrorActionPreference="Stop"; ';
+  const command = prefix + (kind === 'bootstrap'
+    ? '& (Join-Path $env:LOCALAPPDATA "CampaignBoard/bootstrap.ps1"); exit $LASTEXITCODE'
+    : `${CURRENT.replaceAll("'", '"')}& (Join-Path ${RELEASE.replaceAll("'", '"')} "install/windows/${kind === 'phase' ? 'phase-test' : 'board'}.ps1") ${[step, ...args].join(' ')}; exit $LASTEXITCODE`);
+  // Pass the documented Bash -Command payload without its shell single quotes.
+  // createCapture leaves windowsVerbatimArguments false: libuv wraps this argv
+  // element in double quotes and escapes its inner quotes with backslashes.
+  // Windows argv decoding restores the literal quotes before PowerShell parses
+  // the script. Do not pre-escape them or add another PowerShell process.
+  return { executable: 'powershell.exe', args: [...PS_ARGS, command], command, kind, step };
 }
 export function productEnvironment(base, kind, bootstrap = {}) {
   const env = Object.fromEntries(Object.entries(base).filter(([key]) => !/^CAMPAIGN_BOARD_|^(?:WSL_UTF8|WSLENV)$/i.test(key)));
@@ -84,20 +91,22 @@ export function assertProductEnvironment(env, kind) {
     }
   }
 }
-export function parseProtocol(result, step) {
+export function parseProtocol(result, step, operation = '') {
   ensure(!result.timedOut, 'CI_STEP_TIMEOUT');
   ensure(!result.truncated, 'PROTOCOL_ERROR');
   const lines = result.stdout.split(/\r?\n/).filter(line => line.trim() !== '');
   const boards = lines.filter(line => line.includes('@@board'));
   ensure(boards.length === 1 && boards[0] === lines.at(-1), 'PROTOCOL_ERROR');
   const line = boards[0];
-  const match = /^@@board step=([a-z0-9][a-z0-9-]{0,39}) status=(ok|skip|need-user|fail|running) code=([A-Z][A-Z0-9_]{0,39})(?: attempt=([a-f0-9]{32}))?(?: hosts=([a-z0-9.-]+(?:,[a-z0-9.-]+)*))?$/.exec(line);
+  const match = /^@@board step=([a-z0-9][a-z0-9-]{0,39}) status=(ok|skip|need-user|fail|running|start) code=([A-Z][A-Z0-9_]{0,39})(?: attempt=([a-f0-9]{32}))?(?: hosts=([a-z0-9.-]+(?:,[a-z0-9.-]+)*))?$/.exec(line);
   ensure(match && match[1] === step, 'PROTOCOL_ERROR');
   const [, , status, code, attempt, hosts] = match;
-  ensure(!attempt || ['enable-wsl', 'wait-enable-wsl'].includes(step), 'PROTOCOL_ERROR');
+  const worker = ['start', 'wait'].includes(operation) && Object.hasOwn(WORKER_TIMEOUT_MS, step);
+  ensure(status !== 'start' || (worker && operation === 'start' && code === 'WORKER_STARTED'), 'PROTOCOL_ERROR');
+  ensure(!attempt || worker || ['enable-wsl', 'wait-enable-wsl'].includes(step), 'PROTOCOL_ERROR');
   ensure(!hosts || (['network', 'net-probe'].includes(step) && status === 'need-user' && code === 'NET_BLOCKED'), 'PROTOCOL_ERROR');
-  ensure(status !== 'running' || ['enable-wsl', 'wait-enable-wsl'].includes(step), 'PROTOCOL_ERROR');
-  ensure(({ ok: 0, skip: 0, 'need-user': 10, fail: 20, running: 30 })[status] === result.exitCode, 'PROTOCOL_ERROR');
+  ensure(status !== 'running' || (worker && code === 'WORKER_RUNNING') || ['enable-wsl', 'wait-enable-wsl'].includes(step), 'PROTOCOL_ERROR');
+  ensure(({ start: 0, ok: 0, skip: 0, 'need-user': 10, fail: 20, running: 30 })[status] === result.exitCode, 'PROTOCOL_ERROR');
   return { line, status, code, pair: `${status}/${code}` };
 }
 export function stageBootstrap(template, { url, sha256, commit }) {
@@ -110,11 +119,33 @@ export function stageBootstrap(template, { url, sha256, commit }) {
   return template;
 }
 export const buildCiRelease = buildReleaseZip; // Same exported builder release-windows calls, unchanged bytes.
-export function fakeCurlSource(zip, url) {
+export function parseBootstrapTokens(template) {
+  const lines = template.split(/\r?\n/).filter(line => /^\s*\$tokens\s*=/.test(line));
+  ensure(lines.length === 1, 'CI_BOOTSTRAP_TOKENS');
+  const match = /^\s*\$tokens\s*=\s*@\(\$prefix\)\s*\+\s*@\(((?:'[^'\r\n]+'\s*,\s*)+)'-o'\s*,\s*\$PartName\s*,\s*\$BoardZipUrl\s*\)\s*$/.exec(lines[0]);
+  ensure(match, 'CI_BOOTSTRAP_TOKENS');
+  const tokens = [...match[1].matchAll(/'([^']+)'/g)].map(token => token[1]);
+  // Validate flag/value pairs, not just individual words, without fixing order.
+  const allowed = new Map([
+    ['-q', null], ['-fsSL', null], ['--proto', '=https'], ['--proto-redir', '=https'],
+    ['--max-filesize', '268435456'], ['--ssl-revoke-best-effort', null], ['--retry', '3'],
+    ['--speed-limit', '1024'], ['--speed-time', '60'],
+  ]);
+  const seen = new Set();
+  for (let i = 0; i < tokens.length; i++) {
+    const flag = tokens[i];
+    ensure(allowed.has(flag) && !seen.has(flag), 'CI_BOOTSTRAP_TOKENS');
+    seen.add(flag);
+    const value = allowed.get(flag);
+    if (value !== null) ensure(tokens[++i] === value, 'CI_BOOTSTRAP_TOKENS');
+  }
+  return tokens;
+}
+export function fakeCurlSource(zip, url, tokens) {
   // No network, config, arbitrary filenames, traversal, overwrite or alternate URL.
   return `import fs from 'node:fs';
 const args = process.argv.slice(2);
-const flags = ['-q','-fsSL','--proto','=https','--proto-redir','=https','--max-filesize','268435456','--ssl-revoke-best-effort','--retry','3','-o'];
+const flags = ${JSON.stringify([...tokens, '-o'])};
 if (args.length !== flags.length + 2 || !flags.every((v, i) => args[i] === v)
     || !/^board-[a-f0-9]{32}\\.zip\\.part$/.test(args[flags.length])
     || args[flags.length + 1] !== ${JSON.stringify(url)}) process.exit(2);
@@ -487,14 +518,16 @@ export async function runInstallation({ platform, env, runner, actions, clock, e
     const value = await actions(name, context);
     await report('ok'); return value;
   };
-  const product = async (kind, step, args = [], timeoutMs, accepted = expectedResults[step]) => {
-    begin(step, accepted.join(', '));
+  const product = async (kind, step, args = [], timeoutMs, accepted = expectedResults[step], operation = '') => {
+    if (!operation) begin(step, accepted.join(', '));
     const extra = kind === 'bootstrap' ? { CAMPAIGN_BOARD_CURL_EXE: process.execPath, CAMPAIGN_BOARD_CURL_PREFIX: context.curlPrefix } : {};
-    const spec = { ...productCommand(kind, step, args), timeoutMs, env: productEnvironment(env, kind, extra) };
+    const spec = { ...productCommand(kind, operation || step, operation ? [step] : args), step, operation, timeoutMs, env: productEnvironment(env, kind, extra) };
     // Assert the actual environment handed to the runner, not just a template.
     assertProductEnvironment(spec.env, kind);
+    result = undefined;
     result = await runner(spec);
-    const parsed = parseProtocol(result, step);
+    const parsed = parseProtocol(result, step, operation);
+    if (operation && accepted.includes(parsed.pair) && (operation === 'start' || parsed.status === 'running')) return parsed;
     // A2 exposes strictly parsed pairs, never arbitrary protocol extras.
     if (a2) {
       await report(accepted.includes(parsed.pair) ? parsed.pair : `unexpected/${parsed.pair}`);
@@ -518,13 +551,48 @@ export async function runInstallation({ platform, env, runner, actions, clock, e
     ensure(accepted.includes(parsed.pair), 'CI_UNEXPECTED_RESULT');
     return parsed;
   };
-  const phase = async (step, withName = true, accepted = expectedResults[step]) => {
+  const phase = (step, withName = true, accepted = expectedResults[step]) => product('phase', step, withName ? [context.name] : [],
+    PHASE_MINUTES[step] * MINUTE, accepted);
+  const worker = async (step, accepted = expectedResults[step]) => {
+    // Filter mode measures intercepted sessions across the whole start/wait cycle.
     const measured = filter && FILTER_PHASES.includes(step);
     if (measured) { context.filterStep = step; await effect('filter-before-phase'); }
-    const parsed = await product('phase', step, withName ? [context.name] : [],
-      (step === 'net-probe' ? (context.hostCount ?? 13) * 20 / 60 + 0.5 + 2 : PHASE_MINUTES[step]) * MINUTE, accepted);
+    const terminal = await runWorker(step, accepted);
     if (measured) await effect('filter-after-phase');
-    return parsed;
+    return terminal;
+  };
+  const runWorker = async (step, accepted) => {
+    begin(step, accepted.join(', '));
+    const deadline = clock.now() + WORKER_TIMEOUT_MS[step];
+    // An iteration bound also protects against an incorrectly stalled clock.
+    const maxWaits = Math.ceil(WORKER_TIMEOUT_MS[step] / WORKER_POLL_MS);
+    let startExit = -1, waits = 0, got = 'fail/CI_WORKER_FAILED';
+    try {
+      const launch = await product('board', step, [], Math.min(WORKER_CALL_MS, deadline - clock.now()),
+        ['start/WORKER_STARTED', 'running/WORKER_RUNNING', ...accepted], 'start');
+      startExit = result.exitCode;
+      got = launch.pair;
+      while (waits < maxWaits) {
+        const remaining = deadline - clock.now();
+        ensure(remaining > 0, 'CI_WORKER_TIMEOUT');
+        waits++;
+        const terminal = await product('board', step, [], Math.min(WORKER_CALL_MS, remaining),
+          [...accepted, 'running/WORKER_RUNNING'], 'wait');
+        got = terminal.pair;
+        if (terminal.status !== 'running') return terminal;
+        await clock.sleep(Math.min(WORKER_POLL_MS, Math.max(0, deadline - clock.now())));
+      }
+      throw new Error('CI_WORKER_TIMEOUT');
+    } catch (error) {
+      if (startExit === -1 && Number.isInteger(result?.exitCode)) startExit = result.exitCode;
+      got = 'fail/' + (/^(?:CI_[A-Z0-9_]+|PROTOCOL_ERROR)$/.test(error.message) ? error.message : 'CI_WORKER_FAILED');
+      if (error.message === 'CI_UNEXPECTED_RESULT' && result) {
+        got = parseProtocol(result, step, waits ? 'wait' : 'start').pair;
+      }
+      throw error;
+    } finally {
+      emit(`@@ci worker step=${step} start=${startExit} waits=${waits} got=${got}`);
+    }
   };
   try {
     await effect('preflight', 'Ubuntu-24.04 absent');
@@ -554,18 +622,27 @@ export async function runInstallation({ platform, env, runner, actions, clock, e
       await clock.sleep(5000);
     }
     if (filter) await effect('filter-wsl-reach');
-    await phase('ca', false);
+    if (network.code === 'NET_INSPECTED') await worker('ca');
+    else { begin('ca', 'skip/NET_CLEAN'); await report('skip/NET_CLEAN'); }
     await product('board', 'source', [context.repository, context.commit], 2 * MINUTE);
     await effect('seed-wslconf');
     await phase('linux-name', false);
     context.name = await effect('linux-user');
-    await phase('provision');
+    await worker('provision');
     // Provision may resolve a creation race by selecting a different owned name.
     context.name = await effect('linux-user');
     await effect('check-wslconf');
-    for (const step of ['net-probe', 'clone', 'node', 'python', 'claude-install', 'claude-status', 'deps', 'browser']) await phase(step);
-    await effect('answers'); await phase('configure');
-    await effect('doctor-baseline'); await phase('doctor');
+    for (const step of ['net-probe', 'clone', 'node', 'python', 'claude-install']) await worker(step);
+    await phase('claude-status');
+    for (const step of ['deps', 'browser']) await worker(step);
+    // Guide step 8 on a fresh install: answers-ready reports none, the answers
+    // are written to the state root (never on argv), then configure runs.
+    await product('board', 'answers-ready', [], WORKER_CALL_MS);
+    await effect('answers');
+    await worker('configure');
+    // Configure's receipt deletes the unchanged Windows answers file (buyer data).
+    await effect('answers-gone', 'state-root answers.json removed after configure');
+    await effect('doctor-baseline'); await worker('doctor');
     await effect('doctor-report', 'only claude-oauth fails without login');
     await effect(a2 ? 'native-desktop' : 'onedrive-desktop');
     await product('board', 'shortcut', [context.name], PHASE_MINUTES.shortcut * MINUTE); await effect('check-shortcut', 'real Desktop link targeting System32 wsl.exe');
@@ -575,7 +652,8 @@ export async function runInstallation({ platform, env, runner, actions, clock, e
     await effect('launch-gate', 'launcher stops at the doctor gate (no login in part 1)');
     await effect('stand-in-login');
     context.standInLogin = true;
-    await effect('doctor-baseline'); await phase('doctor', true, ['ok/DOCTOR_OK']);
+    await worker('login-wait');
+    await effect('doctor-baseline'); await worker('doctor', ['ok/DOCTOR_OK']);
     await effect('doctor-report', 'all checks pass or warn; OAuth and Max pass');
     await effect('launch-board', 'Windows HTTP 200 with board marker twice');
     try { await effect('stop-board', 'diagnostic only'); }
@@ -757,16 +835,15 @@ export function createActions({ root, directory, env, capture, emit, request = f
         const built = JSON.parse(await fs.readFile(path.join(directory, 'release.json'), 'utf8'));
         const url = `https://github.com/${context.repository}/releases/download/ci-job-a/board.zip`;
         const template = await fs.readFile(path.join(root, 'install/windows/bootstrap.ps1'), 'utf8');
+        const tokens = parseBootstrapTokens(template);
         await fs.mkdir(state, { recursive: true });
         await fs.writeFile(path.join(state, 'bootstrap.ps1'), stageBootstrap(template, { url, sha256: built.sha256, commit: context.commit }));
         // Bootstrap permits only ASCII curl tokens, including forward slashes.
         // GitHub's RUNNER_TEMP has no spaces; fail clearly if that ever changes.
         const curlPrefix = path.join(directory, 'fake-curl.mjs').replaceAll('\\', '/');
         ensure(/^[A-Za-z0-9._:/=@+,-]+$/.test(curlPrefix), 'CI_CURL_PREFIX_INVALID');
-        await fs.writeFile(curlPrefix, fakeCurlSource(built.zip, url));
-        const endpoints = await fs.readFile(path.join(root, 'install/endpoints.txt'), 'utf8');
-        const hostCount = endpoints.split('\n').filter(line => /^[^#\s]+ (both|windows)$/.test(line)).length;
-        return { curlPrefix, hostCount };
+        await fs.writeFile(curlPrefix, fakeCurlSource(built.zip, url, tokens));
+        return { curlPrefix };
       }
       case 'seed-wslconf': {
         // Base64 preserves the shipped bytes across the Windows capture boundary.
@@ -792,6 +869,9 @@ export function createActions({ root, directory, env, capture, emit, request = f
         ensure(verifyWslConf(contents, context.name, original), 'CI_WSLCONF_CHANGED'); return;
       }
       case 'answers': await fs.writeFile(path.join(state, 'answers.json'), JSON.stringify(ANSWERS) + '\n'); return;
+      case 'answers-gone': ensure(!(await fs.stat(path.join(state, 'answers.json')).then(() => true, error => {
+        if (error?.code === 'ENOENT') return false; throw error;
+      })), 'CI_ANSWERS_LEFT'); return;
       case 'doctor-baseline': {
         doctorBaseline = undefined;
         const log = await doctorLog(action, context.name);

@@ -126,7 +126,7 @@ describe("standalone check generator", () => {
       const [host, platform] = line.split(/\s+/);
       if (["both", "mac"].includes(platform)) used.add(`install.mac.site.${host}`);
     }
-    const windowsEntry = (await Promise.all(["bootstrap.ps1", "board.ps1", "elevated-wsl-install.ps1", "lib/entry.ps1", "lib/phases.ps1", "lib/network.ps1", "phase-test.ps1"]
+    const windowsEntry = (await Promise.all(["bootstrap.ps1", "board.ps1", "elevated-wsl-install.ps1", "worker.ps1", "lib/entry.ps1", "lib/worker.ps1", "lib/phases.ps1", "lib/network.ps1", "phase-test.ps1"]
       .map(file => fs.readFile(`install/windows/${file}`, "utf8")))).join("\n");
     for (const match of windowsEntry.matchAll(/'([A-Z][A-Z0-9_]+)'/g)) {
       if (Object.hasOwn(messages, match[1]) || Object.hasOwn(messages, `install.win.${match[1]}`)) used.add(match[1]);

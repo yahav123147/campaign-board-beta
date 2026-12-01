@@ -20,13 +20,15 @@ const temporaryRoots: string[] = [];
 const installerFiles = [
   "install/windows/bootstrap.ps1",
   "install/windows/board.ps1",
+  "install/windows/worker.ps1",
+  "install/windows/lib/worker.ps1",
   "install/windows/elevated-wsl-install.ps1",
   "install/windows/lib/native.ps1",
   "install/windows/lib/entry.ps1",
   "install/windows/lib/network.ps1", "install/wsl/net-probe.sh",
   "install/windows/lib/phases.ps1", "install/windows/phase-test.ps1", "install/wsl/clone.sh",
   "install/linux-apt-packages.txt", "install/wsl/root-provision.sh",
-  "INSTALL-WITH-CLAUDE.md", "install/mac/bootstrap.sh",
+  "INSTALL-WITH-CLAUDE.md", "INSTALL-WITH-CLAUDE-WINDOWS.md", "install/mac/bootstrap.sh",
   "board.sh", "orchestrator/claudeBin.mjs", "requirements-image-core.lock.txt",
   "install/mac/launch.sh", "install/mac/worker.sh", "install/mac/claude.sh",
   "install/mac/ops.sh", "install/lib/ops.pl", "install/lib/server.sh", "install/lib/support.mjs",
@@ -165,7 +167,8 @@ async function createRepository() {
     await write(root, 'client/claude-skill/campaign-board/' + file, 'skill fixture ' + file + '\n');
   await write(root, 'client/gitignore.install.txt', '# Installer-only source comment\n/AGENTS.md\n/CLAUDE.md\n/.claude/settings.local.json\n');
   await fs.cp(path.resolve("install"), path.join(root, "install"), { recursive: true });
-  await fs.copyFile(path.resolve("INSTALL-WITH-CLAUDE.md"), path.join(root, "INSTALL-WITH-CLAUDE.md"));
+  for (const guide of ["INSTALL-WITH-CLAUDE.md", "INSTALL-WITH-CLAUDE-WINDOWS.md"])
+    await fs.copyFile(path.resolve(guide), path.join(root, guide));
   await execFileAsync("git", ["init", "-q", "--object-format=sha1"], { cwd: root });
   await execFileAsync("git", ["config", "core.autocrlf", "false"], { cwd: root });
   await execFileAsync("git", ["config", "commit.gpgsign", "false"], { cwd: root });
@@ -513,7 +516,8 @@ it("golden-hash fixture is portable across native platforms", async () => {
   await fs.rm(path.join(root, "install"), { recursive: true, force: true });
   await fs.cp(path.resolve("tests/fixtures/golden-install"), path.join(root, "install"), { recursive: true });
   // Keep required Mac and Windows entries fixed too, independent of edits.
-  // Adding required files (including landingBuild.ts) changes these hashes.
+  // Adding required files (including landingBuild.ts and the Windows worker)
+  // changes only the fixture content and therefore these hashes.
   for (const file of installerFiles) await write(root, file, "fixture\n");
   await write(root, "install/mac/bootstrap.sh", "CB_CHECK_SHA256='" + "0".repeat(64) + "'\nCB_INSTALL_SHA256='" + "0".repeat(64) + "'\n");
   await write(root, "INSTALL-WITH-CLAUDE.md", "<!-- BEGIN MAC ENTRY SHA256 -->\n<!-- END MAC ENTRY SHA256 -->\n");
@@ -532,8 +536,8 @@ it("golden-hash fixture is portable across native platforms", async () => {
   const tarHash = digest(gunzipSync(await fs.readFile(result.archive)));
   // Archive cleanup removes the installer ignore source and strips its comments.
   expect({ zipHash, tarHash }).toEqual({
-    zipHash: "ee5ce44b5fb3ac2595c0430d8eb390524df2b708fd51246851e03f921249ec31",
-    tarHash: "a9e815530f52ebd2abd41ed88a67607294ee23044719649ec55da9b7f0573664",
+    zipHash: "4a09e31b684a6c98856d881c034ce7f7f24f6bc08f6280ddb8109c4af64711de",
+    tarHash: "88cdeea21daa9bc96e2a8b7670ebaf41892d358af0f9da1cf727a3f1b3d8be6f",
   });
   expect(await fs.readFile(result.checksum.replace(/\.sha256$/, '.info'), 'utf8'))
     .toBe(`# tar ${tarHash}\n# zlib ${process.versions.zlib}\n`);

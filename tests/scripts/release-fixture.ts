@@ -155,6 +155,10 @@ async function createRepository() {
   await write(root, 'client/gitignore.install.txt', '# Installer-only source comment\n/AGENTS.md\n/CLAUDE.md\n/.claude/settings.local.json\n');
   await fs.cp(path.resolve("install"), path.join(root, "install"), { recursive: true });
   await fs.copyFile(path.resolve("INSTALL-WITH-CLAUDE.md"), path.join(root, "INSTALL-WITH-CLAUDE.md"));
+  // The packager requires the Windows guide once the Windows worker ships it.
+  await fs.copyFile(path.resolve("INSTALL-WITH-CLAUDE-WINDOWS.md"), path.join(root, "INSTALL-WITH-CLAUDE-WINDOWS.md")).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+  });
   await execFileAsync("git", ["init", "-q", "--object-format=sha1"], { cwd: root });
   await execFileAsync("git", ["config", "core.autocrlf", "false"], { cwd: root });
   await execFileAsync("git", ["config", "commit.gpgsign", "false"], { cwd: root });

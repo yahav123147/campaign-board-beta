@@ -75,6 +75,25 @@ process.stdin.on('end', () => {
  }
  if (command === '/usr/bin/mktemp') { console.log(process.env.STAGE_OUTPUT || '/home/board/.campaign-board-stage-Abcd1234'); process.exit(Number(process.env.STAGE_EXIT || 0)); }
  const action = command === '/usr/bin/env' ? args[args.indexOf('/root/campaign-board-provision.sh') + 1] : args.at(-1);
+ if (args.includes('-s') && bytes.toString().includes('ANSWERS_RETAINED')) {
+   const saved = fs.existsSync('linux-answers');
+   const code = saved ? 'ANSWERS_RETAINED' : fs.existsSync('configured') ? 'CONFIGURE_READY' : 'ANSWERS_NONE';
+   console.log('@@board step=answers-ready status=' + (code === 'ANSWERS_NONE' ? 'need-user' : 'ok') + ' code=' + code);
+   process.exit(code === 'ANSWERS_NONE' ? 10 : 0);
+ }
+ if (action === 'answers' && !process.env.FAIL_ACTION) {
+   fs.writeFileSync('linux-answers', bytes);
+   if (process.env.REPLACE_DURING_RECEIPT) {
+     const file = process.env.REPLACE_DURING_RECEIPT;
+     fs.writeFileSync(file + '.replacement', 'replacement answers'); fs.renameSync(file + '.replacement', file);
+   }
+ }
+ if (action === 'configure' && process.env.CONFIGURE_RESULT) {
+   const code = process.env.CONFIGURE_RESULT;
+   if (code === 'CONFIGURE_OK') { fs.rmSync('linux-answers', {force:true}); fs.writeFileSync('configured', 'yes'); }
+   console.log('@@board step=configure status=' + (code === 'CONFIGURE_OK' ? 'ok' : 'need-user') + ' code=' + code);
+   process.exit(code === 'CONFIGURE_OK' ? 0 : 10);
+ }
  if (process.env.HANG === action) { setInterval(() => {}, 1000); return; }
  const step = command === '/usr/bin/env' ? 'root-' + action : action === 'answers' ? 'receive' : args.some(a => a.endsWith('/clone.sh')) ? 'clone' : action;
  if (process.env.TRUNCATED && step === 'node') { process.stdout.write('x'.repeat(65536 - Buffer.byteLength('\\n@@board step=node status=ok code=NODE_OK\\n')) + '\\n@@board step=node status=ok code=NODE_OK\\n' + 'garbage'.repeat(10000)); return; }
@@ -163,10 +182,10 @@ ConvertTo-Json -InputObject $results -Depth 20 -Compress
     expect(output.code, output.stderr).toBe(0);
     expect(JSON.parse(output.stdout)).toEqual(cases.map(test => ({ success: test.success, calls: test.calls, budgets: test.calls })));
   });
-  it("maps claude-status and records the exact detached login invocation", async () => {
+  it.each(["phase-test.ps1", "board.ps1"])("maps claude-status and the exact detached login invocation through %s", async entry => {
     const f = await windowsFixture(), record = path.join(f.dir, "login-start.json");
-    result(await phase(shell, f, ["claude-status"]), "CLAUDE_READY", 0);
-    result(await phase(shell, f, ["claude-login"], { AUTH_SEQUENCE: "CLAUDE_LOGIN", CAMPAIGN_BOARD_LOGIN_START_RECORD: record, WSLENV: "UNSAFE", WSL_UTF8: "0" }), "CLAUDE_LOGIN_WINDOW", 10);
+    result(await phase(shell, f, ["claude-status"], {}, entry), "CLAUDE_READY", 0);
+    result(await phase(shell, f, ["claude-login"], { AUTH_SEQUENCE: "CLAUDE_LOGIN", CAMPAIGN_BOARD_LOGIN_START_RECORD: record, WSLENV: "UNSAFE", WSL_UTF8: "0" }, entry), "CLAUDE_LOGIN_WINDOW", 10);
     const launch = JSON.parse((await fs.readFile(record, "utf8")).replace(/^\uFEFF/, ""));
     expect(launch.File).toBe(process.execPath);
     expect(launch.Arguments).toEqual(["fake.cjs", "-d", "Ubuntu-24.04", "-u", "board", "--cd", "/home/board", "--exec", "/usr/bin/bash", "--norc", "-p", "/home/board/campaign-board/install/wsl/login-window.sh"]);
@@ -457,7 +476,14 @@ Invoke-PhaseLoginWait | ConvertTo-Json -Depth 20 -Compress
     expect(stage?.args.at(-1)).toBe("/home/board/.campaign-board-stage-XXXXXXXX");
     result(await phase(shell, f, ["clone"], { ACCOUNT_HOME: "/" }), "HOME_INVALID", 20);
   });
-  it("passes answers only as stdin and stops if the receiver fails", async () => {
+  it('maps answers-ready owner contention to need-user ROOT_WAIT', async () => {
+    const f = await windowsFixture();
+    const response = await phase(shell, f, ['answers-ready'], { OWNER_BUSY: '1' }, 'board.ps1');
+    result(response, 'ROOT_WAIT', 10);
+    expect(response.stdout).toContain('status=need-user code=ROOT_WAIT');
+    expect((await calls(f)).at(-1)?.args).toContain('owner');
+  });
+  it.skipIf(process.platform !== 'win32')("passes answers only as stdin and stops if the receiver fails", async () => {
     const f = await windowsFixture(), answers = Buffer.from(JSON.stringify({ name: "\u05e2\u05e1\u05e7", fact: "literal $() ' data" }));
     await fs.writeFile(path.join(f.state, "answers.json"), answers);
     result(await phase(shell, f, ["configure"]), "NODE_OK", 0);
@@ -465,9 +491,90 @@ Invoke-PhaseLoginWait | ConvertTo-Json -Depth 20 -Compress
     expect(Buffer.from(receiver.bytes, "base64")).toEqual(answers);
     expect(receiver.args).toEqual([...userArgs, "/usr/bin/bash", "--norc", "/home/board/campaign-board/install/wsl/receive.sh", "answers"]);
     expect(records.every(r => r.args.every(arg => /^[\x00-\x7f]+$/.test(arg)))).toBe(true);
+    await expect(fs.stat(path.join(f.state, "answers.json"))).rejects.toThrow();
+    await fs.writeFile(path.join(f.state, "answers.json"), answers);
     await fs.rm(f.env.RECORD);
     result(await phase(shell, f, ["configure"], { FAIL_ACTION: "answers" }), "ROOT_FAILED", 20);
     expect((await calls(f)).at(-1)?.args.at(-1)).toBe("answers");
+    expect(await fs.readFile(path.join(f.state, "answers.json"))).toEqual(answers);
+  });
+  it.skipIf(process.platform !== 'win32')("reports saved answers without disclosing them and replaces only that regular file", async () => {
+    const f = await windowsFixture(), file = path.join(f.state, 'answers.json');
+    const invoke = (args: string[]) => phase(shell, f, args, {}, 'board.ps1');
+    result(await invoke(['answers-ready']), 'ANSWERS_NONE', 10);
+    result(await invoke(['answers-ready', '--replace']), 'ANSWERS_NONE', 10);
+    const privateText = JSON.stringify({ name: 'PRIVATE BUSINESS', fact: 'PRIVATE FACT' });
+    await fs.writeFile(file, privateText);
+    await fs.writeFile(path.join(f.state, 'untouched.json'), privateText);
+    const present = await invoke(['answers-ready']);
+    result(present, 'ANSWERS_PRESENT', 0);
+    expect(present.stdout).not.toContain('PRIVATE');
+    expect(await fs.readFile(file, 'utf8')).toBe(privateText);
+    for (const args of [['answers-ready', '--wrong'], ['answers-ready', '--replace', 'extra']]) {
+      expect((await invoke(args)).code).toBe(2);
+      expect(await fs.readFile(file, 'utf8')).toBe(privateText);
+    }
+    result(await invoke(['answers-ready', '--replace']), 'ANSWERS_NONE', 10);
+    await expect(fs.stat(file)).rejects.toThrow();
+    expect(await fs.readFile(path.join(f.state, 'untouched.json'), 'utf8')).toBe(privateText);
+    await fs.mkdir(file);
+    result(await invoke(['answers-ready', '--replace']), 'ENTRY_STATE', 20);
+    expect((await fs.stat(file)).isDirectory()).toBe(true);
+  });
+  it('preserves answers replaced during successful receipt', async () => {
+    const f = await windowsFixture(), file = path.join(f.state, 'answers.json');
+    const original = Buffer.from('{"name":"first","fact":"sent bytes"}');
+    await fs.writeFile(file, original);
+    result(await phase(shell, f, ['configure'], { REPLACE_DURING_RECEIPT: file }), 'NODE_OK', 0);
+    expect(await fs.readFile(file, 'utf8')).toBe('replacement answers');
+    expect(Buffer.from((await calls(f)).find(c => c.args.at(-1) === 'answers')!.bytes, 'base64')).toEqual(original);
+  });
+  it.skipIf(process.platform !== 'win32').each(['CONFIGURE_OK', 'CONFIGURE_PORTS_BUSY', 'CONFIGURE_BUSY'])('resumes step 8 after %s using one owned-user check', async code => {
+    const f = await windowsFixture(), file = path.join(f.state, 'answers.json');
+    const library = path.join(f.release, 'install/windows/lib/phases.ps1');
+    await fs.writeFile(library, (await fs.readFile(library, 'utf8')).replace(/\r?\n/g, '\r\n'));
+    await fs.writeFile(file, '{"name":"first","fact":"saved fact"}');
+    result(await phase(shell, f, ['configure'], { CONFIGURE_RESULT: code }), code, code === 'CONFIGURE_OK' ? 0 : 10);
+    await expect(fs.stat(file)).rejects.toThrow();
+    await fs.rm(f.env.RECORD);
+    result(await phase(shell, f, ['answers-ready'], {}, 'board.ps1'), code === 'CONFIGURE_OK' ? 'CONFIGURE_READY' : 'ANSWERS_RETAINED', 0);
+    const records = await calls(f), checks = records.filter(c => c.args.includes('-s'));
+    expect(checks).toHaveLength(1);
+    expect(checks[0].args).toEqual([...userArgs, '/usr/bin/bash', '--norc', '-p', '-s']);
+    expect(Buffer.from(checks[0].bytes, 'base64').toString()).not.toContain('\r');
+    expect(records.some(c => c.args.includes('/usr/bin/install'))).toBe(false);
+    expect(records.some(c => c.args.includes('owner'))).toBe(true);
+  });
+  it.skipIf(process.platform !== 'win32')('serializes replacement with configure receipt and releases the answers lock', async () => {
+    const f = await windowsFixture(), harness = path.join(f.dir, 'answers-lock.ps1');
+    await fs.writeFile(path.join(f.state, 'answers.json'), 'original');
+    await fs.writeFile(harness, `$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 2
+. (Join-Path $env:PHASE_LIB 'native.ps1')
+. (Join-Path $env:PHASE_LIB 'entry.ps1')
+. (Join-Path $env:PHASE_LIB 'phases.ps1')
+function Send-WslInput {
+    $busy = Invoke-PhaseAnswersReady -Replace
+    if ($busy.Code -cne 'ANSWERS_BUSY' -or $busy.ExitCode -ne 10) { throw 'replacement was not locked' }
+    return [pscustomobject]@{ TimedOut = $false; Code = ''; StdoutTruncated = $false; ExitCode = 0; Stdout = '@@board step=receive status=ok code=RECEIVE_OK' }
+}
+$configured = Invoke-PhaseLinuxStep configure
+$replaced = Invoke-PhaseAnswersReady -Replace
+@{ Configured = $configured; Replaced = $replaced } | ConvertTo-Json -Depth 5 -Compress
+`);
+    const value = await run(shell, ['-NoProfile', '-NonInteractive', '-File', harness], f.dir,
+      { ...f.env, PHASE_LIB: path.join(f.release, 'install/windows/lib') });
+    expect(value.code, value.stderr).toBe(0);
+    expect(JSON.parse(value.stdout)).toMatchObject({ Configured: { Code: 'NODE_OK' }, Replaced: { Code: 'ANSWERS_NONE' } });
+    await expect(fs.stat(path.join(f.state, 'answers.json'))).rejects.toThrow();
+  });
+  it.skipIf(process.platform === 'win32')('refuses answers symlinks in readiness, replacement and configure', async () => {
+    const f = await windowsFixture(), file = path.join(f.state, 'answers.json'), target = path.join(f.dir, 'private.json');
+    await fs.writeFile(target, 'private'); await fs.symlink(target, file);
+    for (const args of [['answers-ready'], ['answers-ready', '--replace']]) result(await phase(shell, f, args, {}, 'board.ps1'), 'ENTRY_STATE', 20);
+    result(await phase(shell, f, ['configure']), 'ENTRY_STATE', 20);
+    expect((await fs.lstat(file)).isSymbolicLink()).toBe(true);
+    expect(await fs.readFile(target, 'utf8')).toBe('private');
   });
   it("returns one silent result object and uses the production timeout budgets", async () => {
     const f = await windowsFixture(), harness = path.join(f.dir, "budgets.ps1");

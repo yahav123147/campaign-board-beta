@@ -164,6 +164,72 @@ function Test-WslHome {
     return ($LinuxHome -cmatch '\A/[A-Za-z0-9._/-]+\z' -and $LinuxHome -cnotmatch '(^|/)\.\.(/|$)')
 }
 
+function Initialize-NativeAnswers {
+    $nativeType = 'BoardInstallAnswersV1' -as [type]
+    if ($null -ne $nativeType) {
+        if ($null -eq $nativeType.GetMethod('DeleteIfMatches')) { throw 'NATIVE_UNAVAILABLE' }
+        return
+    }
+    Invoke-BoardAddType -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using Microsoft.Win32.SafeHandles;
+public static class BoardInstallAnswersV1 {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FileInformation {
+        public uint Attributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME Creation, Access, Write;
+        public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FileDispositionInformation { public byte DeleteFile; }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+    private static extern SafeFileHandle CreateFileW(string path, uint access, uint share,
+        IntPtr security, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out FileInformation info);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint GetFileType(SafeFileHandle handle);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetFileInformationByHandle(SafeFileHandle handle, int kind,
+        ref FileDispositionInformation info, uint size);
+    public static bool DeleteIfMatches(string path, string expectedHash, Action afterHash) {
+        try {
+            // One OpenExisting (FileMode.Open) with GENERIC_READ | DELETE and
+            // FileShare.Read only. Open the reparse point itself, never its target.
+            // BACKUP_SEMANTICS lets us inspect and reject directories by handle.
+            using (SafeFileHandle handle = CreateFileW(path, 0x80000000u | 0x00010000u,
+                (uint)FileShare.Read, IntPtr.Zero, 3, 0x00200000u | 0x02000000u, IntPtr.Zero)) {
+                if (handle.IsInvalid) return false; // Includes sharing violations.
+                FileInformation info;
+                if (GetFileType(handle) != 1 || !GetFileInformationByHandle(handle, out info) ||
+                    (info.Attributes & (uint)(FileAttributes.Directory | FileAttributes.ReparsePoint | FileAttributes.Device)) != 0)
+                    return false;
+                using (var stream = new FileStream(handle, FileAccess.Read)) {
+                    // Null is used only for the buyer-approved answers-ready --replace.
+                    if (expectedHash != null) {
+                        string actual;
+                        using (var sha = SHA256.Create()) {
+                            actual = BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "");
+                        }
+                        if (!String.Equals(actual, expectedHash, StringComparison.Ordinal)) return false;
+                        if (Environment.GetEnvironmentVariable("CAMPAIGN_BOARD_TEST") == "1" && afterHash != null)
+                            afterHash();
+                    }
+                    var disposition = new FileDispositionInformation();
+                    disposition.DeleteFile = 1;
+                    // FileDispositionInfo = 4. Mark this handle, never reopen/delete a path.
+                    return SetFileInformationByHandle(handle, 4, ref disposition, (uint)Marshal.SizeOf(disposition));
+                }
+            }
+        } catch { return false; } // Keep answers on open, validation, hash or hook failure.
+    }
+}
+'@
+}
+
 function Initialize-NativeJob {
     $nativeType = 'BoardInstallNativeV2' -as [type]
     if ($null -ne $nativeType) {
@@ -666,7 +732,7 @@ function Invoke-Wsl {
     if ($env:CAMPAIGN_BOARD_TEST -ceq '1' -and $env:CAMPAIGN_BOARD_WSL_EXE) {
         $file = $env:CAMPAIGN_BOARD_WSL_EXE
         if ($env:CAMPAIGN_BOARD_WSL_PREFIX) { $prefix = @($env:CAMPAIGN_BOARD_WSL_PREFIX) }
-    } else { $file = Join-Path $env:SystemRoot 'System32\wsl.exe' }
+    } else { $file = Join-Path ([Environment]::SystemDirectory) 'wsl.exe' }
     $nativeArguments = @($prefix) + @('-d', 'Ubuntu-24.04', '-u', $User)
     if ($LinuxHome) { $nativeArguments += @('--cd', $LinuxHome) }
     $nativeArguments += @('--exec') + $Arguments
@@ -746,16 +812,37 @@ function Send-WslInput {
 }
 
 function Write-AtomicUtf8 {
-    param([Parameter(Mandatory = $true)][string]$Path, [AllowEmptyString()][string]$Text)
+    param([Parameter(Mandatory = $true)][string]$Path, [AllowEmptyString()][string]$Text,
+        [switch]$AllowAclFallback, $Clock = $null, [long]$DeadlineMs = [long]::MaxValue)
     if (![IO.Path]::IsPathRooted($Path) -or $Path -match '\A[A-Za-z]:(?![\\/])' -or ($env:OS -eq 'Windows_NT' -and $Path -match '\A[\\/](?![\\/])')) { throw 'NATIVE_PATH_INVALID' }
     $target = [IO.Path]::GetFullPath($Path)
-    $temp = [IO.Path]::Combine([IO.Path]::GetDirectoryName($target), ('.board-' + [Guid]::NewGuid().ToString('N') + '.tmp'))
-    try {
-        [IO.File]::WriteAllText($temp, $Text, (New-Object Text.UTF8Encoding $false))
-        if ([IO.File]::Exists($target)) { [IO.File]::Replace($temp, $target, [NullString]::Value) }
-        else { [IO.File]::Move($temp, $target) }
-    } finally {
-        if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) }
+    for ($retry = 0; $retry -lt 20; $retry++) {
+        if ($Clock -and $Clock.ElapsedMilliseconds -ge $DeadlineMs) { throw [IO.IOException]::new('RECORD_TIMEOUT') }
+        $temp = [IO.Path]::Combine([IO.Path]::GetDirectoryName($target), ('.board-' + [Guid]::NewGuid().ToString('N') + '.tmp'))
+        try {
+            $bytes = (New-Object Text.UTF8Encoding $false).GetBytes($Text)
+            $stream = [IO.File]::Open($temp, 'CreateNew', 'Write', 'None')
+            try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) }
+            finally { $stream.Dispose() }
+            if ($Clock -and $Clock.ElapsedMilliseconds -ge $DeadlineMs) { throw [IO.IOException]::new('RECORD_TIMEOUT') }
+            if ([IO.File]::Exists($target)) {
+                try { [IO.File]::Replace($temp, $target, [NullString]::Value) }
+                catch [UnauthorizedAccessException] {
+                    if (!$AllowAclFallback) { throw }
+                    # Only callers holding the record's exclusive reservation opt
+                    # in. Elevated ACL copying can fail although deletion works.
+                    [IO.File]::Delete($target)
+                    [IO.File]::Move($temp, $target)
+                }
+            } else { [IO.File]::Move($temp, $target) }
+            return
+        } catch [IO.IOException] { if ($retry -eq 19) { throw } }
+        catch [UnauthorizedAccessException] { if ($retry -eq 19) { throw } }
+        finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
+        $sleep = 50
+        if ($Clock) { $sleep = [Math]::Min($sleep, $DeadlineMs - $Clock.ElapsedMilliseconds) }
+        if ($sleep -le 0) { throw [IO.IOException]::new('RECORD_TIMEOUT') }
+        Start-Sleep -Milliseconds $sleep
     }
 }
 

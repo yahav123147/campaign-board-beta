@@ -5,8 +5,8 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   refusal, runInstallation, productCommand, productEnvironment, assertProductEnvironment,
-  createCapture, stageBootstrap, fakeCurlSource, verifyWslConf, doctorWithoutLogin,
-  doctorAllPass, standInLoginCommand, SHORTCUT_CHECK, ANSWERS, BOARD_MARKER, probeBoard,
+  createCapture, stageBootstrap, fakeCurlSource, parseBootstrapTokens, verifyWslConf, doctorWithoutLogin,
+  WORKER_TIMEOUT_MS, doctorAllPass, standInLoginCommand, SHORTCUT_CHECK, ANSWERS, BOARD_MARKER, probeBoard,
 } from './ci-windows-install.mjs';
 import { scripts as probeScripts } from './ci-windows-a2-probe.mjs';
 import { evidenceScript, evidenceLines, stageEvidenceSnapshot } from './ci-windows-a2-evidence.mjs';
@@ -17,12 +17,16 @@ const ps = value => "'" + value.replaceAll("'", "''") + "'";
 const ensure = (condition, code = 'CI_A2_FAILED') => { if (!condition) throw new Error(code); };
 const full = (pattern, value) => typeof value === 'string' && !/[\r\n]/.test(value) && pattern.test(value);
 const PRODUCTS = Object.freeze({ bootstrap: 'bootstrap', network: 'board', 'enable-wsl': 'board', distro: 'board', source: 'board',
-  'linux-name': 'phase', provision: 'phase', ca: 'phase', 'net-probe': 'phase', clone: 'phase', node: 'phase', python: 'phase',
-  'claude-install': 'phase', 'claude-status': 'phase', deps: 'phase', browser: 'phase', configure: 'phase', doctor: 'phase', shortcut: 'board' });
-const NAMED = new Set(['provision', 'net-probe', 'clone', 'node', 'python', 'claude-install', 'claude-status', 'deps', 'browser', 'configure', 'doctor', 'shortcut']);
-export const A2_STEPS = Object.freeze([...Object.keys(PRODUCTS),
+  'linux-name': 'phase', 'claude-status': 'phase', 'answers-ready': 'board', shortcut: 'board',
+  ...Object.fromEntries(Object.keys(WORKER_TIMEOUT_MS).map(step => [step, 'board'])) });
+const NAMED = new Set(['claude-status', 'shortcut']);
+const REQUESTS = Object.freeze(Object.fromEntries(Object.entries(PRODUCTS).flatMap(([step, kind]) =>
+  Object.hasOwn(WORKER_TIMEOUT_MS, step)
+    ? ['start', 'wait'].map(operation => [`${operation}-${step}`, { kind, step, operation }])
+    : [[step, { kind, step, operation: '' }]])));
+export const A2_STEPS = Object.freeze([...Object.keys(REQUESTS),
   ...Object.keys(PRODUCTS).flatMap(step => [`evidence-${step}`, `runner-evidence-${step}`]), 'identity', 'stage-bootstrap', 'runner-install', 'runner-export', 'import', 'record-distro',
-  'seed-original', 'seed-wslconf', 'linux-user', 'check-wslconf', 'answers', 'doctor-log', 'native-desktop', 'check-shortcut',
+  'seed-original', 'seed-wslconf', 'linux-user', 'check-wslconf', 'answers', 'answers-gone', 'doctor-log', 'native-desktop', 'check-shortcut',
   'launch-gate', 'stand-in-login', 'launch-start', 'launch-status', 'launch-evidence', 'fetch-board', 'stop-board', 'cleanup']);
 export function requestLine(id, step, timeoutMs) {
   ensure(Number.isSafeInteger(id) && id > 0 && id <= 10000 && A2_STEPS.includes(step)
@@ -64,16 +68,17 @@ function Stop-A2Worker([string]$PidFile, [string]$OwnerSid, [datetime]$Started) 
 }
 `;
 
-  const productCases = Object.entries(PRODUCTS).map(([step, kind]) => {
+  const productCases = Object.entries(REQUESTS).map(([request, { step, kind, operation }]) => {
     const args = step === 'source' ? [config.repository, config.commit] : NAMED.has(step) ? ['a2_linux_name'] : [];
-    const command = productCommand(kind, step, args).args.at(-1);
-    return `    ${ps(step)} {
+    const command = productCommand(kind, operation || step, operation ? [step] : args).command;
+    return `    ${ps(request)} {
         $env:CAMPAIGN_BOARD_CI_RUNNER = '1'
         ${['bootstrap', 'phase'].includes(kind) ? "$env:CAMPAIGN_BOARD_TEST = '1'" : ''}
         ${kind === 'bootstrap' ? `$env:CAMPAIGN_BOARD_CURL_EXE = ${ps(config.node)}; $env:CAMPAIGN_BOARD_CURL_PREFIX = (Join-Path $PSScriptRoot 'fake-curl.mjs').Replace([char]92, [char]47)` : ''}
         $command = ${ps(command)}
         ${NAMED.has(step) ? "$command = $command.Replace('a2_linux_name', (Linux-Name))" : ''}
-        & $powershell -NoProfile -ExecutionPolicy Bypass -Command $command
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+        & $powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded
         exit $LASTEXITCODE
     }`;
   }).join('\n');
@@ -194,6 +199,7 @@ __EVIDENCE__
     'linux-user' { [Console]::Write((Linux-Name)) }
     'check-wslconf' { [Console]::Write((Shell 'root' 'base64 -w0 /etc/wsl.conf')) }
     'answers' { [IO.File]::WriteAllText((Join-Path $state 'answers.json'), ('__ANSWERS__' + [char]10), $utf8) }
+    'answers-gone' { if ([IO.File]::Exists((Join-Path $state 'answers.json'))) { throw 'ANSWERS_LEFT' } }
     'doctor-log' { [Console]::Write((Shell (Linux-Name) 'account=$(/usr/bin/id -un); home=$(/usr/bin/getent passwd "$account" | /usr/bin/cut -d: -f6); log="$home/.campaign-board/logs/doctor.log"; if [ -f "$log" ]; then /usr/bin/cat "$log"; fi')) }
     'native-desktop' { Desktop }
     'check-shortcut' { $null = Shortcut }
@@ -284,7 +290,7 @@ __EVIDENCE__
 }
 exit 0
 } catch {
-    $codes = @{ IDENTITY = 101; PROFILE = 102; DESKTOP = 103; WSL_FAILED = 104; LAUNCH_GATE = 105; PORT_ANSWERED = 106; HTTP_UNSTABLE = 107; LINUX_NAME = 108; LAUNCH_EXITED = 109; LAUNCH_TIMEOUT = 110; DISTRO_PREEXISTING = 111; OWNERSHIP = 112; SHORTCUT_NAME = 113; CATALOG = 114; REQUEST = 115; CI_SHORTCUT_PATH = 116; CI_SHORTCUT_TARGET = 117 }
+    $codes = @{ IDENTITY = 101; PROFILE = 102; DESKTOP = 103; WSL_FAILED = 104; LAUNCH_GATE = 105; PORT_ANSWERED = 106; HTTP_UNSTABLE = 107; LINUX_NAME = 108; LAUNCH_EXITED = 109; LAUNCH_TIMEOUT = 110; DISTRO_PREEXISTING = 111; OWNERSHIP = 112; SHORTCUT_NAME = 113; CATALOG = 114; REQUEST = 115; CI_SHORTCUT_PATH = 116; CI_SHORTCUT_TARGET = 117; ANSWERS_LEFT = 118 }
     $code = $codes[$_.Exception.Message]
     if ($null -ne $code) { exit $code }
     exit 125
@@ -613,7 +619,8 @@ export function createA2Actions({ bridge, directory, root, env, capture, emit, r
         await fs.writeFile(path.join(directory, 'bootstrap.ps1'), stageBootstrap(template, { url, sha256: built.sha256, commit: context.commit }));
         const curlPrefix = path.join(directory, 'fake-curl.mjs').replaceAll('\\', '/');
         ensure(full(/^[A-Za-z0-9._:/=@+,-]+$/, curlPrefix));
-        await fs.writeFile(curlPrefix, fakeCurlSource(zip, url));
+        // Same accepted curl token list as Job A, parsed from the release's bootstrap.
+        await fs.writeFile(curlPrefix, fakeCurlSource(zip, url, parseBootstrapTokens(template)));
         await checked('stage-bootstrap');
         const endpoints = await fs.readFile(path.join(root, 'install/endpoints.txt'), 'utf8');
         return { curlPrefix, hostCount: endpoints.split('\n').filter(line => /^[^#\s]+ (both|windows)$/.test(line)).length };
@@ -636,7 +643,7 @@ export function createA2Actions({ bridge, directory, root, env, capture, emit, r
         selectedName = name; emit(`@@ci a2-linux-name=${name}`); return name;
       }
       case 'check-wslconf': ensure(verifyWslConf(decode(await checked(action)), context.name, original)); return;
-      case 'answers': case 'native-desktop': case 'check-shortcut': await checked(action); return;
+      case 'answers': case 'answers-gone': case 'native-desktop': case 'check-shortcut': await checked(action); return;
       case 'doctor-baseline': {
         const log = await checked('doctor-log'); ensure(log === '' || log.endsWith('\n'));
         baseline = { name: context.name, log }; return;
@@ -703,9 +710,10 @@ export function createA2Actions({ bridge, directory, root, env, capture, emit, r
 /** @param {any} options */
 export function createA2Runner({ bridge, emit }) {
   return async spec => {
-    ensure(PRODUCTS[spec.step] === spec.kind);
+    const request = spec.operation ? `${spec.operation}-${spec.step}` : spec.step;
+    ensure(REQUESTS[request]?.kind === spec.kind);
     assertProductEnvironment(spec.env, spec.kind);
-    const result = await bridge.request(spec.step, Math.ceil(spec.timeoutMs));
+    const result = await bridge.request(request, Math.ceil(spec.timeoutMs));
     if (Number.isInteger(result.exitCode) && ![0, 10, 20, 30].includes(result.exitCode)) {
       emit(`@@ci a2-worker-exit step=${spec.step} code=${result.exitCode}`);
     }
