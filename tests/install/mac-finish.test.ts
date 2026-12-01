@@ -77,7 +77,11 @@ if (args[0]?.endsWith('/scripts/configure-client.mjs')) {
 }
 if (args[0]?.endsWith('/scripts/doctor.mjs')) {
  fs.writeFileSync(base + '/doctor-call.json', JSON.stringify({args, env:process.env}));
- if (fs.existsSync(base + '/doctor-json')) { console.log(fs.readFileSync(base + '/doctor-json', 'utf8')); process.exit(1); }
+ if (fs.existsSync(base + '/doctor-json')) {
+   const report = fs.readFileSync(base + '/doctor-json', 'utf8'); console.log(report);
+   let ok = false; try { ok = JSON.parse(report).ok === true; } catch {}
+   process.exit(ok ? 0 : 1);
+ }
  console.log(JSON.stringify({schema:1,ok:true,checks:[{id:'node',status:'pass'}]})); process.exit(0);
 }
 if (args[1] === 'configure-present' && !fs.existsSync(base + '/real-configure')) process.exit(0);
@@ -493,6 +497,14 @@ const link=fs.link; fs.link=async(...args)=>{await link(...args); process.kill(p
     const catalog = JSON.parse(read(path.join(root, "install/messages-he.json")));
     expect(r.stdout).toContain(catalog["doctor.fail.python_sandbox"]);
     expect(r.stdout).not.toMatch(/python-sandbox|private-canary|UNTRUSTED/);
+  });
+  it("does not print a Python repair catalog line for an inconclusive warning", () => {
+    write(path.join(base, "doctor-json"), JSON.stringify({ schema: 1, ok: true,
+      checks: [{ id: "python-sandbox", status: "warn", summary: "Sandbox could not start", action: "Use the board terminal" }] }));
+    const r = command("doctor"); result(r, "DOCTOR_OK");
+    const catalog = JSON.parse(read(path.join(root, "install/messages-he.json")));
+    expect(r.stdout).not.toContain(catalog["doctor.fail.python_sandbox"]);
+    expect(r.stdout).not.toMatch(/python-sandbox|Sandbox could not start|Use the board terminal/);
   });
   it("bounds a hung doctor and removes its temporary output", () => {
     const script = path.join(root, "install/mac/finish.sh");

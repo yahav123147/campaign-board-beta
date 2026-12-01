@@ -433,16 +433,36 @@ the old child's disappearance and empty old group before a replacement attempt.
 The driver runs and inspects their JSON results with
 `CAMPAIGN_BOARD_REAL_LAUNCHD=1`; no product fault hooks are used in installation.
 
-The product doctor includes `python-sandbox`, using the stage 5.2 interpreter
-resolver and the installed checkout's `buildMacProcessSandboxProfile` with
-`installerSandboxReads` grants on macOS. It imports Pillow, numpy, scipy
-(including ndimage), and certifi with `-I -B`, proves allowed file I/O and
-denied outside writes, and disables networking. The 30-second child bound
-kills the probe before its private temporary fixtures are removed. Job M
-calls this same probe and additionally requires an installed venv and
-installer-owned read grants. Both reading and writing its hidden outside
-fixture must raise PermissionError on macOS; a readable, read-only fixture
-must also reject writes. No synthetic pass or unsandboxed fallback is used.
+The product doctor includes `python-sandbox`, using stage 5.2's interpreter
+resolver and shared `buildAssetFilesystemPolicy` (including
+`installerSandboxReads`). The probe has its own `buildPythonSandboxProfile`
+Seatbelt profile and `buildPythonSandboxArgv` bubblewrap argv; it does not reuse
+the landing-page process launcher. On macOS it preserves both lexical and real
+read paths, including uv minor-version aliases, with literal ancestor metadata.
+It uses `(allow default)` for non-file operations, so a pass proves filesystem
+visibility and imports, not Claude Code's sysctl or mach-service allowlists.
+It imports Pillow, numpy, scipy (including ndimage), ssl and certifi with `-I -B`,
+creates an SSL context using certifi's CA bundle, and proves allowed file I/O.
+Networking is disabled. A private `.council-python-private-*` folder in the
+actual account home holds a canary: both reading and writing it must raise
+PermissionError on macOS. A visible, read-only fixture must also reject writes.
+
+The child prints a start marker before imports and a separate failure marker
+only for image imports, TLS context creation or allowed file I/O. Only that
+positive evidence with a nonzero child exit can make this check fail (and only
+when stage 5 is enabled). Startup rejection, timeout, cancellation, unsupported
+platforms, release-switch issues and boundary assertions are inconclusive
+warnings, so this check cannot block launch in those cases. No unsandboxed
+fallback or synthetic pass is used. Job M calls the same probe and additionally
+requires an installed venv and installer-owned read grants.
+
+The child stays in the doctor's process group. The 30-second deadline and
+catchable signals kill and await it before removing both fixture folders. At probe startup,
+owned direct directories matching the exact probe/canary naming patterns and
+older than ten minutes are removed from the expected temp/home parents;
+symlinks are never followed. This recovers remnants after uncatchable SIGKILL.
+Native tests that write into the real home require the explicit opt-in
+`CAMPAIGN_BOARD_NATIVE_HOME_TESTS=1`.
 
 An image-preinstalled Claude is recorded with `@@ci claude-preinstalled=1` and
 temporarily quarantined so the installation path is exercised, then restored
@@ -693,21 +713,28 @@ are discarded. Creation and cleanup failures return `DOCTOR_FAIL`; an exit
 trap removes the temporary report on normal, failed and catchable signal exits.
 
 `python-sandbox` is reported exactly once alongside `python` and
-`python-modules`. A successful probe passes even with stage 5 disabled; a
-failure is `fail` when stage 5 is enabled and `warn` otherwise. Missing Python
-or failing image modules produce one causal line without starting the probe.
-Unsupported platforms follow the stage 5 capability policy. Linux, including
-the Windows/WSL doctor path, checks `platformAcceptance` first and uses the
-stage 5 bubblewrap launcher with the same venv and installer read grants,
-one writable temporary directory, and networking disabled. A closed or
-unreadable release switch follows the stage 5 warn/fail policy. Hidden files
-may be absent from the Linux namespace; writes to the visible read-only fixture
-must still be denied. The new check never includes paths or child output in
-its summary. `finish.mjs doctor-result` accepts validated ids without an
-allowlist; the shared Mac/Linux finish path maps this id to the plain Hebrew
-`doctor.fail.python_sandbox` catalog line. Repair is `board.sh start python`,
+`python-modules`. A successful probe passes even with stage 5 disabled. An
+explicit import or allowed-I/O failure inside the started interpreter is
+`fail` only with stage 5 enabled; all other unsuccessful outcomes are `warn`.
+Missing Python or modules skip the probe and refer to their existing checks.
+Unsupported platforms and closed/unreadable Linux release switches warn with
+no Python repair; `stage5-native-sandbox` retains its own capability policy.
+Linux/WSL uses the probe-specific bubblewrap argv with the shared filesystem
+policy, read-only venv and installer grants, one writable temporary directory,
+and networking disabled. Fresh `/dev` and `/proc` mounts follow all binds;
+`/proc` is remounted read-only and exposes only the new PID namespace, preventing
+host process roots from exposing home. Hidden files may be absent on Linux;
+writes to the visible read-only fixture must still be denied.
+
+Reports contain fixed summaries and actions, never paths or child output.
+Warnings appear in direct doctor text/JSON (and the Linux doctor JSON log).
+`finish.mjs doctor-result` returns only validated failing ids, so `finish.sh`
+prints no warning catalog line. Only the evidence-based blocking failure maps
+to `doctor.fail.python_sandbox` and recommends `board.sh start python`,
 `board.sh wait python`, then `board.sh doctor`; continued failure goes to
-`board.sh support-bundle --reveal`.
+`board.sh support-bundle --reveal`. For sandbox startup rejection, doctor may
+itself be inside another sandbox: run it from the board's own terminal, or
+continue. No Python reinstall is indicated for inconclusive warnings.
 
 `board.sh launcher` generates the one catalog-named `.command` file on the
 account Desktop, or in the account home if that write fails (`LAUNCHER_HOME`

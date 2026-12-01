@@ -9,25 +9,30 @@ function canonical(value: string): string {
 
 /** Stage 5 permits exec/fork, including python.org's framework re-exec. */
 export function buildPythonSandboxProfile(policy: AssetFilesystemPolicy, folder: string, allowed: string): string {
-  const rule = (operation: string, value: string) => `(${operation} (subpath ${JSON.stringify(canonical(value))}))`;
+  const rule = (operation: string, value: string) => `(${operation} (subpath ${JSON.stringify(value)}))`;
+  // uv's minor-version alias is part of the interpreter chain. Seatbelt needs
+  // both lexical and real paths, as does Claude Code's filesystem policy.
+  const reads = [...new Set([...policy.allowRead, folder].flatMap(value => [canonical(value), path.resolve(value)]))];
   // realpath(3) on an allowed path stats every ancestor; the Bash sandbox lets
   // those ancestors' metadata (not their contents) be read. Literal entries only.
   const ancestors = new Set<string>();
-  for (const value of [...policy.allowRead, folder]) {
-    for (let dir = path.dirname(canonical(value)); dir !== path.dirname(dir); dir = path.dirname(dir)) ancestors.add(dir);
+  for (const value of reads) {
+    for (let dir = path.dirname(value); dir !== path.dirname(dir); dir = path.dirname(dir)) ancestors.add(dir);
   }
   return [
     "(version 1)",
+    // Non-file operations use allow default: this proves file visibility and
+    // imports, not Claude Code's curated sysctl and mach-service allowlists.
     "(allow default)",
     "(deny network*)",
     // Seatbelt's later matching rules override earlier rules: hide home first,
     // then reopen precisely the same read exceptions as the Bash sandbox.
-    ...policy.denyRead.map(value => rule("deny file-read*", value)),
+    ...policy.denyRead.map(value => rule("deny file-read*", canonical(value))),
     ...[...ancestors].sort().map(value => `(allow file-read-metadata (literal ${JSON.stringify(value)}))`),
-    ...[...policy.allowRead, folder].map(value => rule("allow file-read*", value)),
+    ...reads.map(value => rule("allow file-read*", value)),
     // The probe needs no writes elsewhere (including elsewhere in home).
     "(deny file-write*)",
-    rule("allow file-write*", allowed),
+    rule("allow file-write*", canonical(allowed)),
   ].join("\n");
 }
 
@@ -66,6 +71,9 @@ export function buildPythonSandboxArgv(
   // Freeze the empty masks after bwrap has created nested mount points.
   for (const target of maskedDirectories) args.push("--remount-ro", target);
   const writable = canonical(allowed);
-  args.push("--bind", writable, writable, "--chdir", writable, "--", python, ...pythonArgs);
+  args.push("--bind", writable, writable,
+    // Replace host proc/dev after all binds so host PID roots cannot expose home.
+    "--dev", "/dev", "--proc", "/proc", "--remount-ro", "/proc",
+    "--chdir", writable, "--", python, ...pythonArgs);
   return args;
 }

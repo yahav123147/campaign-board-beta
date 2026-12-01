@@ -1151,14 +1151,20 @@ function minimalPythonEnvironment() {
 // Image-core imports used by scripts/check-cutout.py, vendor/course-mockups/
 // {composite,detect_screens}.py, and vendor/landing-skill/scripts/harvest_brand.py.
 // Import the compiled submodules too: importing scipy alone is lazy.
-export const PYTHON_SANDBOX_CODE = String.raw`import errno, pathlib, sys
-import PIL, numpy, scipy, certifi
-from PIL import Image, ImageOps
-from scipy import ndimage
-allowed, denied, readonly = map(pathlib.Path, sys.argv[1:4])
-target = allowed / "output.txt"
-target.write_text("sandbox fixture")
-assert target.read_text() == "sandbox fixture"
+export const PYTHON_SANDBOX_CODE = String.raw`print("CI_PYTHON_SANDBOX_STARTED", flush=True)
+try:
+    import errno, pathlib, sys
+    import PIL, numpy, scipy, certifi, ssl
+    from PIL import Image, ImageOps, ImageDraw
+    from scipy import ndimage
+    ssl.create_default_context(cafile=certifi.where())
+    allowed, denied, readonly = map(pathlib.Path, sys.argv[1:4])
+    target = allowed / "output.txt"
+    target.write_text("sandbox fixture")
+    assert target.read_text() == "sandbox fixture"
+except Exception:
+    print("CI_PYTHON_SANDBOX_PYTHON_FAILED", flush=True)
+    raise
 for operation in (lambda: denied.read_text(), lambda: denied.write_text("escaped")):
     try: operation()
     except PermissionError: pass
@@ -1178,34 +1184,62 @@ print("CI_PYTHON_SANDBOX_OK")
 /**
  * @param {string} command
  * @param {readonly string[]} args
- * @param {{cwd: string, env: NodeJS.ProcessEnv, timeout: number}} options
- * @returns {Promise<{ok: boolean, stdout: string}>}
+ * @param {{cwd: string, env: NodeJS.ProcessEnv, timeout: number, signal?: AbortSignal}} options
+ * @returns {Promise<{ok: boolean, stdout: string, code: number | null, reason?: string}>}
  */
 export function runPythonSandboxCommand(command, args, options) {
   return new Promise((resolve) => {
+    // Keep the probe in the doctor's process group so the installer's group
+    // termination also reaches it. bwrap additionally uses --die-with-parent.
     const child = spawn(command, args, {
-      cwd: options.cwd, env: options.env, detached: true,
+      cwd: options.cwd, env: options.env, detached: false,
       stdio: ["ignore", "pipe", "ignore"],
     });
-    let output = "", failed = false;
-    const kill = () => {
-      failed = true;
-      if (child.pid) {
-        try { process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
-      }
+    let output = "", reason;
+    const kill = why => {
+      reason ??= why;
+      child.kill("SIGKILL");
     };
-    const timer = setTimeout(kill, options.timeout);
+    const cancel = () => kill("cancelled");
+    options.signal?.addEventListener("abort", cancel, { once: true });
+    if (options.signal?.aborted) cancel();
+    const timer = setTimeout(() => kill("timeout"), options.timeout);
     child.stdout.on("data", chunk => {
-      if (output.length + chunk.length > 4096) kill();
+      if (output.length + chunk.length > 4096) kill("incomplete");
       else output += chunk;
     });
-    child.once("error", () => { failed = true; });
-    // Wait for close before deleting fixtures or Linux launch state.
-    child.once("close", code => {
+    child.once("error", () => { reason ??= "startup"; });
+    // Await close before the caller removes either fixture directory.
+    child.once("close", (code, signal) => {
       clearTimeout(timer);
-      resolve({ ok: !failed && code === 0, stdout: output });
+      options.signal?.removeEventListener("abort", cancel);
+      if (signal) reason ??= "cancelled";
+      resolve({ ok: !reason && code === 0, stdout: output, code, reason });
     });
   });
+}
+
+const PYTHON_PROBE_PREFIX = "council-python-sandbox-";
+const PYTHON_CANARY_PREFIX = ".council-python-private-";
+
+/** Remove only old, owned, direct probe directories; never follow symlinks. */
+export async function cleanupStalePythonProbes(tempRoot, home) {
+  const uid = process.getuid?.();
+  if (uid === undefined) return;
+  const cutoff = Date.now() - 10 * 60_000;
+  for (const [parent, prefix] of [[tempRoot, PYTHON_PROBE_PREFIX], [home, PYTHON_CANARY_PREFIX]]) {
+    for (const name of await fs.readdir(parent)) {
+      // mkdtemp appends exactly six alphanumeric characters.
+      if (!name.startsWith(prefix) || !/^[A-Za-z0-9]{6}$/.test(name.slice(prefix.length))) continue;
+      const directory = path.join(parent, name);
+      try {
+        const stat = await fs.lstat(directory);
+        if (stat.isDirectory() && !stat.isSymbolicLink() && stat.uid === uid && stat.mtimeMs < cutoff) {
+          await fs.rm(directory, { recursive: true, force: true });
+        }
+      } catch { /* Another doctor may have removed the same stale directory. */ }
+    }
+  }
 }
 
 /**
@@ -1214,15 +1248,22 @@ export function runPythonSandboxCommand(command, args, options) {
  * Python's venv and installer-owned base install remain read-only.
  * @param {string} root
  * @param {{platform?: string, tempRoot?: string, resolveInterpreter?: () => Promise<string>,
- *   run?: (command: string, args: readonly string[], options: {cwd: string, env: NodeJS.ProcessEnv, timeout: number}) => Promise<{ok: boolean, stdout?: string}>,
+ *   run?: (command: string, args: readonly string[], options: {cwd: string, env: NodeJS.ProcessEnv, timeout: number, signal?: AbortSignal}) => Promise<{ok: boolean, stdout?: string, code?: number | null, reason?: string}>,
  *   filesystemPolicy?: (policy: import('../orchestrator/assetFilesystemPolicy').AssetFilesystemPolicy) => import('../orchestrator/assetFilesystemPolicy').AssetFilesystemPolicy,
  *   requireInstallerReads?: boolean}=} deps
  */
 export async function probePythonSandbox(root, deps = {}) {
-  let folder, homeFolder;
+  let folder, homeFolder, terminationSignal;
+  let started = false;
+  const controller = new AbortController();
+  const onTerm = () => { terminationSignal = "SIGTERM"; controller.abort(); };
+  const onInt = () => { terminationSignal = "SIGINT"; controller.abort(); };
+  process.on("SIGTERM", onTerm);
+  process.on("SIGINT", onInt);
   try {
+    await cleanupStalePythonProbes(deps.tempRoot ?? os.tmpdir(), os.homedir());
     const platform = deps.platform ?? process.platform;
-    if (platform !== "darwin" && platform !== "linux") return { ok: false };
+    if (platform !== "darwin" && platform !== "linux") return { ok: false, reason: "startup" };
     const resolveInterpreter = deps.resolveInterpreter
       ?? (await importTypeScriptModule(root, "orchestrator/pythonInterpreter")).resolvePython;
     const selected = await resolveInterpreter();
@@ -1236,21 +1277,21 @@ export async function probePythonSandbox(root, deps = {}) {
         if (await fs.access(candidate, fsConstants.X_OK).then(() => true, () => false)
           && (await fs.stat(candidate)).isFile()) { python = candidate; break; }
       }
-      if (!python) return { ok: false };
+      if (!python) return { ok: false, reason: "startup" };
     }
     await fs.access(python, fsConstants.X_OK);
     const { installerSandboxReads } = await importTypeScriptModule(root, "orchestrator/installerSandboxReads");
     const reads = installerSandboxReads(venv);
     // Job M additionally proves the installer actually used its managed base.
     if (deps.requireInstallerReads && (!venv || !(await Promise.all(reads.map(async read =>
-      (await fs.stat(read)).isDirectory()))).some(Boolean))) return { ok: false };
-    folder = await fs.mkdtemp(path.join(deps.tempRoot ?? os.tmpdir(), "council-python-sandbox-"));
+      (await fs.stat(read)).isDirectory()))).some(Boolean))) return { ok: false, reason: "startup" };
+    folder = await fs.mkdtemp(path.join(deps.tempRoot ?? os.tmpdir(), PYTHON_PROBE_PREFIX));
     folder = await fs.realpath(folder);
     const allowed = path.join(folder, "allowed");
     await fs.mkdir(allowed, { mode: 0o700 });
     // Use the actual home, not HOME in the child environment: this proves the
     // production denyRead rule hides a real file outside every read exception.
-    homeFolder = await fs.mkdtemp(path.join(os.homedir(), ".council-python-private-"));
+    homeFolder = await fs.mkdtemp(path.join(os.homedir(), PYTHON_CANARY_PREFIX));
     await fs.chmod(homeFolder, 0o700);
     const denied = path.join(homeFolder, "denied.txt");
     const readonly = path.join(folder, "readonly.txt");
@@ -1269,16 +1310,36 @@ export async function probePythonSandbox(root, deps = {}) {
       ? { command: "/usr/bin/sandbox-exec", args: ["-p", buildPythonSandboxProfile(policy, folder, allowed), python, ...args] }
       : { command: "/usr/bin/bwrap", args: buildPythonSandboxArgv(policy, folder, allowed, python, args) };
     const result = await (deps.run ?? runPythonSandboxCommand)(launch.command, launch.args, {
-      cwd: allowed, env: { PATH: "/usr/bin:/bin", HOME: allowed, TMPDIR: allowed }, timeout: 30_000,
+      cwd: allowed, env: { PATH: "/usr/bin:/bin", HOME: allowed, TMPDIR: allowed }, timeout: 30_000, signal: controller.signal,
     });
-    return { ok: result.ok && result.stdout?.trim() === "CI_PYTHON_SANDBOX_OK"
-      && await fs.readFile(denied, "utf8") === "private fixture"
-      && await fs.readFile(readonly, "utf8") === "private fixture" };
+    if (result.reason) return { ok: false, reason: result.reason };
+    const markers = result.stdout?.trim().split(/\r?\n/) ?? [];
+    if (markers[0] !== "CI_PYTHON_SANDBOX_STARTED") return { ok: false, reason: "startup" };
+    started = true;
+    // An exit/signal without the failure marker is inconclusive. Only this
+    // explicit import/allowed-I/O failure can block the board launcher.
+    if (!result.ok && result.code != null && result.code > 0
+      && markers.includes("CI_PYTHON_SANDBOX_PYTHON_FAILED")) return { ok: false, reason: "python" };
+    if (!result.ok || markers.join("\n") !== "CI_PYTHON_SANDBOX_STARTED\nCI_PYTHON_SANDBOX_OK") {
+      return { ok: false, reason: "boundary" };
+    }
+    const unchanged = await fs.readFile(denied, "utf8") === "private fixture"
+      && await fs.readFile(readonly, "utf8") === "private fixture";
+    return unchanged ? { ok: true } : { ok: false, reason: "boundary" };
   } catch {
-    return { ok: false };
+    return { ok: false, reason: started ? "incomplete" : "startup" };
   } finally {
-    await Promise.all([homeFolder, folder].filter(Boolean)
-      .map(directory => fs.rm(directory, { recursive: true, force: true })));
+    try {
+      const cleanup = await Promise.allSettled([homeFolder, folder].filter(Boolean)
+        .map(directory => fs.rm(directory, { recursive: true, force: true })));
+      if (cleanup.some(result => result.status === "rejected")) throw new Error("Python probe cleanup failed");
+    } finally {
+      process.removeListener("SIGTERM", onTerm);
+      process.removeListener("SIGINT", onInt);
+      // Preserve normal signal termination, but only after the child closes
+      // and both directories are gone. SIGKILL remnants are swept next run.
+      if (terminationSignal) process.kill(process.pid, terminationSignal);
+    }
   }
 }
 
@@ -1286,21 +1347,15 @@ export async function probePythonSandbox(root, deps = {}) {
  * @param {any} readiness
  * @param {string=} platform
  * @param {{root?: string, pythonChecks?: {id: string, status: string}[],
- *   probe?: () => Promise<{ok: boolean}>, accepted?: () => boolean,
+ *   probe?: () => Promise<{ok: boolean, reason?: string}>, accepted?: () => boolean,
  *   loadSwitch?: () => Promise<{linuxLandingAccepted: () => boolean}>}=} deps
  */
 export async function pythonSandboxCheck(readiness, platform = process.platform, deps = {}) {
-  const enabled = readiness?.stage5?.enabled === true;
-  const failure = (summary) => doctorCheck({
-    id: "python-sandbox", title: "Python asset sandbox", status: enabled ? "fail" : "warn", summary,
-    action: "Run board.sh start python, wait for that step, then run board.sh doctor. If it still fails, create a support bundle.",
+  const warning = (summary, action) => doctorCheck({
+    id: "python-sandbox", title: "Python asset sandbox", status: "warn", summary, action,
   });
-  if (deps.pythonChecks?.some(check => ["python", "python-modules"].includes(check.id) && check.status === "fail")) {
-    return failure("The Python sandbox probe cannot run because Python or its image modules are unavailable.");
-  }
   if (platform !== "darwin" && platform !== "linux") {
-    return doctorCheck({ ...failure("Stage 5 Python sandbox execution is supported only on macOS or Ubuntu inside WSL2."),
-      status: macOnlyCapabilityStatus(platform, enabled) });
+    return warning("The Python sandbox probe is not applicable on this platform.", "No Python repair is needed; see stage5-native-sandbox.");
   }
   if (platform === "linux") {
     let accepted;
@@ -1308,18 +1363,37 @@ export async function pythonSandboxCheck(readiness, platform = process.platform,
       accepted = deps.accepted ? deps.accepted()
         : (await (deps.loadSwitch ?? (() => import("../lib/platformAcceptance.mjs")))()).linuxLandingAccepted();
     } catch {
-      return failure("The release switch module lib/platformAcceptance.mjs could not be loaded, so Linux/WSL landing execution counts as not accepted.");
+      return warning("The Python sandbox probe could not read the Linux release switch.", "No Python repair is needed; see stage5-native-sandbox.");
     }
-    if (!accepted) return failure("Linux/WSL landing execution is awaiting acceptance, so Stage 5 would stop before the Python sandbox is reached.");
+    if (!accepted) return warning("Linux/WSL landing execution is awaiting acceptance; the Python sandbox probe was skipped.",
+      "No Python repair is needed; see stage5-native-sandbox.");
   }
+  if (deps.pythonChecks?.some(check => ["python", "python-modules"].includes(check.id) && check.status === "fail")) {
+    return warning("The Python sandbox probe was skipped because Python or its image modules are unavailable.",
+      "See the python and python-modules checks.");
+  }
+  let result;
   try {
-    const result = await (deps.probe ?? (() => probePythonSandbox(deps.root ?? DEFAULT_ROOT, { platform })))();
-    if (result.ok) return doctorCheck({
-      id: "python-sandbox", title: "Python asset sandbox", status: "pass",
-      summary: "Stage 5 Python imported its image modules, read and wrote allowed files, and denied writes outside its temporary folder with networking disabled.",
-    });
-  } catch { /* Report only a fixed summary, never interpreter paths or output. */ }
-  return failure("Python could not complete the sandbox import and file-boundary probe within 30 seconds.");
+    result = await (deps.probe ?? (() => probePythonSandbox(deps.root ?? DEFAULT_ROOT, { platform })))();
+  } catch { /* Report only fixed text, never paths or child output. */ }
+  if (result?.ok) return doctorCheck({
+    id: "python-sandbox", title: "Python asset sandbox", status: "pass",
+    summary: "Stage 5 Python passed filesystem visibility, image imports, TLS context creation, allowed file I/O, and denied home reads and outside writes with networking disabled.",
+  });
+  if (result?.reason === "python" && readiness?.stage5?.enabled === true) return doctorCheck({
+    id: "python-sandbox", title: "Python asset sandbox", status: "fail",
+    summary: "Python started inside the sandbox but its image imports or allowed file I/O failed.",
+    action: "Run board.sh start python, then board.sh wait python, then board.sh doctor. If it still fails, create a support bundle.",
+  });
+  const warnings = {
+    python: ["Python started inside the sandbox but its image imports or allowed file I/O failed; stage 5 is disabled.", "Review this check before enabling stage 5."],
+    timeout: ["The Python sandbox probe timed out after 30 seconds; its result is inconclusive.", "Run doctor again from the board's own terminal, or continue."],
+    cancelled: ["The Python sandbox probe was cancelled; its result is inconclusive.", "Run doctor again when ready, or continue."],
+    boundary: ["Python started, but the sandbox file-boundary assertions did not pass; its result is inconclusive.", "Review stage5-native-sandbox or create a support bundle; no Python repair is indicated."],
+    incomplete: ["The Python sandbox probe did not return a complete result.", "Run doctor again from the board's own terminal, or continue."],
+    startup: ["The Python sandbox could not start; its result is inconclusive.", "Doctor may be running inside another sandbox. Run it from the board's own terminal, or continue."],
+  };
+  return warning(...(warnings[result?.reason] ?? warnings.startup));
 }
 
 /**
