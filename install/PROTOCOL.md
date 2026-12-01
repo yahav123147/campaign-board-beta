@@ -2454,8 +2454,9 @@ After preflight and ZIP preparation, before bootstrap:
    and HTTP/2-only clients and HTTP/2-specific behavior are not covered.
    Count only application sessions after upstream verification. Classify the
    client address: loopback or a runner address is Windows; an address in the
-   observed WSL eth0 subnet is WSL; anything else is unknown. Only WSL sessions
-   satisfy Linux phases and appear in final session evidence. Bounds are
+   observed WSL eth0 subnet is WSL; anything else is unknown. The source is
+   evidence only: sessions from ANY source satisfy Linux phases and appear in
+   final session evidence (see step 2 below for why). Bounds are
    30-second idle timeouts, ten-second upstream handshakes, 50,000 lifetime
    connections, 256 active clients and a 70-minute fixture lifetime.
 4. Select a default-route IPv4 address and allow inbound TCP 443 with the fixed
@@ -2496,12 +2497,14 @@ After `distro`, before `ca`, run a controlled differential check inside WSL:
    (out-of-range values print -1). These values vary by Windows build (the
    first real run on windows-2025 failed a strict read-back), so they never
    decide the job: step 3's probe is the proof. Refresh Windows IPv4 addresses now, after the
-   WSL adapter exists. A session counts as WSL when its source is inside the WSL
-   subnet, including the Windows-side vEthernet gateway. Reason: the third real
-   run counted zero WSL sessions while Ubuntu's own net-probe passed through the
-   interceptor with direct HTTPS blocked; the likely cause is WSL NAT presenting
-   VM connections with the gateway as source (the filter-sources totals confirm or
-   refute it). Loopback and other host addresses count as Windows.
+   WSL adapter exists. A source inside the WSL subnet (including the vEthernet
+   gateway) is classified WSL, loopback and other host addresses Windows. The
+   classification is EVIDENCE ONLY: on windows-2025, WSL NAT presents Ubuntu's
+   connections with a Windows host address (run 46579586712: net-probe's 15
+   sessions all classified windows, wsl=0). Measured phases therefore count
+   sessions from any source. This stays sound because the egress proof shows
+   Ubuntu can reach HTTPS only through the interceptor, and no Windows process
+   contacts these hosts during the measured Linux phases.
    Per-source totals print as `@@ci filter-sources wsl=<n> windows=<n> unknown=<n>`
    at teardown and on any FILTER_BYPASSED.
 3. Retry the same cached upstream IP on TCP 443 three times, each with an

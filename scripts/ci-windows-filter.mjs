@@ -614,7 +614,7 @@ export function createFilterActions({ root, env, emit, actions, dependencies = {
     await Promise.allSettled([...pending]);
     let failed = false;
     try { if (interceptor) emit(sourceEvidence(interceptor.sources())); } catch { failed = true; }
-    try { if (interceptor) for (const line of sessionEvidence(hosts, interceptor.snapshot('wsl'))) emit(line); }
+    try { if (interceptor) for (const line of sessionEvidence(hosts, interceptor.snapshot('all'))) emit(line); }
     catch { failed = true; }
     // Attempt every stage even when a prior removal failed. Keep ownership
     // records for the external always-cleanup unless every stage succeeded.
@@ -710,11 +710,16 @@ export function createFilterActions({ root, env, emit, actions, dependencies = {
     }
     if (action === 'filter-verify') { interceptor.assertHealthy(); return; }
     if (action === 'filter-before-phase') {
-      interceptor.assertHealthy(); baseline = interceptor.snapshot('wsl'); return;
+      // All sources count: WSL NAT presents Ubuntu's connections with a Windows
+      // host address (real run 46579586712: wsl=0 windows=15 for net-probe's 15
+      // hosts). The egress proof already shows Ubuntu can reach HTTPS only through
+      // this interceptor, and no Windows process fetches these hosts during the
+      // measured Linux phases. Per-source totals stay as evidence.
+      interceptor.assertHealthy(); baseline = interceptor.snapshot('all'); return;
     }
     if (action === 'filter-after-phase') {
       interceptor.assertHealthy();
-      const delta = new Map([...interceptor.snapshot('wsl')].map(([host, n]) => [host, n - (baseline.get(host) ?? 0)]));
+      const delta = new Map([...interceptor.snapshot('all')].map(([host, n]) => [host, n - (baseline.get(host) ?? 0)]));
       try { assertDownloadSessions(context.filterStep, delta, hosts); }
       catch {
         emit(sourceEvidence(interceptor.sources()));

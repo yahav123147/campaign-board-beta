@@ -356,7 +356,7 @@ async function actionFixture(options: { cleanupFailure?: string; parentFailure?:
           listen: async () => { events.push('listen'); }, close: async () => { events.push('close'); if (options.cleanupFailure === 'close') throw new Error('close failed'); },
           assertHealthy: () => {},
           setSources: (addresses: string[], subnet: string) => { expect(addresses).toContain('172.20.0.1'); expect(subnet).toBe('172.20.8.5/20'); },
-          snapshot: (source: string) => new Map(source === 'wsl' ? counts : windows),
+          snapshot: (source: string) => new Map(source === 'wsl' ? counts : [...counts].map(([host, n]) => [host, n + (windows.get(host) ?? 0)])),
           sources: () => ({ wsl: [...counts.values()].reduce((sum, n) => sum + n, 0), windows: [...windows.values()].reduce((sum, n) => sum + n, 0), unknown: 0 }),
         };
       },
@@ -388,7 +388,7 @@ describe.skipIf(!openssl)('filter action lifecycle and actual phase orchestratio
     if (slow === 'certificates') expect(f.events).not.toContain('listen');
     if (slow === 'before') expect(f.events).not.toContain('egress');
   });
-  it('subtracts fresh baselines and ignores Windows traffic', async () => {
+  it('subtracts fresh baselines and counts sessions from any source (WSL NAT shows the host address)', async () => {
     const f = await actionFixture();
     await f.actions('filter-setup', f.context);
     expect(f.events).not.toContain('egress');
@@ -396,9 +396,10 @@ describe.skipIf(!openssl)('filter action lifecycle and actual phase orchestratio
     expect(f.events.indexOf('before')).toBeLessThan(f.events.indexOf('egress'));
     expect(f.events.indexOf('egress')).toBeLessThan(f.events.indexOf('after'));
     await f.actions('filter-before-phase', f.context);
-    f.windows.set('nodejs.org', 50);
     await expect(f.actions('filter-after-phase', f.context)).rejects.toThrow('FILTER_BYPASSED');
-    f.counts.set('nodejs.org', 6);
+    await f.actions('filter-before-phase', f.context);
+    // Real WSL NAT: Ubuntu's sessions arrive with a Windows host address.
+    f.windows.set('nodejs.org', 50);
     await f.actions('filter-after-phase', f.context);
     await f.actions('filter-before-phase', f.context);
     await expect(f.actions('filter-after-phase', f.context)).rejects.toThrow('FILTER_BYPASSED');
