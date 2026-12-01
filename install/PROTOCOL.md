@@ -375,13 +375,14 @@ selftest from a board copy and state directory with spaces and Hebrew names.
 
 ### Job M full clean Mac installation
 
-`.github/workflows/mac-install-full.yml` is an additional manual-only Job M.
+The `mac-install` job in `.github/workflows/mac-install.yml` (beside the worker job,
+so one manual dispatch runs both) is the clean-installation part of Job M.
 Its job-level public repository guard prevents paid private-repository runs.
 It runs independently on `macos-15` and `macos-15-intel`, with fail-fast disabled
 and a 45-minute job limit. The driver has a shared 36-minute installation budget,
 per-phase deadlines and bounded native commands, leaving time for driver npm
-dependencies and the unconditional cleanup/summary step. Neither workflow uploads
-raw logs. The original `mac-install.yml` remains the focused worker job.
+dependencies and the unconditional cleanup/summary step. Neither job uploads
+raw logs. The `mac-worker` job stays the focused worker job.
 
 `scripts/ci-mac-install.mjs` refuses outside Darwin, GitHub Actions, a
 `github-hosted` runner, the explicit CI flag and validated repository/commit pins.

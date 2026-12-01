@@ -385,12 +385,19 @@ describe('Private command capture', () => {
 
 describe('Job M workflow contract', () => {
   it('uses manual public-only jobs, both architectures, exact pins and unconditional cleanup', async () => {
-    const text = await fs.readFile('.github/workflows/mac-install-full.yml', 'utf8');
-    const old = await fs.readFile('.github/workflows/mac-install.yml', 'utf8');
-    expect(text).toContain('workflow_dispatch:');
-    expect(text).not.toMatch(/pull_request:|push:|schedule:|upload-artifact/);
+    // One file so workflow_dispatch on a preview ref runs both Job M jobs
+    // (GitHub dispatches only workflows that already exist on the default branch).
+    const whole = await fs.readFile('.github/workflows/mac-install.yml', 'utf8');
+    const start = whole.indexOf('\n  mac-install:\n');
+    expect(start).toBeGreaterThan(0);
+    const text = whole.slice(start), old = whole.slice(0, start);
+    expect(old).toContain('  mac-worker:');
+    expect(old.match(/if: github\.event\.repository\.private == false/g)).toHaveLength(1);
+    expect(whole).not.toMatch(/^on:[\s\S]*?(pull_request|push|schedule):/m);
+    expect(whole).toContain('workflow_dispatch:');
+    expect(whole).not.toMatch(/pull_request:|push:|schedule:|upload-artifact/);
+    expect(old).toContain('contents: read');
     expect(text).toContain('if: github.event.repository.private == false');
-    expect(text).toContain('contents: read');
     expect(text).toContain('persist-credentials: false');
     expect(text).toContain('fail-fast: false');
     expect(text).toContain('runner: [macos-15, macos-15-intel]');
