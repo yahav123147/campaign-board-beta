@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { memoryCheck, diskCheck } from "../../scripts/doctor.mjs";
 
 // Native completion commands and concurrent suite workers can exceed 5 seconds.
 vi.setConfig({ testTimeout: 60000, hookTimeout: 60000 });
@@ -76,7 +77,11 @@ if (args[0]?.endsWith('/scripts/configure-client.mjs')) {
 }
 if (args[0]?.endsWith('/scripts/doctor.mjs')) {
  fs.writeFileSync(base + '/doctor-call.json', JSON.stringify({args, env:process.env}));
- if (fs.existsSync(base + '/doctor-json')) { console.log(fs.readFileSync(base + '/doctor-json', 'utf8')); process.exit(1); }
+ if (fs.existsSync(base + '/doctor-json')) {
+   const report = fs.readFileSync(base + '/doctor-json', 'utf8'); console.log(report);
+   let ok = false; try { ok = JSON.parse(report).ok === true; } catch {}
+   process.exit(ok ? 0 : 1);
+ }
  console.log(JSON.stringify({schema:1,ok:true,checks:[{id:'node',status:'pass'}]})); process.exit(0);
 }
 if (args[1] === 'configure-present' && !fs.existsSync(base + '/real-configure')) process.exit(0);
@@ -361,6 +366,54 @@ const link=fs.link; fs.link=async(...args)=>{await link(...args); process.kill(p
     expect(read(path.join(root, ".env.local"))).toBe(original);
     expect(fs.existsSync(path.join(state, "answers.json"))).toBe(true);
   });
+  it.each([
+    ["1", "github-hosted", true], ["1", "self-hosted", false],
+    ["", "github-hosted", false], ["1", "", false],
+  ])("forwards CI resource flags only for an opted-in hosted Mac: %s %s", async (flag, runner, allowed) => {
+    env.CAMPAIGN_BOARD_CI_RUNNER = String(flag);
+    env.RUNNER_ENVIRONMENT = String(runner);
+    result(command("doctor"), "DOCTOR_OK");
+    const received = JSON.parse(read(path.join(base, "doctor-call.json"))).env;
+    expect(received.CAMPAIGN_BOARD_CI_RUNNER).toBe(allowed ? "1" : undefined);
+    expect(received.RUNNER_ENVIRONMENT).toBe(allowed ? "github-hosted" : undefined);
+    expect(received.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(received.CAMPAIGN_BOARD_TEST).toBeUndefined();
+    expect(received.NODE_OPTIONS).toBeUndefined();
+    expect((await memoryCheck({ root: repo, env: received, totalmem: () => 7 * 2 ** 30 })).status).toBe(allowed ? "warn" : "fail");
+    expect((await diskCheck({ root: repo, platform: "darwin", env: received,
+      statfs: async () => ({ bavail: 14 * 2 ** 30, bsize: 1 }) })).status).toBe(allowed ? "warn" : "fail");
+  });
+
+  it.each(['exit 1', "printf 'invalid name\\n'", "printf '\\n'", "printf 'valid-name\\n'; exit 1"])("keeps finish helpers working without USER/LOGNAME when account lookup is %s", lookup => {
+    // Replace only id -un in the copied fixture, not the host account lookup.
+    const script = path.join(root, 'install/mac/finish.sh');
+    const id = fake('account-id', lookup);
+    expect(read(script)).toContain('/usr/bin/id -un');
+    write(script, read(script).replace('/usr/bin/id -un', `${quote(id)} -un`));
+    env.USER = 'caller-account'; env.LOGNAME = 'caller-account';
+    result(configure(), 'CONFIGURE_OK');
+    result(command('doctor'), 'DOCTOR_OK');
+    result(command('launcher'), 'LAUNCHER_OK');
+    result(command('first-start'), 'FIRST_START_OK');
+    for (const name of ['configure', 'doctor']) {
+      const received = JSON.parse(read(path.join(base, `${name}-call.json`))).env;
+      expect(received.USER).toBeUndefined();
+      expect(received.LOGNAME).toBeUndefined();
+    }
+  });
+  // Claude Code on macOS finds its login in the Keychain by the USER account
+  // name; without USER, `claude auth status` reports loggedIn false even for a
+  // logged-in buyer (Job M part 2 on macos-15-intel, beta 46599883479).
+  it.each([["unset"], ["foreign"]])("gives doctor the real account USER and LOGNAME when the caller's is %s", (mode) => {
+    if (mode === "unset") { delete env.USER; delete env.LOGNAME; }
+    else { env.USER = "someone-else"; env.LOGNAME = "someone-else"; }
+    result(command("doctor"), "DOCTOR_OK");
+    const received = JSON.parse(read(path.join(base, "doctor-call.json"))).env;
+    const account = os.userInfo().username;
+    expect(received.USER).toBe(account);
+    expect(received.LOGNAME).toBe(account);
+  });
+
   it("maps temporary-file creation failure to the sole doctor failure line", () => {
     fake("doctor_mktemp", 'echo "private mktemp diagnostic" >&2; exit 1');
     const r = command("doctor"); result(r, "DOCTOR_FAIL", 20);
@@ -436,6 +489,22 @@ const link=fs.link; fs.link=async(...args)=>{await link(...args); process.kill(p
     write(path.join(base, "doctor-json"), "not JSON buyer@example.com");
     const r = command("doctor"); result(r, "DOCTOR_FAIL", 20);
     expect(r.stdout).toBe("@@board step=doctor status=fail code=DOCTOR_FAIL\n");
+  });
+  it("explains Python sandbox failure using only the Hebrew catalog line", () => {
+    write(path.join(base, "doctor-json"), JSON.stringify({ schema: 1, ok: false,
+      checks: [{ id: "python-sandbox", status: "fail", summary: "private-canary", action: "UNTRUSTED" }] }));
+    const r = command("doctor"); result(r, "DOCTOR_FAIL", 20);
+    const catalog = JSON.parse(read(path.join(root, "install/messages-he.json")));
+    expect(r.stdout).toContain(catalog["doctor.fail.python_sandbox"]);
+    expect(r.stdout).not.toMatch(/python-sandbox|private-canary|UNTRUSTED/);
+  });
+  it("does not print a Python repair catalog line for an inconclusive warning", () => {
+    write(path.join(base, "doctor-json"), JSON.stringify({ schema: 1, ok: true,
+      checks: [{ id: "python-sandbox", status: "warn", summary: "Sandbox could not start", action: "Use the board terminal" }] }));
+    const r = command("doctor"); result(r, "DOCTOR_OK");
+    const catalog = JSON.parse(read(path.join(root, "install/messages-he.json")));
+    expect(r.stdout).not.toContain(catalog["doctor.fail.python_sandbox"]);
+    expect(r.stdout).not.toMatch(/python-sandbox|Sandbox could not start|Use the board terminal/);
   });
   it("bounds a hung doctor and removes its temporary output", () => {
     const script = path.join(root, "install/mac/finish.sh");

@@ -405,6 +405,7 @@ function Invoke-PhaseNetProbe {
         $linuxHome = $resolved.Home.TrimEnd('/')
         if (!$linuxHome) { return (New-PhaseResult 'fail' 'HOME_INVALID') }
         $mkdir = Invoke-Wsl -User $account.Name -Home $resolved.Home -Arguments @('/usr/bin/mktemp', '-d', "$linuxHome/.campaign-board-stage-XXXXXXXX") -TimeoutMs (Get-PhaseTimeout 120000)
+        if ($mkdir.Code -ceq 'NATIVE_UNAVAILABLE') { throw 'NATIVE_UNAVAILABLE' }
         $pattern = '\A' + [regex]::Escape("$linuxHome/.campaign-board-stage-") + '[A-Za-z0-9]{8}\r?\n?\z'
         if ($mkdir.TimedOut -or $mkdir.Code -or $mkdir.StdoutTruncated -or $mkdir.ExitCode -ne 0 -or $mkdir.Stdout -cnotmatch $pattern) { return (New-PhaseResult 'fail' 'CLONE_STAGE_FAILED') }
         $stage = $mkdir.Stdout.TrimEnd([char[]]"`r`n")
@@ -413,6 +414,7 @@ function Invoke-PhaseNetProbe {
             if (!(Copy-WslUserBytes -User $account.Name -LinuxHome $resolved.Home -Target "$stage/$file" -Bytes $release.Files[$relative].Bytes -TimeoutMs 120000)) { return (New-PhaseResult 'fail' 'CLONE_STAGE_FAILED') }
         }
         $native = Invoke-Wsl -User $account.Name -Home $resolved.Home -Arguments @('/usr/bin/bash', '--norc', "$stage/net-probe.sh") -TimeoutMs (Get-PhaseTimeout (30000 + 20000 * $hostsList.Count))
+        if ($native.Code -ceq 'NATIVE_UNAVAILABLE') { throw 'NATIVE_UNAVAILABLE' }
         if ($native.TimedOut) { return (New-PhaseResult 'fail' 'STEP_TIMEOUT') }
         if ($native.Code -or $native.StdoutTruncated) { return (New-PhaseResult 'fail' 'PROTOCOL_ERROR') }
         $line = $native.Stdout -replace '\r?\n\z', ''

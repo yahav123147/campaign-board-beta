@@ -789,6 +789,7 @@ function Resolve-WslHome {
     $failure = [pscustomobject]@{ Success = $false; Code = 'HOME_INVALID'; Home = $null }
     try {
         $result = Invoke-Wsl -User root -Arguments @('/usr/bin/getent', 'passwd', $User) -TimeoutMs $TimeoutMs
+        if ($result.Code -ceq 'NATIVE_UNAVAILABLE') { throw 'NATIVE_UNAVAILABLE' }
         if ($result.TimedOut -or $result.Code -or $result.StdoutTruncated -or $result.ExitCode -ne 0) { return $failure }
         # One passwd record only; do not trim whitespace from the home field.
         $record = $result.Stdout -replace '\r?\n\z', ''
@@ -796,7 +797,7 @@ function Resolve-WslHome {
         $fields = $record.Split(':')
         if ($fields.Count -ne 7 -or $fields[0] -cne $User -or !(Test-WslHome $fields[5])) { return $failure }
         return [pscustomobject]@{ Success = $true; Code = $null; Home = $fields[5] }
-    } catch { if ($_.Exception.Message -ceq 'ADDTYPE_TEMP') { throw }; return $failure }
+    } catch { if ($_.Exception.Message -cin @('ADDTYPE_TEMP', 'NATIVE_UNAVAILABLE')) { throw }; return $failure }
 }
 
 function Send-WslInput {

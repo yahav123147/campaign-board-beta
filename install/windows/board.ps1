@@ -98,6 +98,7 @@ try {
 
     if ($phase -eq 'enable-wsl' -or $phase -eq 'distro') {
         $wsl = Invoke-NativeWslCommand -Arguments @('--status')
+        if ((Get-EntryOptionalField $wsl 'Code') -ceq 'NATIVE_UNAVAILABLE') { Complete-Board 'fail' 'NATIVE_UNAVAILABLE' 20 }
         $usable = !$wsl.TimedOut -and $wsl.ExitCode -eq 0
         $distributions = @()
         if ($usable) { $distributions = @(Get-EntryDistributions | Where-Object { $_.DistributionName -ceq 'Ubuntu-24.04' }) }
@@ -108,11 +109,13 @@ try {
             if ($distributions[0].State -ne 1) { Complete-Board 'need-user' 'DISTRO_NOT_READY' 10 }
             if ($distributions[0].Version -ne 2) { Complete-Board 'need-user' 'DISTRO_REPAIR' 10 '' 'distro-version' }
             $version = Invoke-Wsl -User root -Arguments @('/usr/bin/cat', '/etc/os-release') -TimeoutMs 120000
+            if ((Get-EntryOptionalField $version 'Code') -ceq 'NATIVE_UNAVAILABLE') { Complete-Board 'fail' 'NATIVE_UNAVAILABLE' 20 }
             if ($version.TimedOut) { Complete-Board 'need-user' 'DISTRO_FIRST_RUN' 10 }
             if ($version.ExitCode -ne 0 -or $version.Stdout -cnotmatch '(?m)^VERSION_ID=(?:"24\.04"|24\.04)\r?$') { Complete-Board 'fail' 'DISTRO_VERSION' 20 }
             $probeTimeout = 120000
             if ($env:CAMPAIGN_BOARD_TEST -eq '1' -and $env:CAMPAIGN_BOARD_PROBE_TIMEOUT_MS -match '\A[1-9][0-9]{0,5}\z') { $probeTimeout = [int]$env:CAMPAIGN_BOARD_PROBE_TIMEOUT_MS }
             $probe = Invoke-Wsl -User root -Arguments @('/bin/true') -TimeoutMs $probeTimeout
+            if ((Get-EntryOptionalField $probe 'Code') -ceq 'NATIVE_UNAVAILABLE') { Complete-Board 'fail' 'NATIVE_UNAVAILABLE' 20 }
             if ($probe.TimedOut) { Complete-Board 'need-user' 'DISTRO_FIRST_RUN' 10 }
             if ($probe.ExitCode -ne 0) { Complete-Board 'fail' 'DISTRO_FAILED' 20 }
             Complete-Board 'ok' 'DISTRO_OK' 0
@@ -230,6 +233,7 @@ $release = Join-Path (Join-Path $state 'releases') $current.commit
                 }
                 'failed' {
                     if ((Get-EntryOptionalField $record 'code') -ceq 'ADDTYPE_TEMP') { Complete-Board 'fail' 'ADDTYPE_TEMP' 20 $attempt }
+                    if ((Get-EntryOptionalField $record 'code') -ceq 'NATIVE_UNAVAILABLE') { Complete-Board 'fail' 'NATIVE_UNAVAILABLE' 20 $attempt }
                     if (Test-EntryRestart $record) { Complete-Board 'need-user' 'RESTART_REQUIRED' 10 $attempt }
                     Complete-Board 'fail' 'WSL_INSTALL_FAILED' 20 $attempt
                 }
@@ -250,6 +254,8 @@ $release = Join-Path (Join-Path $state 'releases') $current.commit
     Complete-Board 'running' 'WSL_INSTALLING' 30 $attempt
 } catch {
     if ($_.Exception.Message -ceq 'ADDTYPE_TEMP') { Complete-Board 'fail' 'ADDTYPE_TEMP' 20 }
+    # Invoke-Native returns this as .Code today; the thrown form is defensive for a future rethrow.
+    if ($_.Exception.Message -ceq 'NATIVE_UNAVAILABLE') { Complete-Board 'fail' 'NATIVE_UNAVAILABLE' 20 }
     if ($_.Exception.Message -eq 'ATTEMPT_MISMATCH') { Complete-Board 'fail' 'ATTEMPT_MISMATCH' 20 }
     Complete-Board 'fail' 'ENTRY_STATE' 20
 }

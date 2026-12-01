@@ -14,7 +14,7 @@ function Get-WorkerPhaseTimeout {
     # Provision advances through the same candidates across conflict retries;
     # it can also try one saved name outside that list (eleven user actions).
     # Other bodies: selection, owner install/readback/check, home, then work.
-    # net-probe has 13 Windows/both hosts; its cleanup reserve is always usable.
+    # net-probe has 15 Windows/both hosts; its cleanup reserve is always usable.
     $bounds = @{
         'distro-install' = @(1200000); 'distro-version' = @(1200000); selftest = @(999000)
         ca = @(15000, 600000, 300000)
@@ -522,7 +522,7 @@ function Start-BoardWorker {
         if (!$owner) { $owner = @{ pid = $PID; created = 'UNKNOWN' } }
         $owner.attempt = $attempt
         Write-WorkerOwner $lock $owner
-        try { $created = Start-WorkerProcess (Get-WorkerEncodedCommand $Phase $attempt) } catch { if ($_.Exception.Message -ceq 'ADDTYPE_TEMP') { throw }; $created = $null }
+        try { $created = Start-WorkerProcess (Get-WorkerEncodedCommand $Phase $attempt) } catch { if ($_.Exception.Message -cin @('ADDTYPE_TEMP', 'NATIVE_UNAVAILABLE')) { throw }; $created = $null }
         $owner = @{ attempt = $attempt; pid = $null; created = $null }
         if ($created) { $owner.pid = $created.pid; $owner.created = Get-EntryOptionalField $created 'created' }
         Write-WorkerOwner $lock $owner
@@ -559,7 +559,7 @@ function Start-BoardWorker {
         if (!$owner) { $owner = @{ pid = $PID; created = 'UNKNOWN' } }
         $owner.attempt = $replacement
         Write-WorkerOwner $lock $owner
-        try { $taskCreated = Start-WorkerTask $Phase $replacement $taskName } catch { if ($_.Exception.Message -ceq 'ADDTYPE_TEMP') { throw }; $taskCreated = $null }
+        try { $taskCreated = Start-WorkerTask $Phase $replacement $taskName } catch { if ($_.Exception.Message -cin @('ADDTYPE_TEMP', 'NATIVE_UNAVAILABLE')) { throw }; $taskCreated = $null }
         # The task can be queued without a PID. The launcher reserves ownership
         # until its bounded marker wait finishes, preventing a competing start.
         if ($taskCreated) { $taskCreated.attempt = $replacement; Write-WorkerOwner $lock $taskCreated }

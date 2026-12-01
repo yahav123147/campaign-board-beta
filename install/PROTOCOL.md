@@ -140,6 +140,11 @@ field 22 of `/proc/<pid>/stat`, parsed after the last `)`. Mac uses trimmed
 time zone. Existence is checked using the numeric EPERM errno, never parsed
 error text; a zombie is dead. An existing process with unreadable identity
 is conservatively alive for this informational helper only.
+Server liveness re-checks an alive process with an unreadable start time for
+two to three seconds (a `SECONDS` deadline of 3), with at most 20 sleeps of 0.1
+seconds as a backstop, and checks liveness once more at the limit (a probe in
+flight at the deadline may finish after it). A gone or zombie process, or a different start time, is not live. A process still alive
+with an unreadable identity after the bound returns `PROTOCOL_ERROR`.
 `CAMPAIGN_BOARD_PROC_ROOT` supplies a fake Linux proc tree only when
 `CAMPAIGN_BOARD_TEST=1`; production MUST ignore it.
 
@@ -362,9 +367,10 @@ files and the mode-600 `env` file. The worker sources that file before the step;
 the default is `export PATH=/usr/bin:/bin:/usr/sbin:/sbin`. After sourcing, the
 worker verifies that `cb_home` still equals its expected root; a change is logged
 and exits 20 before any attempt runs. The plist uses `ProcessType=Interactive`.
-The plist passes only
-the explicit state override and selftest duration, plus test mode and fake
-launchctl when test mode is enabled. It never copies the caller's environment.
+The plist passes only the explicit state override and selftest duration, plus
+`CAMPAIGN_BOARD_CI_RUNNER=1` and `RUNNER_ENVIRONMENT=github-hosted` for that attempt
+when both caller values match on Darwin. It never copies the caller's environment
+or forwards test controls or API credentials.
 `CAMPAIGN_BOARD_LAUNCHCTL` accepts an absolute executable path only under
 `CAMPAIGN_BOARD_TEST=1`. There are no launcher signal or group-probe hooks.
 Production always uses system launchctl. Fake tests wait for supervised finite
@@ -372,6 +378,151 @@ jobs to exit and signal only test-owned child handles. Real tests clean up by
 unique job label and require the explicit `CAMPAIGN_BOARD_REAL_LAUNCHD=1`
 opt-in in Job M on the public beta repo. Job M also starts and waits for a real
 selftest from a board copy and state directory with spaces and Hebrew names.
+
+### Job M full clean Mac installation
+
+The `mac-install` job in `.github/workflows/mac-install.yml` (beside the worker job,
+so one manual dispatch runs both) is the clean-installation part of Job M.
+Its job-level public repository guard prevents paid private-repository runs.
+It runs independently on `macos-15` and `macos-15-intel`, with fail-fast disabled
+and a 45-minute job limit. The driver has a shared 36-minute installation budget,
+per-phase deadlines and bounded native commands, leaving time for driver npm
+dependencies and the unconditional cleanup/summary step. Neither job uploads
+raw logs. The `mac-worker` job stays the focused worker job.
+
+`scripts/ci-mac-install.mjs` refuses outside Darwin, GitHub Actions, a
+`github-hosted` runner, the explicit CI flag and validated repository/commit pins.
+Its pure `runMacInstallation` takes injected runners, actions, clocks, recording
+and diagnostics. The CLI resolves the real account home with id/dscl and refuses
+preexisting board state, checkout, venv, credentials or board launchd jobs.
+It uses the guide's exact secure-transport curl flags, its single bootstrap hash,
+a fresh mktemp directory, and shasum verification before executing bootstrap.
+All buyer commands use separate absolute executable/argument vectors. The
+workflow checkout supplies only the driver and tests; deps installs inside the
+new account-home checkout, using the product's ordinary workers and downloads.
+
+The ordered expectations are maintained in the driver's `EXPECTED` table:
+
+| Command or phase | Required terminal result/evidence |
+| --- | --- |
+| bootstrap prepare, save-instructions | `ok/PREPARE_OK`, `ok/INSTRUCTIONS_SAVED` |
+| bootstrap check | Both check and bootstrap-check agree on `ok/CHECK_OK` or `ok/CHECK_NOTES` |
+| bootstrap clt, clone | `skip/CLT_PRESENT`, `ok/CLONE_OK` |
+| platform | `ok/PLATFORM_OK`, with prior no-filter consent supplied by this runner experiment |
+| node, python | `ok/NODE_OK` or `skip/NODE_PRESENT`; `ok/PYTHON_OK` or `skip/PYTHON_PRESENT` |
+| claude-find, claude-install, claude-find | Missing CLI, actual `ok/CLAUDE_INSTALLED`, then `ok/CLAUDE_FOUND` |
+| claude-status | `need-user/CLAUDE_LOGIN`; never invoke claude-login |
+| deps, browser | `ok/DEPS_OK` or `skip/DEPS_PRESENT`; `ok/BROWSER_OK` or `skip/BROWSER_PRESENT` |
+| answers-ready, configure | `ok/ANSWERS_NONE`, private answers.json containing only name/fact with ASCII and Hebrew, then `ok/CONFIGURE_OK` or `ok/CONFIGURE_PRESENT` |
+| doctor before stand-in | `fail/DOCTOR_FAIL`; an additional product-environment JSON report has exactly one failed id, claude-oauth |
+| CI python-sandbox probe | Installed venv imports Pillow/numpy/scipy/certifi, allowed read/write succeeds, outside read/write is denied |
+| launcher | `ok/LAUNCHER_OK` or `ok/LAUNCHER_HOME` |
+| stand-in and doctor | Installed CLI parses loggedIn=true and subscriptionType=max; `ok/DOCTOR_OK`; OAuth and Max pass |
+| first-start | `ok/FIRST_START_OK` or `need-user/FIRST_START_MANUAL`; two HTTP 200 board markers on the port in server.json |
+| preview fixture | Build and start the existing Windows CI fixture inside the installed checkout, then two HTTP 200 preview markers |
+| real worker evidence | Both existing opt-in real-launchd kill tests pass, not skipped |
+| stop, uninstall preview, uninstall --yes | `ok/STOP_OK`, `need-user/UNINSTALL_CONFIRM`, `ok/UNINSTALL_OK` |
+
+Each worker start accepts only `start/WORKER_STARTED` or
+`running/WORKER_RUNNING`; wait repeats `running/WORKER_RUNNING` within its
+phase budget, checks attempt continuity, and accepts only that phase's terminal
+results. Unexpected machine lines, exit/status disagreements, truncation and
+timeouts fail the named step. The two real-launchd tests already prove caller
+process-group termination survival and worker-main SIGKILL recovery, including
+the old child's disappearance and empty old group before a replacement attempt.
+The driver runs and inspects their JSON results with
+`CAMPAIGN_BOARD_REAL_LAUNCHD=1`; no product fault hooks are used in installation.
+
+The product doctor includes `python-sandbox`, using stage 5.2's interpreter
+resolver and shared `buildAssetFilesystemPolicy` (including
+`installerSandboxReads`). The probe has its own `buildPythonSandboxProfile`
+Seatbelt profile and `buildPythonSandboxArgv` bubblewrap argv; it does not reuse
+the landing-page process launcher. On macOS it preserves both lexical and real
+read paths, including uv minor-version aliases, with literal ancestor metadata.
+It uses `(allow default)` for non-file operations, so a pass proves filesystem
+visibility and imports, not Claude Code's sysctl or mach-service allowlists.
+It imports Pillow, numpy, scipy (including ndimage), ssl and certifi with `-I -B`,
+creates an SSL context using certifi's CA bundle, and proves allowed file I/O.
+Networking is disabled. A private `.council-python-private-*` folder in the
+actual account home holds a canary: both reading and writing it must raise
+PermissionError on macOS. A visible, read-only fixture must also reject writes.
+
+Before Python, the probe runs `/usr/bin/true` on macOS or `/bin/true` on Linux
+under the exact same sandbox profile/argv prefix, working directory and
+environment. A failed control means the sandbox could not start: `startup` is
+an inconclusive warning. After a successful control, a nonzero Python exit
+without the start marker is positive evidence that stage 5.2's rules hide the
+interpreter or its base installation (M16), reported as `interpreter`.
+
+The Python child prints a start marker before imports and a separate failure
+marker only for image imports, TLS context creation or allowed file I/O,
+including reading the expected-readable fixture. That marker with a nonzero
+child exit, or the M16 evidence above, makes this check fail only when stage 5
+is enabled. Deliberately denied operations remain boundary assertions.
+ENOSPC/EDQUOT on the allowed write report `storage`, an inconclusive warning.
+Startup rejection, timeout, cancellation, unexpected signal exits (`crashed`),
+unsupported platforms, release-switch issues and boundary assertions are also
+inconclusive warnings, so this check cannot block launch in those cases.
+No unsandboxed fallback or synthetic pass is used. Job M calls the same probe
+and additionally requires an installed venv and installer-owned read grants.
+
+The child stays in the doctor's process group. The 30-second deadline and
+catchable signals kill and await it before removing both fixture folders. At probe startup,
+owned direct directories matching the exact probe/canary naming patterns and
+older than ten minutes are removed from the expected temp/home parents;
+symlinks are never followed. This recovers remnants after uncatchable SIGKILL.
+Cleanup failures are recorded separately as `cleanupFailed` and in the doctor
+summary; they never override the evidence-based pass, warn or fail status.
+Native tests that write into the real home require the explicit opt-in
+`CAMPAIGN_BOARD_NATIVE_HOME_TESTS=1`.
+
+An image-preinstalled Claude is recorded with `@@ci claude-preinstalled=1` and
+temporarily quarantined so the installation path is exercised, then restored
+during cleanup. The stand-in is the same fixed, nonsecret JSON as Windows Job A.
+The Mac adapter tries the default Keychain generic-password service
+`Claude Code-credentials`, account resolved by id -un, without replacing an
+existing item. Only the installed CLI and system security tool are trusted to
+read the new entry. If that storage is unavailable or unrecognized, it removes
+the entry and tries the documented private `~/.claude/.credentials.json`
+fallback. No custom CLAUDE_CONFIG_DIR or OAuth environment override is inherited.
+The installed CLI's auth status is parsed in-process; only the boolean outcome
+is emitted. Both doctors must independently recognize the stand-in too. See
+[Claude credential management](https://code.claude.com/docs/en/authentication#credential-management)
+for the platform storage contract. Changes in CLI storage fail this experiment
+instead of manufacturing a passing auth response.
+
+FIRST_START_OK gets a bounded Terminal probe. If it cannot serve the board, or
+FIRST_START_MANUAL is returned, the driver starts the exact stored launcher
+without Terminal and reports `first-start-mode=background`; successful Terminal
+delivery reports `first-start-mode=terminal`. It does not substitute a direct
+Next invocation. This proves launch readiness, not a real buyer's interactive
+Terminal handoff, Claude login, subscription authorization, paid inference or
+filtered Mac network. The runner's resource rule only softens the documented
+memory/disk checks; sandbox failure is never softened.
+The Mac finish initializer preserves the two resource-rule flags through its
+clean environment only when both identify an opted-in GitHub-hosted Darwin
+runner. Previously env -i dropped them, so the standard 7 GB Apple silicon
+runner would fail the doctor's normal memory minimum even after passing the
+bootstrap CI gate. These resource-rule flags are omitted for ordinary Mac
+callers and Linux. Every finish caller, including Linux/WSL through
+`install/linux/run.sh`, also receives `USER` and `LOGNAME` from a successful,
+validated `id -un` lookup; if it fails or the name is invalid, both are omitted.
+Terminal may not inherit the runner flags, which is another reason
+the CI experiment has an explicit background-launcher fallback.
+
+Raw command stdout/stderr remain private under `RUNNER_TEMP/job-m`, never
+uploaded. The job emits validated `@@board` lines, fixed `@@ci` evidence,
+redacted diagnostic tails and the final phase table. Auth output is ineligible
+for diagnostic tails. A private ownership journal makes cleanup work in the
+workflow's separate `--cleanup` process after failure or cancellation. Cleanup
+always attempts credential removal independently of stop/job cleanup failures.
+The successful path removes the stand-in before asserting `left-state`,
+`left-launcher`, `left-jobs`, `left-plists`, `left-venv`, `left-tools` and
+`left-credential` are 0. `left-board` and `left-business` must be 1, with the
+configured profile unchanged. The board checkout and business data remain by
+design; cleanup never recursively deletes them. The job cannot run if the
+runner itself never starts, and hosted-runner execution remains necessary to
+validate downloads, code signing, Keychain access and timing on both chips.
 
 ## Mac tool installation steps
 
@@ -462,7 +613,10 @@ result line and exit 0, 10 or 20. Unknown command and step names are refused.
 
 `platform` reads the shared version, chip, memory (including tolerance) and
 home-volume disk rules. It refuses root. Low recommended memory prints a
-catalog warning; memory below the minimum fails. Every Mac endpoint is checked
+catalog warning; memory below the minimum fails. On Darwin with both
+`CAMPAIGN_BOARD_CI_RUNNER=1` and `RUNNER_ENVIRONMENT=github-hosted`, the `platform`
+step prints the existing low-resource messages and continues only for memory and
+disk checks listed in `rules.json` `ciRunner.softens`. Every Mac endpoint is checked
 with Apple curl system trust and compared with Mozilla fingerprints and issuer
 key identifiers using the check script's chain method. A host that fails system
 trust names the affected site using the catalog, without printing network output.
@@ -561,10 +715,39 @@ Foreground platform rejection uses `PLATFORM_UNSUPPORTED`; root execution uses
 `board.sh doctor` is foreground and bounded to 90 seconds. It chooses a free
 loopback app port in 4310 through 4319, reads the preview port from `.env.local`
 as data, and runs the pinned Node doctor with `--json` in a clean environment.
+That environment includes `USER` and `LOGNAME` from `/usr/bin/id -un`, never
+from the caller, because Claude Code uses `USER` to find its macOS Keychain
+login. If lookup fails or the name does not match
+`^[A-Za-z0-9_][A-Za-z0-9_.-]*$`, both variables are omitted without failing.
 Only `DOCTOR_OK`, `DOCTOR_FAIL` and `doctor.fail` catalog notes with validated
 check ids reach the caller. Doctor summaries, actions and filesystem diagnostics
 are discarded. Creation and cleanup failures return `DOCTOR_FAIL`; an exit
 trap removes the temporary report on normal, failed and catchable signal exits.
+
+`python-sandbox` is reported exactly once alongside `python` and
+`python-modules`. A successful probe passes even with stage 5 disabled. An
+explicit import, TLS or allowed-I/O failure inside the started interpreter,
+or an interpreter/base hidden by the policy after a successful sandbox control,
+is `fail` only with stage 5 enabled; all other unsuccessful outcomes are `warn`.
+Missing Python or modules skip the probe and refer to their existing checks.
+Unsupported platforms and closed/unreadable Linux release switches warn with
+no Python repair; `stage5-native-sandbox` retains its own capability policy.
+Linux/WSL uses the probe-specific bubblewrap argv with the shared filesystem
+policy, read-only venv and installer grants, one writable temporary directory,
+and networking disabled. Fresh `/dev` and `/proc` mounts follow all binds;
+`/proc` is remounted read-only and exposes only the new PID namespace, preventing
+host process roots from exposing home. Hidden files may be absent on Linux;
+writes to the visible read-only fixture must still be denied.
+
+Reports contain fixed summaries and actions, never paths or child output.
+Warnings appear in direct doctor text/JSON (and the Linux doctor JSON log).
+`finish.mjs doctor-result` returns only validated failing ids, so `finish.sh`
+prints no warning catalog line. Only the evidence-based blocking failure maps
+to `doctor.fail.python_sandbox` and recommends `board.sh start python`,
+`board.sh wait python`, then `board.sh doctor`; continued failure goes to
+`board.sh support-bundle --reveal`. For sandbox startup rejection, doctor may
+itself be inside another sandbox: run it from the board's own terminal, or
+continue. No Python reinstall is indicated for inconclusive warnings.
 
 `board.sh launcher` generates the one catalog-named `.command` file on the
 account Desktop, or in the account home if that write fails (`LAUNCHER_HOME`
@@ -909,8 +1092,9 @@ This foreground elevation contract extends the generic worker record shape:
 `output` (at most 4096 UTF-8 bytes, never printed). `exitCode` is the captured
 native installation exit code on completion, null on timeout or request, and
 10 for cancellation. Results also include `code`; an elevated compiler-folder
-failure records `ADDTYPE_TEMP` with exitCode 20, and the foreground preserves
-that failure even when a reboot is pending. Legacy results may omit `code`.
+failure records `ADDTYPE_TEMP`, and a native-helper failure records
+`NATIVE_UNAVAILABLE`, both with exitCode 20. The foreground preserves either
+failure even when a reboot is pending. Legacy results may omit `code`.
 `enable-wsl.current` holds the current attempt.
 `enable-wsl.request.json` separately retains `attempt`, integer UTC seconds
 `startedAtUnix`, `encodedCommand`, and optional fields `elevatedPid` and
@@ -941,12 +1125,16 @@ Elevation outcomes:
 | `need-user/ADMIN_REQUIRED` | 10 | Sign in with an administrator account |
 | `need-user/UAC_CANCELLED` | 10 | Win32 error 1223; record cancelled |
 | `need-user/UAC_PENDING` | 10 | At least 15 minutes without completion and no elevated PID ever recorded |
-| `need-user/RESTART_REQUIRED` | 10 | Current result is ok or failed (except ADDTYPE_TEMP), and CBS RebootPending exists or a feature is EnablePending |
+| `need-user/RESTART_REQUIRED` | 10 | Current result is ok or failed (except ADDTYPE_TEMP or NATIVE_UNAVAILABLE), and CBS RebootPending exists or a feature is EnablePending |
 | `fail/WSL_INSTALL_LOST` | 20 | A recorded elevated process is gone without a final result, including before 15 minutes |
 | `fail/WSL_INSTALL_FAILED` | 20 | Native installation or elevation failed |
 | `fail/ADDTYPE_TEMP` | 20 | No safe compiler temporary folder is available; contact support |
+| `fail/NATIVE_UNAVAILABLE` | 20 | Native helper unavailable; contact support; never retried silently |
 | `fail/ATTEMPT_MISMATCH` | 20 | Request, current attempt or result disagree |
 | `ok/WSL_ENABLED` | 0 | Recorded installation completed; re-check distro |
+
+`enable-wsl` returns `fail/NATIVE_UNAVAILABLE` (20) from the `--status` check
+without writing a request or opening UAC.
 
 These foreground enable/wait calls are an explicit exception to the generic
 start/wait-only exit-30 rule. `wait-enable-wsl` polls every five seconds for up to
@@ -972,8 +1160,9 @@ for `distro`. Results are `need-user/WSL_MISSING` (10),
 `need-user/DISTRO_NOT_READY` (10) for a registered distro with Lxss State other
 than 1, `need-user/DISTRO_REPAIR phase=distro-version` (10)
 for WSL version other than 2, `fail/DISTRO_VERSION` (20), `need-user/DISTRO_FIRST_RUN` (10) on a
-bounded first-run timeout, `fail/DISTRO_FAILED` (20) for a failed probe, or
-`ok/DISTRO_OK` (0). On DISTRO_REPAIR, call `start` with the named phase,
+bounded first-run timeout, `fail/DISTRO_FAILED` (20) for a failed probe,
+`ok/DISTRO_OK` (0), or `fail/NATIVE_UNAVAILABLE` (20) when the native helper
+is unavailable for any of the three native calls. On DISTRO_REPAIR, call `start` with the named phase,
 then `wait` until it finishes and rerun `distro`. The trailing ASCII `phase`
 field is an explicit extension to the progress-line grammar for this result
 only. Long Windows phases use the worker below.
@@ -1016,6 +1205,13 @@ checkout and browser installation there. Fake WSL in CI does not prove these
 worker-context operations. These checks have not been performed by the automated suite.
 
 ## Windows phase bodies
+
+Any Windows phase that runs WSL commands may return `fail/NATIVE_UNAVAILABLE`
+with exit code 20 when the compiled native helper is unavailable. Preserve this exact code from
+native results and exceptions, including home lookup and file staging, rather
+than reporting a phase-specific fallback or `PROTOCOL_ERROR`. This failure is
+never retried silently, including during login polling, and directs the buyer
+to the existing support message. `ADDTYPE_TEMP` retains its existing priority.
 
 `Invoke-Native` and `Start-WslWindow` use `ConvertTo-WindowsArgument`, which
 passes non-empty tokens matching `[A-Za-z0-9._:/=@+,-]+` unchanged. Safe tokens
@@ -1320,7 +1516,12 @@ ignored. A stage with `status=running` returns `need-user/STOP_RUN_ACTIVE`.
 No run names or content are printed. `--force` bypasses this guard. Stop checks
 the exact process start identity before sending TERM to that single PID, polls
 for at most 15 seconds, and rechecks identity before KILL if necessary. An
-unreadable identity never authorizes a signal. After KILL, stop checks that the
+unreadable identity never authorizes a signal. Each liveness check re-checks an
+alive process with an unreadable start time for two to three seconds, with at
+most 20 sleeps of 0.1 seconds as a backstop, and checks liveness once more at
+the limit. A gone or zombie process, or a different
+start time, is not live; only a process still alive with an unreadable identity
+after that bound returns `PROTOCOL_ERROR`. After KILL, stop checks that the
 recorded loopback port is free using a loopback connection probe bounded by a
 five-second alarm. A timeout returns unknown (exit 2), never free. A closed
 connection in TIME_WAIT does not imply a live server. An occupied port returns `fail/STOP_PORT_BUSY`
@@ -1758,7 +1959,8 @@ All workers use the release folder as their fixed working directory.
 Each uses Invoke-NativeWslCommand with a 20-minute timeout and the native child
 Job protection. Native output is captured, never emitted. Success records
 ok/DISTRO_REPAIRED (0); a timeout or nonzero native exit records
-fail/DISTRO_FAILED (20). Rerun `distro` after either repair succeeds.
+fail/DISTRO_FAILED (20). Native helper unavailability, returned as Code or
+thrown, records fail/NATIVE_UNAVAILABLE (20). Rerun `distro` after either repair succeeds.
 
 The worker dot-sources phases.ps1 and network.ps1. Dispatch is ca to
 Invoke-PhaseCa, provision to Invoke-PhaseProvision, clone to Invoke-PhaseClone,
@@ -1801,11 +2003,12 @@ owner verification (2 x 300000 + 120000) and home resolution (120000).
 | login-wait | aggregate polling budget 600000 | 900000 |
 
 These are worst-case ceilings, not expected running times. Net-probe allows
-30000 + 20000 per Windows/both endpoint (currently thirteen). Its fixed 30000 ms
+30000 + 20000 per Windows/both endpoint (currently fifteen). Its fixed 30000 ms
 cleanup bound is computed before any worker-budget check, and remains usable
 after the budget expires. Native calls otherwise keep their shorter body limits;
 Get-PhaseTimeout clamps them to the remaining worker budget. An exhausted
-worker budget records fail/STEP_TIMEOUT. The task fallback uses the same
+worker budget records fail/STEP_TIMEOUT, preserving an existing ADDTYPE_TEMP
+or NATIVE_UNAVAILABLE failure. The task fallback uses the same
 phase-specific deadline. Login polling has its own ten-minute aggregate limit
 covering all nested calls. Test-only selftest permits 999000 + 300000 ms.
 The guarded CAMPAIGN_BOARD_WORKER_BODY_HOOK can replace body functions in fixture
@@ -1984,10 +2187,11 @@ authorizes loss or replacement.
 It emits no console lines and never changes stream encodings. The phase body
 runs in the worker's foreground; native children use Invoke-Native or Invoke-Wsl
 with hidden child creation. Unexpected exceptions after ownership write
-fail/WORKER_FAILED (20) without exception text, except ADDTYPE_TEMP, which
-records fail/ADDTYPE_TEMP (20). Startup CIM and task fallback catches rethrow
-ADDTYPE_TEMP to board.ps1, whose existing catch prints fail/ADDTYPE_TEMP.
-Wait uses the same foreground catch and preserves terminal ADDTYPE_TEMP records. The worker retains its exclusive
+fail/WORKER_FAILED (20) without exception text, except ADDTYPE_TEMP and
+NATIVE_UNAVAILABLE, which retain their exact fail code (20). Startup CIM and
+task fallback catches rethrow either code to board.ps1, whose foreground
+catch prints that failure without another launch fallback. Wait uses the same
+foreground catch and preserves both terminal failure codes. The worker retains its exclusive
 handle through final publication and closes it in finally.
 
 `selftest` is refused unless CAMPAIGN_BOARD_TEST=1, including in beta CI.
@@ -2139,9 +2343,10 @@ Get-PhaseReleaseFailure. Configure retains the Windows answers file if the
 conditional delete cannot run; ordinary deletion failures still allow configure
 to continue, but ADDTYPE_TEMP stops it with fail/ADDTYPE_TEMP. The already
 received Linux answers remain available for a later retry.
-The elevated worker stores `code=ADDTYPE_TEMP` and `exitCode=20` in its failed
-result, including the protocol line, instead of losing it as a generic native
-failure. The foreground maps that code to the Hebrew support message before
+The elevated worker stores `code=ADDTYPE_TEMP` for a compiler-folder failure or
+`code=NATIVE_UNAVAILABLE` for a native-helper failure, with `exitCode=20` in
+either failed result, including the protocol line. The foreground maps either
+code to the Hebrew support message before
 considering a pending restart. Older results without `code` still use the
 existing state-based mapping.
 

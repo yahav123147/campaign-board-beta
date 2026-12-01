@@ -217,6 +217,7 @@ function Write-EntryRecord {
     if ($State -eq 'ok') { $status = 'ok'; $code = 'WSL_ENABLED' }
     if ($State -eq 'failed') { $status = 'fail'; $code = 'WSL_INSTALL_FAILED' }
     if ($State -eq 'failed' -and $FailureCode -ceq 'ADDTYPE_TEMP') { $code = 'ADDTYPE_TEMP'; $ExitCode = 20 }
+    if ($State -eq 'failed' -and $FailureCode -ceq 'NATIVE_UNAVAILABLE') { $code = 'NATIVE_UNAVAILABLE'; $ExitCode = 20 }
     if ($State -eq 'cancelled') { $status = 'need-user'; $code = 'UAC_CANCELLED' }
     if ($State -ne 'requested') { $ended = [DateTime]::UtcNow.ToString('o') }
     $record = @{ state = $State; attempt = $Request.attempt; status = $status; code = $code; exitCode = $ExitCode

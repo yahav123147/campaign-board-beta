@@ -69,9 +69,10 @@ it('keeps only distinct valid failing ids and rejects inconsistent success', () 
   const file = path.join(base,'doctor.json');
   fs.writeFileSync(file, JSON.stringify({schema:1,ok:true,checks:[
     {id:'python-modules',status:'fail',summary:'buyer@example.com'},
+    {id:'python-sandbox',status:'fail',summary:'private output'},
     {id:'python-modules',status:'fail'}, {id:'x'.repeat(41),status:'fail'}, {id:'BAD',status:'fail'},
   ]}));
-  const r = run('doctor-result',file); expect(r.status).toBe(20); expect(r.stdout).toBe('python-modules\n'); expect(r.stderr).toBe('');
+  const r = run('doctor-result',file); expect(r.status).toBe(20); expect(r.stdout).toBe('python-modules\npython-sandbox\n'); expect(r.stderr).toBe('');
 });
 
 it.skipIf(process.platform === 'win32').each([

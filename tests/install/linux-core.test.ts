@@ -421,6 +421,33 @@ cb_doctor`);
     expect(r.stdout).toContain("code=DOCTOR_FAIL");
     expect(fs.existsSync(marker)).toBe(false);
   });
+  it("routes the Linux doctor Python sandbox failure to its Hebrew catalog key", () => {
+    const report = JSON.stringify({ schema: 1, ok: false,
+      checks: [{ id: "python-sandbox", status: "fail", summary: "private-canary" }] });
+    write(path.join(base, "node/bin/node"), `#!/bin/bash\nprintf '%s\\n' '${report}'\nexit 1\n`, 0o700);
+    fs.mkdirSync(path.join(env.CAMPAIGN_BOARD_STATE_DIR!, "logs"), { recursive: true });
+    const r = shell(`source "$cb_board_root/install/mac/finish.sh"
+CB_TEST_NODE=$1
+cb_state=$CAMPAIGN_BOARD_STATE_DIR
+cb_node_dir=$2/node
+cb_node_platform=linux-x64
+cb_helper=$cb_board_root/install/lib/finish.mjs
+cb_doctor_file=$2/doctor.json
+cb_env=()
+cb_finish_node() {
+  case "$2" in
+    port) printf '4310\\n' ;;
+    preview) printf '4326\\n' ;;
+    doctor-result) "$CB_TEST_NODE" "$@" ;;
+  esac
+}
+cb_message() { printf 'catalog=%s\\n' "$1"; }
+cb_doctor_body`, [process.execPath, base]);
+    expect(r.status).toBe(1);
+    expect(r.stdout).toBe("catalog=doctor.fail.python_sandbox\n");
+    const logged = JSON.parse(fs.readFileSync(path.join(env.CAMPAIGN_BOARD_STATE_DIR!, "logs/doctor.log"), "utf8"));
+    expect(logged.checks.map((check: { id: string }) => check.id)).toEqual(["python-sandbox"]);
+  });
   it("ignores the production Linux state override before acquiring the lock", () => {
     const r = shell(`source "$cb_board_root/install/linux/run.sh"
 CAMPAIGN_BOARD_TEST=0

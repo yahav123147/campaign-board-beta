@@ -1228,9 +1228,12 @@ it('ties worker budgets to production, protocol and the buyer wait limit', async
     const entry = source.match(new RegExp("(?:'" + phase + "'|\\b" + phase + ") = @\\(([^)]+)\\)"))!;
     expect(entry, phase).not.toBeNull();
     expect(budget).toBe(300000 + entry[1].split(',').map(Number).reduce((a, b) => a + b, 0));
-    expect(protocol).toContain(String(budget));
+    const row = protocol.split('## Windows background worker')[1].split('\n').find(line => line.startsWith('| ') && line.split(' | ')[0].slice(2).split(', ').includes(phase));
+    expect(row, phase).toBeDefined();
+    expect(row, phase).toMatch(new RegExp(' \\| ' + budget + ' \\|$'));
     expect(guide).toContain('start ' + phase);
   }
+  expect(protocol).toContain('| net-probe | selection 3000000 + owner 720000 + home 120000 + mktemp 120000 + two staged files 720000 (three calls each) + probe 330000 (30000 + 20000 per Windows endpoint, 15 hosts) + cleanup 30000 | 5340000 |');
   expect(source).toContain('$budget = 110000');
   expect(guide).toContain('110 seconds per worker wait');
 });

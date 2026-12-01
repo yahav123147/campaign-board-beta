@@ -72,6 +72,21 @@ cb_mac_version_ge() {
 }
 cb_mac_rule() { cb_tools_json "$1" "$cb_board_root/install/rules.json"; }
 
+# Only the listed resource checks may become warnings on hosted Mac runners.
+cb_mac_ci_softens() {
+    local cb_count cb_index=0 cb_item
+    [ "$(/usr/bin/uname -s)" = Darwin ] && [ "${CAMPAIGN_BOARD_CI_RUNNER-}" = 1 ] &&
+        [ "${RUNNER_ENVIRONMENT-}" = github-hosted ] || return 1
+    cb_count=$(cb_mac_rule ciRunner.softens) || return 1
+    [[ $cb_count =~ ^[0-9]+$ ]] || return 1
+    while [ "$cb_index" -lt "$cb_count" ]; do
+        cb_item=$(cb_mac_rule "ciRunner.softens.$cb_index") || return 1
+        [ "$cb_item" != "$1" ] || return 0
+        cb_index=$((cb_index + 1))
+    done
+    return 1
+}
+
 # Single native tools in workers retain the worker process group and lock fd.
 cb_mac_native_bound() { /usr/bin/perl -e 'alarm shift; exec @ARGV; exit 2' "$@"; }
 

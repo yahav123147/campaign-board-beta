@@ -50,6 +50,7 @@ try {
     } elseif ($phase -cin @('distro-install', 'distro-version')) {
         $arguments = if ($phase -eq 'distro-install') { @('--install', '-d', 'Ubuntu-24.04', '--no-launch') } else { @('--set-version', 'Ubuntu-24.04', '2') }
         $result = Invoke-NativeWslCommand -Arguments $arguments -TimeoutMs 1200000
+        if ((Get-EntryOptionalField $result 'Code') -ceq 'NATIVE_UNAVAILABLE') { throw 'NATIVE_UNAVAILABLE' }
         if ($result.TimedOut -or $result.ExitCode -ne 0) { $code = 'DISTRO_FAILED'; $status = 'fail'; $exitCode = 20 }
     } else {
         # Dynamic scope shares the phase deadline with every nested native call.
@@ -63,14 +64,14 @@ try {
             'login-wait' { Invoke-PhaseLoginWait }
             default { Invoke-PhaseLinuxStep $phase }
         }
-        if ($phaseWorkerBudget.Clock.ElapsedMilliseconds -ge $phaseWorkerBudget.Deadline) { $result = New-PhaseResult 'fail' 'STEP_TIMEOUT' }
+        if ($phaseWorkerBudget.Clock.ElapsedMilliseconds -ge $phaseWorkerBudget.Deadline -and $result.Code -cnotin @('ADDTYPE_TEMP', 'NATIVE_UNAVAILABLE')) { $result = New-PhaseResult 'fail' 'STEP_TIMEOUT' }
         $status = $result.Status; $code = $result.Code; $exitCode = $result.ExitCode
         $hostsText = [string](Get-EntryOptionalField $result 'Hosts')
     }
     Write-WorkerRecord $base $phase $attempt $status $code $exitCode $started -Hosts $hostsText
 } catch {
     $exitCode = 20
-    $failure = if ($_.Exception.Message -ceq 'ADDTYPE_TEMP') { 'ADDTYPE_TEMP' } else { 'WORKER_FAILED' }
+    $failure = if ($_.Exception.Message -cin @('ADDTYPE_TEMP', 'NATIVE_UNAVAILABLE')) { $_.Exception.Message } else { 'WORKER_FAILED' }
     if ($owned) { try { Write-WorkerRecord $base $phase $attempt 'fail' $failure 20 $started } catch {} }
 } finally { if ($lock) { $lock.Dispose() } }
 exit $exitCode

@@ -7,10 +7,21 @@ cb_server_read() {
     { IFS= read -r cb_server_digest; IFS= read -r cb_server_pid; IFS= read -r cb_server_started; IFS= read -r cb_server_port; IFS= read -r cb_server_root; } <<< "$cb_record"
 }
 cb_server_live() {
-    local cb_actual
+    local cb_actual cb_try=0 cb_deadline=$((SECONDS + 3))
     cb_alive "$cb_server_pid" "$cb_server_started" || return 1
-    cb_actual=$(cb_proc_started "$cb_server_pid") || return 2
-    [ -n "$cb_actual" ] || return 2
+    # An exiting process still answers kill(0) while its start time is already
+    # unreadable. Re-check for two to three seconds (SECONDS has whole-second
+    # steps), with at most 20 sleeps of 0.1 s as a backstop, and once more at the
+    # limit. Only a still-alive, unreadable pid is an error; no signal is sent.
+    until cb_actual=$(cb_proc_started "$cb_server_pid") && [ -n "$cb_actual" ]; do
+        cb_try=$((cb_try + 1))
+        if [ "$SECONDS" -ge "$cb_deadline" ] || [ "$cb_try" -gt 20 ]; then
+            cb_alive "$cb_server_pid" "$cb_server_started" || return 1
+            return 2
+        fi
+        /bin/sleep 0.1
+        cb_alive "$cb_server_pid" "$cb_server_started" || return 1
+    done
     [ "$cb_actual" = "$cb_server_started" ]
 }
 cb_server_forget() { cb_server_data server-remove "$cb_state/server.json" "$cb_server_digest"; }

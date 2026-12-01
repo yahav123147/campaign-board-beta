@@ -46,7 +46,7 @@ const EXPECTED = {
 };
 function ensure(condition, code) { if (!condition) throw new Error(code); }
 const full = (pattern, value) => typeof value === 'string' && !/[\r\n]/.test(value) && pattern.test(value);
-function validPins(env) {
+export function validPins(env) {
   ensure(full(/^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}$/, env.GITHUB_REPOSITORY)
     && !['.', '..'].includes(env.GITHUB_REPOSITORY.split('/')[1]), 'CI_REPOSITORY_INVALID');
   ensure(full(/^[0-9a-fA-F]{40}$/, env.GITHUB_SHA), 'CI_COMMIT_INVALID');
@@ -843,9 +843,7 @@ export function createActions({ root, directory, env, capture, emit, request = f
         const curlPrefix = path.join(directory, 'fake-curl.mjs').replaceAll('\\', '/');
         ensure(/^[A-Za-z0-9._:/=@+,-]+$/.test(curlPrefix), 'CI_CURL_PREFIX_INVALID');
         await fs.writeFile(curlPrefix, fakeCurlSource(built.zip, url, tokens));
-        const endpoints = await fs.readFile(path.join(root, 'install/endpoints.txt'), 'utf8');
-        const hostCount = endpoints.split('\n').filter(line => /^[^#\s]+ (both|windows)$/.test(line)).length;
-        return { curlPrefix, hostCount };
+        return { curlPrefix };
       }
       case 'seed-wslconf': {
         // Base64 preserves the shipped bytes across the Windows capture boundary.

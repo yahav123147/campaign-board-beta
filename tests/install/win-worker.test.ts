@@ -274,6 +274,48 @@ if ($valid) { throw 'Injected hosts accepted' }
     expect(await fs.readFile(path.join(f.phases, "distro-version.json"), "utf8")).not.toContain("PRIVATE_EXCEPTION");
     expect(await fs.readFile(path.join(f.dir, "worker.err"), "utf8")).toBe("");
   });
+  for (const launch of ["process", "task"]) it.each(["NATIVE_UNAVAILABLE", "ADDTYPE_TEMP"])(`preserves %s from ${launch} launch without another fallback`, async code => {
+    const f = await fixture();
+    f.env.CAMPAIGN_BOARD_WORKER_MARKER_MS = "100";
+    await fs.writeFile(f.env.CAMPAIGN_BOARD_WORKER_START_HOOK!, `param($EncodedCommand, $TaskName, $Operation)
+if ($Operation) { return }
+[IO.File]::AppendAllText($env:CAMPAIGN_BOARD_LAUNCH_RECORD, $(if ($TaskName) { 'task' } else { 'process' }) + [Environment]::NewLine)
+${launch === "task" ? "if (!$TaskName) { return }" : ""}
+throw '${code}'
+`);
+    result(await run(shell, f, ["start", "selftest"]), code, 20);
+    expect(await launches(f)).toEqual(launch === "task" ? ["process", "task"] : ["process"]);
+  });
+  for (const phase of ["distro-install", "distro-version"]) it.each(["code", "throw"])(`preserves native unavailability in ${phase} (%s) through wait`, async mode => {
+    const f = await fixture(), attempt = "a".repeat(32);
+    const hook = path.join(f.dir, "native-failure.ps1");
+    await fs.writeFile(hook, `function Invoke-NativeWslCommand {
+    ${mode === "throw" ? "throw 'NATIVE_UNAVAILABLE'" : "@{ Code = 'NATIVE_UNAVAILABLE'; ExitCode = -1; TimedOut = $false; Stdout = ''; Stderr = '' }"}
+}`);
+    f.env.CAMPAIGN_BOARD_WORKER_BODY_HOOK = hook;
+    await fs.writeFile(path.join(f.phases, phase + ".current"), attempt);
+    expect(await command(shell, f, `& ${quote(f.worker)} ${phase} ${attempt}; exit $LASTEXITCODE`)).toMatchObject({ code: 20, stdout: "", stderr: "" });
+    expect(await json(f, ".json", phase)).toMatchObject({ attempt, status: "fail", code: "NATIVE_UNAVAILABLE", exitCode: 20 });
+    result(await run(shell, f, ["wait", phase]), "NATIVE_UNAVAILABLE", 20);
+  });
+  it.each([
+    { code: "NATIVE_UNAVAILABLE", mode: "throw", expected: "NATIVE_UNAVAILABLE" },
+    { code: "ADDTYPE_TEMP", mode: "throw", expected: "ADDTYPE_TEMP" },
+    { code: "NATIVE_UNAVAILABLE", mode: "expired", expected: "NATIVE_UNAVAILABLE" },
+    { code: "ADDTYPE_TEMP", mode: "expired", expected: "ADDTYPE_TEMP" },
+    { code: "WORKER_FAILED", mode: "expired", expected: "STEP_TIMEOUT" },
+  ])("preserves worker body $code ($mode) through wait", async ({ code, mode, expected }) => {
+    const f = await fixture(), attempt = "a".repeat(32);
+    const hook = path.join(f.dir, "body-failure.ps1");
+    await fs.writeFile(hook, `function Invoke-PhaseLinuxStep {
+    ${mode === "throw" ? `throw '${code}'` : `$phaseWorkerBudget.Deadline = 0; New-PhaseResult 'fail' '${code}'`}
+}`);
+    f.env.CAMPAIGN_BOARD_WORKER_BODY_HOOK = hook;
+    await fs.writeFile(path.join(f.phases, "node.current"), attempt);
+    expect(await command(shell, f, `& ${quote(f.worker)} node ${attempt}; exit $LASTEXITCODE`)).toMatchObject({ code: 20, stdout: "", stderr: "" });
+    expect(await json(f, ".json", "node")).toMatchObject({ attempt, status: "fail", code: expected, exitCode: 20 });
+    result(await run(shell, f, ["wait", "node"]), expected, 20);
+  });
   it("does not execute launch or task hooks outside test mode", async () => {
     const f = await fixture();
     const body = `

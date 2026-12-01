@@ -435,16 +435,16 @@ it("preserves ADDTYPE_TEMP through answers-ready and worker failure boundaries",
   const configure = phases.split("function Invoke-PhaseLinuxStep")[1].split("function Invoke-PhaseClaudeLogin")[0];
   expect(configure).toContain("catch { if ($_.Exception.Message -ceq 'ADDTYPE_TEMP') { throw } }");
   const worker = await fs.readFile("install/windows/worker.ps1", "utf8");
-  expect(worker).toContain("$failure = if ($_.Exception.Message -ceq 'ADDTYPE_TEMP') { 'ADDTYPE_TEMP' } else { 'WORKER_FAILED' }");
+  expect(worker).toContain("$failure = if ($_.Exception.Message -cin @('ADDTYPE_TEMP', 'NATIVE_UNAVAILABLE')) { $_.Exception.Message } else { 'WORKER_FAILED' }");
   expect(worker).toContain("'fail' $failure 20 $started");
   const board = await fs.readFile("install/windows/board.ps1", "utf8");
   expect(board).toContain("if ($_.Exception.Message -ceq 'ADDTYPE_TEMP') { Complete-Board 'fail' 'ADDTYPE_TEMP' 20 }");
 });
 
-it('preserves compiler failure in both worker launch fallback catches', async () => {
+it('preserves compiler and native failures in both worker launch fallback catches', async () => {
   const source = await fs.readFile('install/windows/lib/worker.ps1', 'utf8');
   for (const variable of ['$created', '$taskCreated']) {
-    expect(source).toContain(`catch { if ($_.Exception.Message -ceq 'ADDTYPE_TEMP') { throw }; ${variable} = $null }`);
+    expect(source).toContain(`catch { if ($_.Exception.Message -cin @('ADDTYPE_TEMP', 'NATIVE_UNAVAILABLE')) { throw }; ${variable} = $null }`);
   }
 });
 for (const shell of powershells.length ? powershells : ['unavailable']) {

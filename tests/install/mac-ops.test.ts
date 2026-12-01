@@ -527,6 +527,56 @@ describe.skipIf(process.platform !== 'darwin')('Mac stop, support and uninstall'
     write(path.join(state,'server.json'),JSON.stringify({pid:99999999,started:'gone',port:4310,boardRoot:root}));
     result(run('stop'),'STOP_NOT_RUNNING'); expect(fs.existsSync(path.join(state,'server.json'))).toBe(false);
   });
+  it.each([true, false])('bounds unreadable server identity with a deadline and pass backstop: clock advances=%s', advances => {
+    const probe = spawnSync('/bin/bash', ['-c', `
+      source "$1"
+      # Unsetting SECONDS makes it an ordinary variable for a deterministic clock.
+      unset SECONDS; SECONDS=0; calls=0
+      cb_server_pid=123; cb_server_started=fixture
+      cb_alive() { calls=$((calls + 1)); ${advances ? 'SECONDS=$((SECONDS + 1));' : ''} return 0; }
+      cb_proc_started() { return 1; }
+      cb_server_live; rc=$?
+      printf '%s %s\\n' "$rc" "$calls"
+    `, 'test', path.join(root, 'install/lib/server.sh')], {env, encoding:'utf8', timeout:15000});
+    expect(probe.error).toBeUndefined(); expect(probe.status, probe.stderr).toBe(0);
+    expect(probe.stdout).toBe(advances ? '2 4\n' : '2 22\n');
+  });
+  it('reports not live when the process exits during the last identity probe', () => {
+    const probe = spawnSync('/bin/bash', ['-c', `
+      source "$1"
+      unset SECONDS; SECONDS=0; calls=0
+      cb_server_pid=123; cb_server_started=fixture
+      # Alive until the final check at the limit, then gone.
+      cb_alive() { calls=$((calls + 1)); SECONDS=$((SECONDS + 1)); [ "$calls" -lt 4 ]; }
+      cb_proc_started() { return 1; }
+      cb_server_live; rc=$?
+      printf '%s %s\\n' "$rc" "$calls"
+    `, 'test', path.join(root, 'install/lib/server.sh')], {env, encoding:'utf8', timeout:15000});
+    expect(probe.error).toBeUndefined(); expect(probe.status, probe.stderr).toBe(0);
+    expect(probe.stdout).toBe('1 4\n');
+  });
+  // A macOS process that is exiting still answers kill(0) but its start time
+  // can be unreadable for a moment; stop must wait it out, not report
+  // PROTOCOL_ERROR (Job M part 2, beta runs 46601094785 and 46605378177).
+  // This fixture reproduces the race through the fake Linux proc root; the Mac
+  // ps path is proven on both chips by beta runs 46612635163 / 46612654662.
+  it('stops a server whose identity becomes unreadable while it exits',async()=>{
+    const child=spawn('/bin/bash',['-c','trap \'/bin/rm -f "$STATFILE"; /bin/sleep 0.6; exit 0\' TERM; while :; do /bin/sleep 0.2; done'],
+      {stdio:'ignore',env:{...process.env,STATFILE:path.join(env.CAMPAIGN_BOARD_PROC_ROOT!,'PID','stat')}}); children.push(child);
+    await new Promise(resolve=>setTimeout(resolve,100));
+    const proc=path.join(env.CAMPAIGN_BOARD_PROC_ROOT!,String(child.pid));
+    fs.mkdirSync(proc,{recursive:true}); fs.symlinkSync(proc,path.join(env.CAMPAIGN_BOARD_PROC_ROOT!,'PID'));
+    write(path.join(proc,'stat'),`${child.pid} (server) S ${'0 '.repeat(18)}12345`);
+    const identity=spawnSync('/bin/bash',['-c','source "$1"; cb_proc_started "$2"','test',path.join(root,'install/lib/protocol.sh'),String(child.pid)],{env,encoding:'utf8'}).stdout.trim();
+    write(path.join(state,'server.json'),JSON.stringify({pid:child.pid,started:identity,port:4313,boardRoot:root}));
+    // Async, so this test process reaps the exited server (a blocked event loop
+    // would leave a zombie that the fake process table cannot mark as Z).
+    const stop=spawn('/bin/bash',[path.join(root,'board.sh'),'stop'],{env}); children.push(stop);
+    let stdout='',stderr=''; stop.stdout!.on('data',b=>stdout+=b); stop.stderr!.on('data',b=>stderr+=b);
+    const status=await new Promise<number|null>(resolve=>stop.on('close',resolve));
+    result({status,stdout,stderr,error:undefined} as any,'STOP_OK');
+    expect(fs.existsSync(path.join(state,'server.json'))).toBe(false);
+  });
   it('never signals a reused pid',async()=>{const c=await server('different'); result(run('stop'),'STOP_NOT_RUNNING'); expect(()=>process.kill(c.pid!,0)).not.toThrow();});
   it('refuses active stages privately, then force stops the server',async()=>{
     const c=await server(); const data=path.join(home,'data');

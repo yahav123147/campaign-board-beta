@@ -206,6 +206,11 @@ cb_mac_plist_values() {
         /usr/bin/plutil -insert EnvironmentVariables.CAMPAIGN_BOARD_TEST -string 1 "$1" &&
             /usr/bin/plutil -insert EnvironmentVariables.CAMPAIGN_BOARD_LAUNCHCTL -string "$cb_launchctl" "$1" || return 2
     fi
+    if [ "$(/usr/bin/uname -s)" = Darwin ] && [ "${CAMPAIGN_BOARD_CI_RUNNER-}" = 1 ] &&
+        [ "${RUNNER_ENVIRONMENT-}" = github-hosted ]; then
+        /usr/bin/plutil -insert EnvironmentVariables.CAMPAIGN_BOARD_CI_RUNNER -string 1 "$1" &&
+            /usr/bin/plutil -insert EnvironmentVariables.RUNNER_ENVIRONMENT -string github-hosted "$1" || return 2
+    fi
     /usr/bin/plutil -lint "$1" >/dev/null
 }
 

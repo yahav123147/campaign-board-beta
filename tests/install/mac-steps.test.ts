@@ -47,7 +47,8 @@ describe.skipIf(process.platform !== "darwin")("Mac platform and foreground step
     fs.mkdirSync(root); fs.mkdirSync(state);
     fs.cpSync(path.join(repo, "install"), path.join(root, "install"), { recursive: true });
     fs.copyFileSync(path.join(repo, "board.sh"), path.join(root, "board.sh"));
-    env = { ...process.env, PATH: "/usr/bin:/bin:/usr/sbin:/sbin", CAMPAIGN_BOARD_TEST: "1", CAMPAIGN_BOARD_STATE_DIR: state, CAMPAIGN_COUNCIL_CLAUDE_BIN: "", TEST_ROOT: base };
+    env = { ...process.env, PATH: "/usr/bin:/bin:/usr/sbin:/sbin", CAMPAIGN_BOARD_TEST: "1", CAMPAIGN_BOARD_STATE_DIR: state, CAMPAIGN_COUNCIL_CLAUDE_BIN: "", TEST_ROOT: base,
+      CAMPAIGN_BOARD_CI_RUNNER: undefined, RUNNER_ENVIRONMENT: undefined };
     fake("sysctl", 'case "$2" in hw.optional.arm64) echo "${ARM:-1}" ;; hw.machine) echo "${MACHINE:-arm64}" ;; hw.memsize) echo "${MEMORY:-17179869184}" ;; esac');
     fake("sw-vers", 'echo "${VERSION:-14.0}"');
     fake("df", 'printf "Filesystem 1024-blocks Used Available Capacity Mounted on\\n/dev/disk 90000000 10000 %s 1%% /home\\n" "${DISK:-80000000}"');
@@ -77,6 +78,38 @@ describe.skipIf(process.platform !== "darwin")("Mac platform and foreground step
     for (const name of ["selftest", "platform", "clt", "node", "python", "claude-install", "deps", "browser", "claude-find", "claude-status", "claude-login"]) expect(r.stdout).toContain(name);
   });
   it.each([["VERSION", "13.4", "PLATFORM_TOO_OLD"], ["ARM", "9", "PLATFORM_UNSUPPORTED"], ["MEMORY", "4294967296", "MEMORY_LOW"], ["DISK", "100", "DISK_LOW"]])("rejects %s", (key, value, code) => expectCode(step("platform", { [key]: value }), code, 20));
+  it.each([
+    ["1", "github-hosted", true], ["1", "self-hosted", false],
+    [undefined, undefined, false], ["1", undefined, false],
+    [undefined, "github-hosted", false], ["0", "github-hosted", false],
+  ] as const)("gates resource warnings on CI flags %s / %s", (flag, runner, softened) => {
+    const flags = { CAMPAIGN_BOARD_CI_RUNNER: flag, RUNNER_ENVIRONMENT: runner };
+    const catalog = JSON.parse(read(path.join(root, "install/messages-he.json")));
+    for (const [resource, value, code] of [["MEMORY", "7516192768", "MEMORY_LOW"], ["DISK", "100", "DISK_LOW"]]) {
+      const result = step("platform", { ...flags, [resource]: value });
+      expectCode(result, softened ? "PLATFORM_OK" : code, softened ? 0 : 20);
+      expect(result.stdout).toContain(catalog[`install.mac.${code}`]);
+    }
+  });
+  it("continues after both resource warnings but keeps other hosted-runner failures", () => {
+    const flags = { CAMPAIGN_BOARD_CI_RUNNER: "1", RUNNER_ENVIRONMENT: "github-hosted", MEMORY: "7516192768", DISK: "100" };
+    expectCode(step("platform", flags), "PLATFORM_OK");
+    for (const [key, value, code] of [["VERSION", "13.4", "PLATFORM_TOO_OLD"], ["ARM", "9", "PLATFORM_UNSUPPORTED"], ["BLOCKED_HOST", "registry.npmjs.org", "FILTER_BLOCKED"]]) {
+      expectCode(step("platform", { ...flags, [key]: value }), code, 20);
+    }
+  });
+  it.each(["memory", "disk"])("does not soften %s when removed from ciRunner.softens", resource => {
+    const file = path.join(root, "install/rules.json");
+    const rules = JSON.parse(read(file));
+    rules.ciRunner.softens = rules.ciRunner.softens.filter((item: string) => item !== resource);
+    write(file, JSON.stringify(rules));
+    expectCode(step("platform", { CAMPAIGN_BOARD_CI_RUNNER: "1", RUNNER_ENVIRONMENT: "github-hosted",
+      ...(resource === "memory" ? { MEMORY: "7516192768" } : { DISK: "100" }) }), resource === "memory" ? "MEMORY_LOW" : "DISK_LOW", 20);
+  });
+  it("rejects non-Darwin even with both CI flags", () => {
+    env.CAMPAIGN_BOARD_CI_RUNNER = "1"; env.RUNNER_ENVIRONMENT = "github-hosted";
+    expectCode(shell('/usr/bin/uname() { echo Linux; }; source "$1/install/steps/platform.sh"', [root]), "PLATFORM_UNSUPPORTED", 20);
+  });
   it("passes a clean network, warns on 8 GB, and preserves foreign env lines", () => {
     write(path.join(state, "env"), "export PATH=/usr/bin:/bin\nexport KEEP=value\n");
     const r = step("platform", { MEMORY: "8589934592" }); expectCode(r, "PLATFORM_OK");
