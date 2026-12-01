@@ -418,7 +418,8 @@ exit 0
     expect(stale.code).toBe(20); expect(stale.stdout).toBe(""); expect(await fs.readFile(filename)).toEqual(before);
   });
   it.each(["ADDTYPE_TEMP", "PRIVATE_DIAGNOSTIC"])("preserves the elevated compiler failure and allowlists other errors (%s)", async error => {
-    const f = await fixture(), script = await board(f); await elevation(f, "wrapper");
+    // Strict mode needs an explicit empty distro list: a missing lxss.json reads as @($null).
+    const f = await fixture(), script = await board(f); await elevation(f, "wrapper"); await registry(f, []);
     const worker = path.join(f.release, "install/windows/elevated-wsl-install.ps1");
     const source = await fs.readFile(worker, "utf8");
     const entry = ". (Join-Path $PSScriptRoot 'lib/entry.ps1')";
