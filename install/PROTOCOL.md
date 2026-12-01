@@ -142,8 +142,8 @@ error text; a zombie is dead. An existing process with unreadable identity
 is conservatively alive for this informational helper only.
 Server liveness re-checks an alive process with an unreadable start time for
 two to three seconds (a `SECONDS` deadline of 3), with at most 20 sleeps of 0.1
-seconds as a backstop, and checks liveness once more at the limit. A gone or
-zombie process, or a different start time, is not live. A process still alive
+seconds as a backstop, and checks liveness once more at the limit (a probe in
+flight at the deadline may finish after it). A gone or zombie process, or a different start time, is not live. A process still alive
 with an unreadable identity after the bound returns `PROTOCOL_ERROR`.
 `CAMPAIGN_BOARD_PROC_ROOT` supplies a fake Linux proc tree only when
 `CAMPAIGN_BOARD_TEST=1`; production MUST ignore it.

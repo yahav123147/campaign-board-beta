@@ -277,7 +277,8 @@ function adapterHarness() {
     fallback: () => { recognizeKeychain = false; }, hasKeychain: () => keychain };
 }
 
-describe('Mac effect adapters with fake native commands', () => {
+// The adapters run POSIX fake commands; Windows runners cover the pure parts.
+describe.skipIf(process.platform === 'win32')('Mac effect adapters with fake native commands', () => {
   it.each(['delete', 'verify', 'throw', 'file'])('attempts both credential removals and journals each success when %s fails', async failure => {
     const h = adapterHarness();
     await h.actions('preflight', h.ctx); await h.inventory();
