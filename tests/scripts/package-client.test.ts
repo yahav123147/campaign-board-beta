@@ -1138,6 +1138,9 @@ it('ships the Windows release tools and workflow through the privacy scanner', a
   const files = [
     'scripts/release-windows.mjs',
     'scripts/ci-windows-install.mjs',
+    'scripts/ci-windows-filter.mjs',
+    'tests/scripts/ci-windows-filter.test.ts',
+    '.github/workflows/windows-install-filter.yml',
     'scripts/ci-windows-a2-probe.mjs',
     'scripts/ci-windows-install-a2.mjs',
     'tests/scripts/ci-windows-install-a2.test.ts',

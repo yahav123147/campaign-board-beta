@@ -186,6 +186,7 @@
   "install.mac.site.downloads.claude.ai": "אתר הורדות קלוד אינו נגיש בחיבור הנוכחי.",
   "install.mac.site.cdn.playwright.dev": "אתר הורדות הדפדפן אינו נגיש בחיבור הנוכחי.",
   "install.mac.site.playwright.download.prss.microsoft.com": "אתר קובצי הדפדפן אינו נגיש בחיבור הנוכחי.",
+  "install.mac.site.storage.googleapis.com": "אתר האחסון של קובצי הדפדפן אינו נגיש בחיבור הנוכחי.",
   "doctor.fail": "הבדיקה לא הושלמה: {id}",
   "launcher.name": "בורד הקמפיינים.command",
   "launcher.home": "הסמל נשמר בתיקייה האישית שלך, בשם ״בורד הקמפיינים״. אפשר לפתוח אותו משם.",

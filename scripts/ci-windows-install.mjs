@@ -5,6 +5,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { buildReleaseZip } from './package-client.mjs';
+import { createFilterActions, FILTER_PHASES } from './ci-windows-filter.mjs';
 
 const MINUTE = 60000;
 const PS_ARGS = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command'];
@@ -20,7 +21,7 @@ export const PHASE_MINUTES = Object.freeze({ 'linux-name': 42, network: 4,
 // Production worker ceilings include setup, cleanup and publication. Tests tie
 // these values to Get-WorkerPhaseTimeout and the protocol table.
 export const WORKER_TIMEOUT_MS = Object.freeze({ ca: 1215000, provision: 9300000,
-  'net-probe': 5300000, clone: 5880000, node: 5040000, python: 5040000,
+  'net-probe': 5340000, clone: 5880000, node: 5040000, python: 5040000,
   'claude-install': 5340000, deps: 5940000, browser: 5940000, configure: 6060000,
   doctor: 4440000, 'login-wait': 900000 });
 const WORKER_CALL_MS = 600000; // Buyer's maximum tool timeout, including startup.
@@ -496,8 +497,10 @@ export async function probeBoard({ request, clock, log, deadlineMs, checkLaunche
 
 /** Pure orchestration. All effects, including time, are injected. @param {any} options */
 export async function runInstallation({ platform, env, runner, actions, clock, emit, record, diagnose, mode = 'a' }) {
-  const a2 = mode === 'a2';
-  if (!['a', 'a2'].includes(mode)) { emit('@@ci a2-refused=1'); return 2; }
+  const a2 = mode === 'a2', filter = mode === 'filter';
+  const expectedResults = filter ? { ...EXPECTED, network: ['ok/NET_INSPECTED'], ca: ['ok/CA_IMPORTED'],
+    ...Object.fromEntries(FILTER_PHASES.map(step => [step, EXPECTED[step].filter(pair => pair.startsWith('ok/'))])) } : EXPECTED;
+  if (!['a', 'a2', 'filter'].includes(mode)) { emit('@@ci a2-refused=1'); return 2; }
   const reason = refusal(platform, env);
   if (reason) { emit(a2 ? '@@ci a2-refused=1' : reason); return 2; }
   let context;
@@ -515,7 +518,7 @@ export async function runInstallation({ platform, env, runner, actions, clock, e
     const value = await actions(name, context);
     await report('ok'); return value;
   };
-  const product = async (kind, step, args = [], timeoutMs, accepted = EXPECTED[step], operation = '') => {
+  const product = async (kind, step, args = [], timeoutMs, accepted = expectedResults[step], operation = '') => {
     if (!operation) begin(step, accepted.join(', '));
     const extra = kind === 'bootstrap' ? { CAMPAIGN_BOARD_CURL_EXE: process.execPath, CAMPAIGN_BOARD_CURL_PREFIX: context.curlPrefix } : {};
     const spec = { ...productCommand(kind, operation || step, operation ? [step] : args), step, operation, timeoutMs, env: productEnvironment(env, kind, extra) };
@@ -536,7 +539,7 @@ export async function runInstallation({ platform, env, runner, actions, clock, e
       return parsed;
     }
     emit(parsed.line);
-    await report(parsed.pair);
+    await report(filter && !accepted.includes(parsed.pair) ? `unexpected/${parsed.pair}` : parsed.pair);
     if (parsed.code === 'RESTART_REQUIRED') emit('@@ci RESTART_REQUIRED: runner cannot restart; this is an installation finding.');
     if (['enable-wsl', 'wait-enable-wsl'].includes(step) && ['fail', 'need-user'].includes(parsed.status)) {
       await actions('wsl-install-evidence', context);
@@ -548,9 +551,17 @@ export async function runInstallation({ platform, env, runner, actions, clock, e
     ensure(accepted.includes(parsed.pair), 'CI_UNEXPECTED_RESULT');
     return parsed;
   };
-  const phase = (step, withName = true, accepted = EXPECTED[step]) => product('phase', step, withName ? [context.name] : [],
+  const phase = (step, withName = true, accepted = expectedResults[step]) => product('phase', step, withName ? [context.name] : [],
     PHASE_MINUTES[step] * MINUTE, accepted);
-  const worker = async (step, accepted = EXPECTED[step]) => {
+  const worker = async (step, accepted = expectedResults[step]) => {
+    // Filter mode measures intercepted sessions across the whole start/wait cycle.
+    const measured = filter && FILTER_PHASES.includes(step);
+    if (measured) { context.filterStep = step; await effect('filter-before-phase'); }
+    const terminal = await runWorker(step, accepted);
+    if (measured) await effect('filter-after-phase');
+    return terminal;
+  };
+  const runWorker = async (step, accepted) => {
     begin(step, accepted.join(', '));
     const deadline = clock.now() + WORKER_TIMEOUT_MS[step];
     // An iteration bound also protects against an incorrectly stalled clock.
@@ -586,6 +597,7 @@ export async function runInstallation({ platform, env, runner, actions, clock, e
   try {
     await effect('preflight', 'Ubuntu-24.04 absent');
     Object.assign(context, await effect('release'));
+    if (filter) await effect('filter-setup');
     await product('bootstrap', 'bootstrap', [], 17 * MINUTE);
     const network = await product('board', 'network', [], PHASE_MINUTES.network * MINUTE);
     if (a2) {
@@ -609,6 +621,7 @@ export async function runInstallation({ platform, env, runner, actions, clock, e
       if (distro.code !== 'DISTRO_FIRST_RUN') break;
       await clock.sleep(5000);
     }
+    if (filter) await effect('filter-wsl-reach');
     if (network.code === 'NET_INSPECTED') await worker('ca');
     else { begin('ca', 'skip/NET_CLEAN'); await report('skip/NET_CLEAN'); }
     await product('board', 'source', [context.repository, context.commit], 2 * MINUTE);
@@ -648,11 +661,12 @@ export async function runInstallation({ platform, env, runner, actions, clock, e
       if (error?.message === 'CI_LAUNCH_EXITED') throw error;
       emit(a2 ? '@@ci a2-stop=failed' : '@@ci stop-after-kill=failed');
     }
-    if (a2) emit('@@ci a2-preview=skipped');
+    if (filter) { await effect('filter-verify'); emit('@@ci filter-preview=skipped'); }
+    else if (a2) emit('@@ci a2-preview=skipped');
     else await effect('preview-fixture', 'Windows HTTP 200 with landing fixture marker twice');
     return 0;
   } catch (error) {
-    if (!recorded) await report((a2 ? /^(?:CI_[A-Z0-9_]+|PROTOCOL_ERROR)$/ : /^(?:CI_[A-Z_]+|PROTOCOL_ERROR)$/).test(error.message) ? error.message : a2 ? 'CI_A2_FAILED' : 'CI_DRIVER_FAILED');
+    if (!recorded) await report((a2 ? /^(?:CI_[A-Z0-9_]+|PROTOCOL_ERROR)$/ : /^(?:CI_[A-Z_]+|FILTER_[A-Z_]+|PROTOCOL_ERROR)$/).test(error.message) ? error.message : a2 ? 'CI_A2_FAILED' : 'CI_DRIVER_FAILED');
     if (!a2) await diagnose(active, result);
     return 1;
   } finally {
@@ -1162,7 +1176,7 @@ async function tailFile(file) {
 }
 export function selectMode(argv) {
   if (!argv.length) return 'a';
-  if (argv.length === 1 && ['--a2', '--cleanup', '--build-zip'].includes(argv[0])) return argv[0].slice(2);
+  if (argv.length === 1 && ['--a2', '--filter', '--cleanup', '--build-zip'].includes(argv[0])) return argv[0].slice(2);
   throw new Error('CI_ARGUMENT_INVALID');
 }
 export async function main(argv = process.argv.slice(2)) {
@@ -1198,7 +1212,8 @@ export async function main(argv = process.argv.slice(2)) {
     return 0;
   }
   await fs.writeFile(path.join(directory, 'summary.md'), '# Windows installation phases (Job A)\n\n| Step | Expected | Got | Seconds |\n| --- | --- | --- | --- |\n');
-  return runInstallation({ platform: process.platform, env, runner: capture, actions,
+  const installationActions = mode === 'filter' ? createFilterActions({ root: process.cwd(), env, emit, actions }) : actions;
+  return runInstallation({ platform: process.platform, env, runner: capture, actions: installationActions, mode,
     clock: { now: () => performance.now(), sleep }, emit,
     record: row => fs.appendFile(path.join(directory, 'summary.md'), summaryRow(row)),
     diagnose: async (step, result) => {

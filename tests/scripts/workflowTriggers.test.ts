@@ -280,3 +280,21 @@ printf 'claude polls %s\\n' "$claude_polls"
   }
   expect(output).toContain(`polls ${polls || 1}`);
 });
+
+
+it('keeps the filter variant dispatch-only, public, pinned and always cleaned up', () => {
+  const source = fs.readFileSync(path.join(workflowsDir, 'windows-install-filter.yml'), 'utf8');
+  expect(workflowViolation(source)).toBeUndefined();
+  type Step = { uses?: string; run?: string; if?: string };
+  const doc = yaml.load(source) as { permissions: object; jobs: Record<string, { if: string; 'runs-on': string; 'timeout-minutes': number; steps: Step[] }> };
+  const job = doc.jobs['windows-install-filter'];
+  expect(job.if).toBe('github.event.repository.private == false');
+  expect(job['runs-on']).toBe('windows-2025');
+  expect(job['timeout-minutes']).toBe(75);
+  expect(doc.permissions).toEqual({ contents: 'read' });
+  for (const step of job.steps.filter((s) => s.uses)) expect(step.uses).toMatch(/@[a-f0-9]{40}$/);
+  expect(job.steps.some((s) => s.run === 'node scripts/ci-windows-install.mjs --filter')).toBe(true);
+  const cleanup = job.steps.find((s) => s.if === 'always()');
+  expect(cleanup?.run).toContain('node scripts/ci-windows-filter.mjs --cleanup');
+  expect(cleanup?.run).toContain('finally');
+});

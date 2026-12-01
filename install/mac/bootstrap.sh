@@ -8,7 +8,7 @@ umask 077
 exec 2>/dev/null
 
 # Generated catalog messages and check hash are refreshed by build-mac-entry.mjs.
-CB_CHECK_SHA256='9b3c0e7afcefc080ea958c13c93ee715eb41ff161aa3d15c5e5b5c5d8f6394da'
+CB_CHECK_SHA256='110881488a6b8765b2e0377713934dacb6c8b6000d1f70d8f0b88578dad3c367'
 CB_INSTALL_SHA256='1823c3e1cfc054a7c6651b177793844898c127ae2cd4a7ad9ccea994f6997db4'
 M_BOOTSTRAP_ARGUMENTS='פרטי ההתקנה אינם תקינים. צריך להדביק שוב את משפט ההתקנה המקורי.' # install.mac.BOOTSTRAP_ARGUMENTS
 M_RUN_AS_ROOT='צריך להפעיל את ההתקנה מתוך החשבון הרגיל שלך במחשב.' # install.mac.RUN_AS_ROOT

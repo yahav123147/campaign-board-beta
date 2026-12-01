@@ -95,7 +95,7 @@ $Messages['win.wsl.blocked'] = [Text.Encoding]::UTF8.GetString([Convert]::FromBa
 $Messages['win.wsl.ok'] = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('15DXpNep16gg15zXlNek16LXmdecINeQ16og15vXnNeZINeU15TXqNem15Qg16nXnCDXlNeR15XXqNeTOiDXnteq15DXmded'))
 $Messages['win.wsl.policy'] = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('15TXkNeo15LXldefINep157XoNeU15wg15DXqiDXlNee15fXqdeRINeX15XXodedINeQ16og15vXnNeZINeU15TXqNem15Qg16nXnCDXlNeR15XXqNeTLiDXkdee15fXqdeRINeb15bXlCDXkNeZINeQ16TXqdeoINec15TXqten15nXnyDXkNeqINeU15HXldeo15M='))
 $Messages['win.wsl.unknown'] = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('15zXkCDXlNem15zXl9eq15kg15zXkdeT15XXpyDXkNedINeQ16TXqdeoINec15TXpNei15nXnCDXkNeqINeb15zXmSDXlNeU16jXpteUINep15wg15TXkdeV16jXkw=='))
-$Endpoints = @('api.anthropic.com', 'cdn.playwright.dev', 'claude.ai', 'downloads.claude.ai', 'files.pythonhosted.org', 'github.com', 'nodejs.org', 'objects.githubusercontent.com', 'playwright.download.prss.microsoft.com', 'pypi.org', 'raw.githubusercontent.com', 'registry.npmjs.org', 'release-assets.githubusercontent.com')
+$Endpoints = @('api.anthropic.com', 'cdn.playwright.dev', 'claude.ai', 'downloads.claude.ai', 'files.pythonhosted.org', 'github.com', 'nodejs.org', 'objects.githubusercontent.com', 'playwright.download.prss.microsoft.com', 'pypi.org', 'raw.githubusercontent.com', 'registry.npmjs.org', 'release-assets.githubusercontent.com', 'releases.ubuntu.com', 'storage.googleapis.com')
 $MozillaRoots = @{}
 $MozillaKeyIds = @{}
 $MozillaRoots['018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05'] = $true

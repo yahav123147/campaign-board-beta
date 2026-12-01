@@ -14,3 +14,7 @@ api.anthropic.com both
 downloads.claude.ai both
 cdn.playwright.dev both
 playwright.download.prss.microsoft.com both
+# Playwright's Chrome for Testing downloads redirect from cdn.playwright.dev here (HTTP 307).
+storage.googleapis.com both
+# WSL's DistributionInfo.json points Ubuntu-24.04 (amd64) at this host (direct, no redirect).
+releases.ubuntu.com windows
