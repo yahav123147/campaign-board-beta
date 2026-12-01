@@ -380,6 +380,19 @@ const link=fs.link; fs.link=async(...args)=>{await link(...args); process.kill(p
       statfs: async () => ({ bavail: 14 * 2 ** 30, bsize: 1 }) })).status).toBe(allowed ? "warn" : "fail");
   });
 
+  // Claude Code on macOS finds its login in the Keychain by the USER account
+  // name; without USER, `claude auth status` reports loggedIn false even for a
+  // logged-in buyer (Job M part 2 on macos-15-intel, beta 46599883479).
+  it.each([["unset"], ["foreign"]])("gives doctor the real account USER and LOGNAME when the caller's is %s", (mode) => {
+    if (mode === "unset") { delete env.USER; delete env.LOGNAME; }
+    else { env.USER = "someone-else"; env.LOGNAME = "someone-else"; }
+    result(command("doctor"), "DOCTOR_OK");
+    const received = JSON.parse(read(path.join(base, "doctor-call.json"))).env;
+    const account = os.userInfo().username;
+    expect(received.USER).toBe(account);
+    expect(received.LOGNAME).toBe(account);
+  });
+
   it("maps temporary-file creation failure to the sole doctor failure line", () => {
     fake("doctor_mktemp", 'echo "private mktemp diagnostic" >&2; exit 1');
     const r = command("doctor"); result(r, "DOCTOR_FAIL", 20);

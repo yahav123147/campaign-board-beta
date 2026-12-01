@@ -22,6 +22,12 @@ cb_finish_init() {
     for cb_name in TMPDIR CURL_CA_BUNDLE SSL_CERT_FILE NODE_EXTRA_CA_CERTS npm_config_cafile REQUESTS_CA_BUNDLE CAMPAIGN_COUNCIL_CLAUDE_BIN; do
         [ -z "${!cb_name-}" ] || cb_env[${#cb_env[@]}]="$cb_name=${!cb_name}"
     done
+    # Claude Code on macOS looks up its login in the Keychain by USER; without
+    # it a logged-in buyer reads as logged out. Taken from the account itself,
+    # never from the caller's environment.
+    cb_name=$(/usr/bin/id -un) || return 2
+    [[ $cb_name =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] || return 2
+    cb_env+=("USER=$cb_name" "LOGNAME=$cb_name")
     # Keep the existing hosted-runner resource rule through env -i. Standard
     # Apple silicon runners have less memory than the buyer minimum. Both
     # controls are required; ordinary Mac and all Linux environments stay as-is.
