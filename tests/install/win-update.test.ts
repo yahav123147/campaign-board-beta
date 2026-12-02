@@ -784,10 +784,25 @@ describe.skipIf(!capable)('Update launcher compatibility', { timeout: 120000 }, 
     await fs.writeFile(f.journal, valid); result(await run(['finish-done', f.newX], f.env), 'UPDATE_DONE', 0);
     const child = h.start(); await waitFile(path.join(f.dir, 'server-started')); child.kill('SIGTERM'); await new Promise(r => child.once('exit', r));
   });
-  it('a real launcher started during advance refuses at the maintenance gate', async () => {
+  it('the frozen v0.1.0 launcher started during advance refuses at the maintenance gate', async () => {
+    // During the update away from v0.1.0 the live folder still holds the old launcher,
+    // whose generic line cannot change for installed buyers.
     const f = await fixture(undefined, {}, true), h = await launchHarness(f); await paused(f, 'planned');
     const r = await h.launch(); expect(r.code, r.stdout + r.stderr).toBe(10);
     expect(r.stdout).toContain(JSON.parse(await fs.readFile(path.join(root, 'install/messages-he.json'), 'utf8'))['ops.uninstall_in_progress']);
+    await expect(fs.stat(path.join(f.dir, 'server-started'))).rejects.toThrow();
+  });
+  it('the current launcher shows the update line while the update holds the maintenance gate', async () => {
+    const f = await fixture(undefined, {}, true), h = await launchHarness(f);
+    result(await f.advance(), 'UPDATE_ADVANCED', 0); result(await run(['finish-done', f.newX], f.env), 'UPDATE_DONE', 0);
+    // Hold the updater's first exclusive lock (the account home inode), as advance does.
+    const holder = spawn('/usr/bin/perl', ['-MFcntl=:flock', '-e', 'open(my $f,"<",$ARGV[0]) or die; flock($f,LOCK_EX) or die; $|=1; print "locked\\n"; sleep 60', f.home], { stdio: ['ignore', 'pipe', 'ignore'] });
+    children.push(holder);
+    await new Promise<void>((resolve, reject) => { holder.stdout!.once('data', () => resolve()); holder.once('exit', c => reject(new Error('lock holder exited ' + c))); });
+    const r = await h.launch(); expect(r.code, r.stdout + r.stderr).toBe(10);
+    const catalog = JSON.parse(await fs.readFile(path.join(root, 'install/messages-he.json'), 'utf8'));
+    expect(r.stdout).toContain(catalog['launcher.win.update_in_progress']);
+    expect(r.stdout).not.toContain(catalog['ops.uninstall_in_progress']);
     await expect(fs.stat(path.join(f.dir, 'server-started'))).rejects.toThrow();
   });
 });

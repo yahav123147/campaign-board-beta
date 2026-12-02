@@ -50,8 +50,11 @@ source "$cb_board_root/install/lib/server.sh" || exit 20
 cb_account_home=$(cb_tools_account_home) || { cb_message launcher.failed; exit 20; }
 cb_state=$(cb_home) || exit 20
 cb_maintenance_lock shared no; cb_gate_rc=$?
+# In supported Windows flows only the updater holds the exclusive maintenance
+# gate (install/wsl/update.py advance, and finish-done from doctor). A future
+# Windows uninstall that takes it must branch here, not reuse the update line.
 case "$cb_gate_rc" in
-    0) ;; 30) cb_message ops.uninstall_in_progress; exit 10 ;;
+    0) ;; 30) cb_message launcher.win.update_in_progress; exit 10 ;;
     *) cb_message launcher.failed; exit 20 ;;
 esac
 # A journal remains until the new release's doctor confirms this exact HEAD.

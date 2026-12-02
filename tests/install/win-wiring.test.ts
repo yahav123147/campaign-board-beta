@@ -99,7 +99,8 @@ describe('Windows round-one guide routing', () => {
     const guide = await read('INSTALL-WITH-CLAUDE-WINDOWS.md');
     const first = guide.split('1. Run')[1].split('\n2.')[0];
     for (const code of ['STATUS_EMPTY', 'STATUS_READY', 'STATUS_RUNNING', 'STATUS_ENABLED', 'STATUS_CANCELLED', 'STATUS_FAILED', 'WSL_PRESENT']) expect(first).toContain(code);
-    expect(first).toContain("יקפוץ חלון שמבקש אישור: לחץ 'כן' (או 'Yes')");
+    // WSL may already be present (WSL_PRESENT), so the consent line must not promise a prompt.
+    expect(first).toContain("ייתכן שיקפוץ חלון שמבקש אישור: אם הוא קופץ, לחץ 'כן' (או 'Yes')");
     const second = guide.split('2. Run')[1].split('\n3.')[0];
     expect(second).toContain('WSL_MISSING'); expect(second).toContain('consent');
     const fourth = guide.split('4. Ask')[1].split('\n5.')[0];
