@@ -13,6 +13,33 @@ const ensure = (condition, code) => { if (!condition) throw new Error(code); };
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const quotePS = value => "'" + value.replaceAll("'", "''") + "'";
 const PS = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command'];
+export function unreadablePids(text) {
+  const pids = new Set();
+  for (const line of text.split(/\r?\n/)) {
+    const match = /^@@diag update reason=proc-unreadable pid=([1-9][0-9]*)(?: [^\r\n]*)?$/.exec(line);
+    if (match && Number(match[1]) <= 2147483647) pids.add(Number(match[1]));
+  }
+  return [...pids].slice(0, 8);
+}
+
+export async function probeUnreadable({ root, capture, emit, env, name, pid, pids = [pid] }) {
+  try {
+    ensure(/^[a-z_][a-z0-9_-]{0,31}$/.test(name), 'CI_LINUX_NAME_INVALID');
+    ensure(pids.length > 0 && pids.length <= 8 && pids.every(value => Number.isInteger(value) && value > 0 && value <= 2147483647), 'CI_UNREADABLE_PID');
+    pid = pids[0];
+    const stdin = await fs.readFile(path.join(root, 'scripts/ci-windows-install-unreadable-probe.py'), 'utf8');
+    const result = await capture({ step: 'unreadable-probe', executable: 'wsl.exe',
+      args: ['-d', 'Ubuntu-24.04', '-u', 'root', '--exec', '/usr/bin/env', '-i', '/usr/bin/python3', '-I', '-', pids.join(','), name],
+      stdin, timeoutMs: 60000, env: { ...productEnvironment(env, 'board'), WSL_UTF8: '1', WSLENV: '' } });
+    for (const line of (result.stdout || '').split(/\r?\n/)) {
+      if (/^@@ci unreadable pid=[1-9][0-9]* [A-Za-z0-9_]+=/.test(line)) emit(line);
+    }
+    ensure(result.exitCode === 0 && !result.timedOut && !result.truncated, 'CI_UNREADABLE_PROBE_FAILED');
+  } catch {
+    // Evidence must never replace the original advance refusal.
+    emit(`@@ci unreadable pid=${pid} probe=unavailable`);
+  }
+}
 export function verifyPublishedZip(bytes, expected = PUBLISHED.sha256) {
   ensure(/^[a-f0-9]{64}$/.test(expected) && digest(bytes) === expected, 'CI_PUBLISHED_SHA256');
 }
@@ -153,6 +180,16 @@ export function createUpdateActions({ root, directory, env, capture, emit, base,
   };
   return async (action, context) => {
     switch (action) {
+      case 'advance-diagnostics': {
+        try { await base(action, context); }
+        finally {
+          // The worker's diagnostics live here, not in board wait's stdout.
+          const text = await fs.readFile(path.join(state, 'advance.stderr.log'), 'utf8').catch(() => '');
+          const pids = unreadablePids(text);
+          if (pids.length) await probeUnreadable({ root, capture, emit, env, name: context.name, pids });
+        }
+        return;
+      }
       case 'release': {
         // Download exactly once; all three clean installations consume the same verified bytes.
         if (!assets.published) {

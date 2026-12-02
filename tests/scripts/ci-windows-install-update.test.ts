@@ -6,7 +6,130 @@ import { expect, it } from 'vitest';
 import yaml from 'js-yaml';
 import { selectMode, runInstallation } from '../../scripts/ci-windows-install.mjs';
 import { PUBLISHED, verifyPublishedZip, publishedBootstrap, assertSnapshot, assertPreserved,
-  createUpdateActions, runPublishedUpdate, crashEnvironment, runUpdateLeg, downloadSpec } from '../../scripts/ci-windows-install-update.mjs';
+  createUpdateActions, runPublishedUpdate, crashEnvironment, runUpdateLeg, downloadSpec,
+  unreadablePids, probeUnreadable } from '../../scripts/ci-windows-install-update.mjs';
+
+it('extracts only bounded positive PIDs from proc-unreadable diagnostic lines', () => {
+  const line = '@@diag update reason=proc-unreadable pid=6514 comm=unknown inode=0';
+  expect(unreadablePids(line + '\r\n' + line + '\n@@diag update reason=proc-unreadable pid=1')).toEqual([6514, 1]);
+  for (const invalid of ['0', '-1', '01', '2147483648', '9007199254740993', '12;id', '12x']) {
+    expect(unreadablePids(line.replace('6514', invalid))).toEqual([]);
+  }
+  expect(unreadablePids('prefix ' + line + '\n' + line.replace('proc-unreadable', 'folder-use'))).toEqual([]);
+});
+
+it.each(['ok', 'timeout', 'exit', 'throw'])('probes unreadable processes as root over stdin (%s)', async mode => {
+  const calls: any[] = [], logs: string[] = [];
+  await probeUnreadable({ root: process.cwd(), env: {}, name: 'runner', pid: 6514,
+    emit: (line: string) => logs.push(line), capture: async (spec: any) => {
+      calls.push(spec);
+      if (mode === 'throw') throw Error('capture failed');
+      return {stdout:'@@ci unreadable pid=6514 Name=(sd-pam)\n', exitCode:mode === 'exit' ? 1 : 0, timedOut:mode === 'timeout'};
+    } });
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toMatchObject({ executable:'wsl.exe', timeoutMs:60000,
+    args:['-d','Ubuntu-24.04','-u','root','--exec','/usr/bin/env','-i','/usr/bin/python3','-I','-','6514','runner'],
+    env:{WSL_UTF8:'1',WSLENV:''} });
+  expect(calls[0].stdin).toBe(await fs.readFile('scripts/ci-windows-install-unreadable-probe.py','utf8'));
+  if (mode === 'ok') expect(logs).toEqual(['@@ci unreadable pid=6514 Name=(sd-pam)']);
+  else expect(logs.at(-1)).toBe('@@ci unreadable pid=6514 probe=unavailable');
+});
+
+it('collects worker stderr evidence before propagating the original diagnostics error', async () => {
+  const f = await actionFixture();
+  try {
+    await fs.mkdir(f.directory + '/CampaignBoard');
+    await fs.writeFile(f.directory + '/CampaignBoard/advance.stderr.log', '@@diag update reason=proc-unreadable pid=6514 comm=unknown inode=0\n');
+    f.options.base = async () => { throw Error('original failure'); };
+    await expect(createUpdateActions(f.options)('advance-diagnostics', f.context)).rejects.toThrow('original failure');
+    expect(f.calls.map(c => c.step)).toEqual(['unreadable-probe']);
+    expect(f.calls[0].args.at(-2)).toBe('6514');
+  } finally { await fs.rm(f.directory, {recursive:true,force:true}); }
+});
+
+it('prints process and ancestor evidence, counts only board fds, and tolerates vanished processes', async () => {
+  const code = String.raw`
+import pathlib,runpy,tempfile,types
+from unittest.mock import patch
+probe=runpy.run_path('scripts/ci-windows-install-unreadable-probe.py')['probe']
+with tempfile.TemporaryDirectory() as tmp:
+    root=pathlib.Path(tmp); proc=root/'proc'; board=root/'home with spaces/campaign-board'
+    proc.mkdir(); (proc/'uptime').write_text('12345.67 999.00\n')
+    for pid,parent in ((6514,12),(12,1),(1,0)):
+        p=proc/str(pid); (p/'fd').mkdir(parents=True)
+        (p/'status').write_text(f'Name:\t(sd-pam)\nPPid:\t{parent}\nUid:\t1000 1000 1000 1000\nGid:\t1000 1000 1000 1000\nNoNewPrivs:\t0\nSeccomp:\t2\nCapInh:\t0000\nCapPrm:\t0001\nCapEff:\t0001\nCapBnd:\tffff\nCapAmb:\t0000\n')
+        (p/'stat').write_text(f'{pid} (name with ) space) S {parent} 0 0 0 0 4194560 ' + '0 '*12 + '777\n')
+        (p/'ns').mkdir(); (p/'ns/user').symlink_to('user:[4026531837]'); (p/'ns/pid').symlink_to('pid:[4026531836]')
+        (p/'comm').write_text('(sd-pam)\n')
+        (p/'cmdline').write_bytes(b'program\0--argument\0line\nbreak\0')
+        (p/'exe').symlink_to('/usr/bin/program'); (p/'cwd').symlink_to(board)
+        for fd,target in enumerate([str(board/'file'),str(board/'removed')+' (deleted)',str(board)+'-other/file','socket:[1]']):
+            (p/'fd'/str(fd)).symlink_to(target)
+    lines=[]; probe(6514,board,proc,lines.append)
+    for pid in (6514,12,1):
+        prefix=f'@@ci unreadable pid={pid} '
+        assert prefix+'board_fds=2' in lines, lines
+        assert prefix+'stat_flags=4194560' in lines
+        assert prefix+'stat_starttime=777' in lines
+        assert prefix+'uptime=12345.67 999.00' in lines
+        assert prefix+'ns_user=user:[4026531837]' in lines
+        assert prefix+'ns_pid=pid:[4026531836]' in lines
+        for field in ('proc_uid','proc_gid','status_uid','status_gid','CapInh','CapPrm','CapEff','CapBnd','CapAmb'):
+            assert any(line.startswith(prefix+field+'=') for line in lines)
+        assert not any(' Dumpable=' in line for line in lines)
+        assert prefix+'cmdline=program --argument line\\nbreak ' in lines
+        for field in ('Name','PPid','Uid','Gid','NoNewPrivs','Seccomp','comm','exe','cwd'):
+            assert any(line.startswith(prefix+field+'=') for line in lines)
+    assert all('\n' not in line for line in lines)
+    lines=[]; probe(999,board,proc,lines.append)
+    assert '@@ci unreadable pid=999 gone=1' in lines
+    assert '@@ci unreadable pid=6514 CapPrm=0001' in lines
+    assert '@@ci unreadable pid=12 PPid=1' in lines
+    # Root-owned status alone qualifies; effective root and ordinary users do not.
+    for pid,uid,caps in ((20,1000,'0'),(21,0,'1'),(22,1000,'0')):
+        p=proc/str(pid); p.mkdir()
+        (p/'status').write_text(f'Name: candidate\nPPid: 1\nUid: 1000 {uid} 1000 1000\nCapPrm: {caps}\n')
+    original=pathlib.Path.stat
+    def owner(p,*args,**kwargs):
+        if p == proc/'20': return types.SimpleNamespace(st_uid=1000,st_gid=1000,st_mode=0o40755)
+        if p.name=='status': return types.SimpleNamespace(st_uid=0 if p.parent.name=='20' else 1000,st_gid=0)
+        return original(p,*args,**kwargs)
+    with patch.object(pathlib.Path,'stat',owner):
+        lines=[]; probe(999,board,proc,lines.append)
+    assert '@@ci unreadable pid=20 status_uid=0' in lines
+    assert '@@ci unreadable pid=20 status_gid=0' in lines
+    assert '@@ci unreadable pid=20 proc_uid=1000' in lines
+    assert '@@ci unreadable pid=20 proc_gid=1000' in lines
+    assert not any('pid=21 ' in line or 'pid=22 ' in line for line in lines)
+    for pid in range(30,50):
+        p=proc/str(pid); p.mkdir(); (p/'status').write_text('PPid: 1\nUid: 1000 1000 1000 1000\nCapPrm: 1\n')
+    lines=[]; probe(999,board,proc,lines.append)
+    detailed={line.split()[2] for line in lines if ' gone=' in line}
+    assert len(detailed)==8, detailed
+    assert any('limit=pids' in line for line in lines), lines
+    # The cooperative deadline also bounds a long sweep.
+    tick=iter(range(1000))
+    lines=[]; probe(999,board,proc,lines.append,clock=lambda:next(tick),budget=2)
+    assert any('limit=time' in line for line in lines), lines
+print('ok')
+`;
+  const result = await promisify(execFile)('python3', ['-I','-c',code]);
+  expect(result.stdout).toBe('ok\n');
+});
+
+
+it('uses one bounded invocation for all unreadable refusals', async () => {
+  const f = await actionFixture();
+  try {
+    await fs.mkdir(f.directory + '/CampaignBoard');
+    await fs.writeFile(f.directory + '/CampaignBoard/advance.stderr.log', Array.from({length:20}, (_, i) =>
+      `@@diag update reason=proc-unreadable pid=${100 + i}`).join('\n'));
+    await createUpdateActions(f.options)('advance-diagnostics', f.context);
+    expect(f.calls).toHaveLength(1);
+    expect(f.calls[0].timeoutMs).toBe(60000);
+    expect(f.calls[0].args.at(-2)).toBe('100,101,102,103,104,105,106,107');
+  } finally { await fs.rm(f.directory, {recursive:true,force:true}); }
+});
 
 it('parses update modes strictly without changing Job A', () => {
   expect(selectMode([])).toBe('a');
