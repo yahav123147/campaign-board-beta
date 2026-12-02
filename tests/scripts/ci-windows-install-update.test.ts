@@ -604,10 +604,12 @@ with tempfile.TemporaryDirectory() as tmp:
         except ValueError: pass
         assert len(kills)==1
         shutil.rmtree(proc/'41'); shutil.rmtree(proc/'46')
-        for invalid in ['42 (test) S 1 '+'0 '*17+'51\n', '42 (test) Z 1 '+'0 '*17+'50\n']:
-            (proc/'42/stat').write_text(invalid)
-            try: u['survivor'](home,proc=proc); assert False, 'stale server'
-            except ValueError: pass
+        (proc/'42/stat').write_text('42 (test) S 1 '+'0 '*17+'51\n')
+        try: u['survivor'](home,proc=proc); assert False, 'stale server'
+        except ValueError: pass
+        # A zombie (exited, not yet reaped) is reported as gone, not a survivor.
+        (proc/'42/stat').write_text('42 (test) Z 1 '+'0 '*17+'50\n')
+        assert u['survivor'](home,proc=proc) == dict(proof,server='gone')
         shutil.rmtree(proc/'42')
         gone=dict(proof,server='gone')
         assert u['survivor'](home,proc=proc) == gone

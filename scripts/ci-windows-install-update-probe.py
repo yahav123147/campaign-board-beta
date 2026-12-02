@@ -128,6 +128,9 @@ def survivor(home, kill_launcher=False, proc=Path('/proc')):
         identity = process_identity(record['pid'], proc)
     except (FileNotFoundError, ProcessLookupError):
         return dict(proof, server='gone')
+    if identity is None:
+        # A zombie (exited, not yet reaped) is gone too, not a surviving server.
+        return dict(proof, server='gone')
     if identity != record['started']:
         raise ValueError('server did not survive')
     return proof
