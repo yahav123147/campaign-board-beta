@@ -878,7 +878,10 @@ class Update:
             def systemd_user(item):
                 try:
                     status = dict(line.split(':', 1) for line in (item / 'status').read_text().splitlines() if ':' in line)
+                    # A non-dumpable impersonator has root-owned status even
+                    # when its proc directory and reported Uids match the user.
                     if (item.stat().st_uid != os.getuid() or
+                            (item / 'status').stat().st_uid != os.getuid() or
                             status.get('Name', '').removeprefix('\t') != 'systemd' or
                             status.get('PPid', '').strip() != '1' or
                             status.get('Uid', '').split() != [str(os.getuid())] * 4 or

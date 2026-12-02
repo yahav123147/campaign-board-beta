@@ -236,7 +236,7 @@ it.each([['1', '1', true], ['1', '', false], ['', '1', false], ['', '', false]])
 
 it('executes the evidence probe against real files, including tracked bytes and the crash boundary', async () => {
   const code = String.raw`
-import hashlib,json,pathlib,runpy,tempfile
+import hashlib,json,os,pathlib,runpy,tempfile
 m=runpy.run_path('scripts/ci-windows-install-update-probe.py')
 probe=m['probe']; sha=m['sha']
 with tempfile.TemporaryDirectory() as tmp:
@@ -251,7 +251,10 @@ with tempfile.TemporaryDirectory() as tmp:
     (live/'tracked.txt').write_text('release bytes')
     tree={'tracked.txt':[sha(b'release bytes'),False]}
     (state/('ci-tracked-'+old+'.json')).write_text(json.dumps(tree))
+    os.umask(0o022)
     before=probe('seed',home,'o/r',old,old)
+    assert (live/'runs').stat().st_mode & 0o777 == 0o700
+    assert (live/'runs/ci-update-finished/run.json').stat().st_mode & 0o777 == 0o600
     assert before['head']==old and before['trackedClean'] and before['modules']==before['modulesExpected']
     assert before['noUpdateFolders']
     assert json.loads((live/'runs/ci-update-finished/run.json').read_text())['stages'][0]['status']=='done'
@@ -279,8 +282,9 @@ print('ok')
   expect(result.stdout).toBe('ok\n');
 });
 
-it.each(['normal','fail','crash','survivor'])('runs the shared installation driver with real update orchestration (%s)', async mode => {
-  const fail=mode==='fail', crash=mode==='crash', survivor=mode==='survivor'; let armed=false;
+it.each(['normal','fail','crash','survivor','doctor-fail','doctor-timeout'])('runs the shared installation driver with real update orchestration (%s)', async mode => {
+  const doctorFailure=mode.startsWith('doctor-');
+  const fail=mode==='fail' || doctorFailure, crash=mode==='crash', survivor=mode==='survivor'; let armed=false;
   const events: string[] = [], calls: any[] = [], rows: any[] = [];
   let time = 0, doctor = 0, advance = 0, clone = 0, answers = 0, provision = 0, checks = 0;
   const advances=crash?['need-user/UPDATE_BOARD_OPEN','fail/PROTOCOL_ERROR','need-user/UPDATE_ROLLED_BACK','ok/UPDATE_ADVANCED']:survivor?['need-user/UPDATE_BOARD_OPEN','need-user/UPDATE_BOARD_OPEN','ok/UPDATE_ADVANCED']:['need-user/UPDATE_BOARD_OPEN','ok/UPDATE_ADVANCED'];
@@ -298,7 +302,7 @@ it.each(['normal','fail','crash','survivor'])('runs the shared installation driv
       calls.push(spec); time += 10;
       let pair = pairs[spec.step];
       if (spec.operation === 'start') pair = 'start/WORKER_STARTED';
-      else if (spec.step === 'doctor') pair = doctor++ === 0 ? 'fail/DOCTOR_FAIL' : 'ok/DOCTOR_OK';
+      else if (spec.step === 'doctor') pair = doctor++ === 0 ? 'fail/DOCTOR_FAIL' : doctorFailure && doctor > 2 ? (mode === 'doctor-timeout' ? 'fail/STEP_TIMEOUT' : 'fail/DOCTOR_FAIL') : 'ok/DOCTOR_OK';
       else if (spec.step === 'advance') pair = advances[advance++];
       else if (spec.step === 'update-check') pair = crash && checks++ > 0 ? 'need-user/UPDATE_JOURNAL_PENDING' : 'ok/UPDATE_AVAILABLE';
       else if (spec.step === 'provision') pair = provision++===0?'ok/WSLCONF_UPDATED':'skip/WSLCONF_PRESENT';
@@ -311,7 +315,7 @@ it.each(['normal','fail','crash','survivor'])('runs the shared installation driv
     actions: async (action: string) => {
       events.push(action);
       if(action==='arm-crash')armed=true; if(action==='disarm-crash')armed=false;
-      if (fail && action === 'assert-done') throw new Error('CI_LAUNCH_GATE_CLOSED');
+      if (mode === 'fail' && action === 'assert-done') throw new Error('CI_LAUNCH_GATE_CLOSED');
       if (action === 'release') return { commit: PUBLISHED.commit, nextCommit: 'e'.repeat(40), curlPrefix: 'fake' };
       if (action === 'linux-user') return 'runner';
     },
@@ -319,6 +323,11 @@ it.each(['normal','fail','crash','survivor'])('runs the shared installation driv
   });
   expect(result).toBe(fail ? 1 : 0);
   expect(events.at(-1)).toBe('cleanup');
+  expect(events.filter(e => e === 'doctor-diagnostics')).toHaveLength(doctorFailure ? 2 : 1);
+  if (doctorFailure) {
+    expect(events).not.toContain('assert-done');
+    expect(events.lastIndexOf('doctor-diagnostics')).toBeLessThan(events.indexOf('cleanup'));
+  }
   expect(events.filter(e => e === 'advance-diagnostics')).toHaveLength(crash ? 3 : survivor ? 2 : 1);
   expect(events).not.toContain('preview-fixture');
   expect(calls.filter(c => c.step === 'source').map(c => c.args.at(-1))).toEqual([
@@ -329,7 +338,8 @@ it.each(['normal','fail','crash','survivor'])('runs the shared installation driv
   expect(armedCalls).toHaveLength(crash?1:0);
   if(crash)expect(armedCalls[0]).toMatchObject({step:'advance',operation:'start'});
   if(survivor)expect(calls.filter(c=>c.args.some((a:string)=>a.includes('--stop-board')))).toHaveLength(1);
-  if (fail) expect(rows.at(-1).got).toBe('CI_LAUNCH_GATE_CLOSED');
+  if (mode === 'fail') expect(rows.at(-1).got).toBe('CI_LAUNCH_GATE_CLOSED');
+  if (doctorFailure) expect(rows.at(-1).got).toBe(mode === 'doctor-timeout' ? 'fail/STEP_TIMEOUT' : 'fail/DOCTOR_FAIL');
 });
 
 it('rejects forward recovery at the pre-swap crash boundary', async () => {

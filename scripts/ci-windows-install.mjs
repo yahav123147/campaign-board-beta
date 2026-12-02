@@ -565,7 +565,15 @@ export async function runInstallation({ platform, env, runner, actions, clock, e
     // Filter mode measures intercepted sessions across the whole start/wait cycle.
     const measured = filter && FILTER_PHASES.includes(step);
     if (measured) { context.filterStep = step; await effect('filter-before-phase'); }
-    const terminal = await runWorker(step, accepted, args);
+    const doctorEvidence = async () => {
+      if (step !== 'doctor' || a2) return;
+      try { await actions('doctor-diagnostics', context); }
+      catch { emit('@@ci doctor diagnostics=unavailable'); }
+    };
+    let terminal;
+    try { terminal = await runWorker(step, accepted, args); }
+    catch (error) { await doctorEvidence(); throw error; }
+    if (terminal.status === 'fail') await doctorEvidence();
     if (measured) await effect('filter-after-phase');
     return terminal;
   };
@@ -782,9 +790,9 @@ export function createActions({ root, directory, env, capture, emit, request = f
   };
   const rootShell = (step, script) => raw(step, 'wsl.exe', [...ROOT_ARGS, script]);
   // Account paths come from getent, never Windows HOME or interpolated shell text.
-  const doctorLog = (step, name) => raw(step, 'wsl.exe', ['-d', 'Ubuntu-24.04', '-u', name,
+  const doctorLog = (step, name, tail = false) => raw(step, 'wsl.exe', ['-d', 'Ubuntu-24.04', '-u', name,
     '--exec', '/usr/bin/env', '-i', '/usr/bin/bash', '--norc', '-c',
-    'account=$(/usr/bin/id -un); home=$(/usr/bin/getent passwd "$account" | /usr/bin/cut -d: -f6); log="$home/.campaign-board/logs/doctor.log"; if [ -f "$log" ]; then /usr/bin/cat "$log"; fi']);
+    'account=$(/usr/bin/id -un); home=$(/usr/bin/getent passwd "$account" | /usr/bin/cut -d: -f6); log="$home/.campaign-board/logs/doctor.log"; if [ -f "$log" ]; then ' + (tail ? '/usr/bin/tail -c 65536 --' : '/usr/bin/cat') + ' "$log"; fi']);
   const checkedPS = async (step, body, timeoutMs) => {
     const result = await powershell(step, body, timeoutMs);
     ensure(!result.timedOut && result.exitCode === 0 && !result.truncated, 'CI_CHECK_FAILED'); return result.stdout;
@@ -895,6 +903,29 @@ export function createActions({ root, directory, env, capture, emit, request = f
       case 'answers-gone': ensure(!(await fs.stat(path.join(state, 'answers.json')).then(() => true, error => {
         if (error?.code === 'ENOENT') return false; throw error;
       })), 'CI_ANSWERS_LEFT'); return;
+      case 'doctor-diagnostics': {
+        ensure(full(/^[a-z_][a-z0-9_-]{0,31}$/, context.name), 'CI_LINUX_NAME_INVALID');
+        const log = await doctorLog(action, context.name, true);
+        // Linux run.sh's private stderr log and the appended JSON report share
+        // logs/doctor.log. Read once as the account, before any cleanup.
+        let report, entry;
+        for (const line of log.split(/\r?\n/).reverse()) {
+          try {
+            const value = JSON.parse(line);
+            if (value?.schema === 1 && typeof value.ok === 'boolean' && Array.isArray(value.checks)) {
+              report = value; entry = line; break;
+            }
+          } catch { /* A partial tail or private stderr is not a JSON report. */ }
+        }
+        emit('@@ci doctor-last-json (last retained entry; may predate this attempt)');
+        emit(entry ? redactTail(entry, env.USERPROFILE) : '(unavailable)');
+        // Keep validated check identities useful even if a private summary
+        // causes the whole JSON line to be redacted by Job A's tail filter.
+        const ids = report?.checks?.filter(check => check?.status === 'fail').map(check => check.id);
+        if (ids?.every(id => full(/^[a-z0-9-]{1,40}$/, id))) emit('@@ci doctor-failures=' + ids.join(','));
+        evidenceTail(log, '@@ci doctor-run-log: ', 40, env.USERPROFILE, emit);
+        return;
+      }
       case 'doctor-baseline': {
         doctorBaseline = undefined;
         const log = await doctorLog(action, context.name);

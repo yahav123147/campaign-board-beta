@@ -478,9 +478,15 @@ os.readlink=unreadable`);
     await expect(fs.stat(f.journal)).rejects.toThrow();
     expect((await fs.readdir(f.home)).filter(n => n.startsWith('.campaign-board-update-'))).toEqual([]);
   });
-  it.each(['usr-lib', 'lib', 'different-parent', 'extra-arg', 'joined-args', 'wrong-comm', 'padded-comm', 'other-uid', 'unreadable-parent', 'unreadable-stat', 'missing-parent'])('allows only the systemd user manager PAM helper (%s)', async mode => {
+  it.each(['usr-lib', 'lib', 'different-parent', 'parent-not-init', 'parent-wrong-name', 'parent-mixed-uids', 'extra-arg', 'joined-args', 'wrong-comm', 'padded-comm', 'other-uid', 'unreadable-parent', 'unreadable-stat', 'missing-parent'])('allows only the systemd user manager PAM helper (%s)', async mode => {
     const f = await fixture(), proc = await fakeProc(f);
-    const parent = await systemdUser(proc, 90002, f.live);
+    const parent = await systemdUser(proc, 90002, f.live, '', mode === 'parent-not-init' ? 42 : 1);
+    if (['parent-wrong-name', 'parent-mixed-uids'].includes(mode)) {
+      const status = await fs.readFile(path.join(parent, 'status'), 'utf8');
+      await fs.writeFile(path.join(parent, 'status'), mode === 'parent-wrong-name'
+        ? status.replace('Name:\tsystemd', 'Name:\teditor')
+        : status.replace(/Uid:.*\n/, `Uid:\t${process.getuid!()}\t0\t${process.getuid!()}\t${process.getuid!()}\n`));
+    }
     const p = await procProcess(proc, 90001, f.live, '', 90002);
     await fs.writeFile(path.join(p, 'comm'), mode === 'wrong-comm' ? 'helper\n' : mode === 'padded-comm' ? ' (sd-pam)\n' : '(sd-pam)\n');
     const command = mode === 'lib' ? '/lib/systemd/systemd\0--user\0' : mode === 'different-parent' ? '/usr/bin/sleep\0forever\0' : mode === 'extra-arg' ? '/usr/lib/systemd/systemd\0--user\0--extra\0' : mode === 'joined-args' ? '/usr/lib/systemd/systemd --user\0' : '/usr/lib/systemd/systemd\0--user\0';
@@ -506,14 +512,16 @@ Path.stat=owner`);
     if (allowed) {
       expect(r.stderr).toContain('reason=proc-exempt-sd-pam pid=90001');
       expect(r.stderr).not.toContain('reason=proc-unreadable');
+    } else if (['parent-not-init', 'parent-wrong-name', 'parent-mixed-uids'].includes(mode)) {
+      expect(r.stderr).toContain('reason=proc-unreadable pid=90001');
     }
   });
-  it.each(['usr-lib', 'lib', 'manager-only', 'parent-not-init', 'extra-arg', 'joined-args', 'wrong-name', 'padded-name', 'generic', 'mixed-uids', 'missing-status', 'unreadable-status', 'unreadable-command', 'cwd', 'exe', 'fd', 'maps', 'port'])('checks a capability-holding systemd user manager and PAM child (%s)', async mode => {
+  it.each(['usr-lib', 'lib', 'manager-only', 'user-owned-status', 'root-owned-status', 'parent-not-init', 'extra-arg', 'joined-args', 'wrong-name', 'padded-name', 'generic', 'mixed-uids', 'missing-status', 'unreadable-status', 'unreadable-command', 'cwd', 'exe', 'fd', 'maps', 'port'])('checks a capability-holding systemd user manager and PAM child (%s)', async mode => {
     const f = await fixture(), proc = await fakeProc(f);
     const manager = await systemdUser(proc, 90002, f.live, mode, mode === 'parent-not-init' ? 42 : 1);
     const pam = await procProcess(proc, 90001, f.live, '', 90002);
     await fs.writeFile(path.join(pam, 'comm'), '(sd-pam)\n');
-    if (['manager-only', 'generic'].includes(mode)) await fs.rm(pam, { recursive: true });
+    if (['manager-only', 'generic', 'user-owned-status', 'root-owned-status'].includes(mode)) await fs.rm(pam, { recursive: true });
     if (['wrong-name', 'padded-name', 'generic', 'mixed-uids'].includes(mode)) {
       let status = await fs.readFile(path.join(manager, 'status'), 'utf8');
       if (mode === 'mixed-uids') status = status.replace(/Uid:.*\n/, `Uid:\t${process.getuid!()}\t0\t${process.getuid!()}\t${process.getuid!()}\n`);
@@ -542,12 +550,19 @@ def deny(original):
 os.readlink=deny(os.readlink)
 Path.iterdir=deny(Path.iterdir)
 Path.read_text=deny(Path.read_text)
-Path.read_bytes=deny(Path.read_bytes)`);
-    const allowed = ['usr-lib', 'lib', 'manager-only'].includes(mode);
+Path.read_bytes=deny(Path.read_bytes)
+original_stat=Path.stat
+def owner(p,*a,**kw):
+    st=original_stat(p,*a,**kw)
+    if str(p)==${JSON.stringify(path.join(manager, 'status'))}:
+        values=list(st); values[4]=${mode === 'root-owned-status' ? '0' : 'os.getuid()'}; return os.stat_result(values)
+    return st
+Path.stat=owner`);
+    const allowed = ['usr-lib', 'lib', 'manager-only', 'user-owned-status'].includes(mode);
     result(r, allowed ? 'UPDATE_ADVANCED' : 'UPDATE_BUSY', allowed ? 0 : 10);
     if (allowed) {
       const reasons = ['proc-exempt-systemd-user pid=90002'];
-      if (mode !== 'manager-only') reasons.push('proc-exempt-sd-pam pid=90001');
+      if (!['manager-only', 'user-owned-status'].includes(mode)) reasons.push('proc-exempt-sd-pam pid=90001');
       for (const reason of reasons) {
         expect(r.stderr.split('\n').filter(line => line.includes(`reason=${reason}`))).toHaveLength(1);
       }
@@ -622,7 +637,10 @@ reservation.bind(('127.0.0.1',0))
 private_port=reservation.getsockname()[1]
 reservation.close()
 ${privatePortProbes}`);
-    expect(r.code, r.stdout + r.stderr + '\nUnreadable same-uid processes: ' + await fs.readFile(path.join(f.home, 'unreadable-procs.json'), 'utf8')).toBe(0);
+    const exemptPids = new Set([...r.stderr.matchAll(/reason=proc-exempt-(?:systemd-user|sd-pam) pid=(\d+) /g)].map(match => match[1]));
+    const unreadable: { pid: string; comm: string }[] = JSON.parse(await fs.readFile(path.join(f.home, 'unreadable-procs.json'), 'utf8'));
+    const blocking = unreadable.filter(entry => !exemptPids.has(entry.pid));
+    expect(r.code, r.stdout + r.stderr + '\nNon-exempt unreadable same-uid processes: ' + JSON.stringify(blocking)).toBe(0);
     result(r, 'UPDATE_ADVANCED', 0);
   });
   it.each(['cwd', 'exe', 'fd', 'maps', 'port'])('identifies the non-board program using %s without signalling it', async use => {

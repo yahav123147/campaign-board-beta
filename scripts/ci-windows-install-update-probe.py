@@ -163,12 +163,19 @@ def probe(operation, home, repository, commit, old):
         if not data.is_absolute() or not data.is_dir() or data == live or live in data.parents:
             raise ValueError('data directory invalid')
         data_marker, runs_marker = data / '.ci-update-buyer', live / 'runs/ci-update-finished/run.json'
-        runs_marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        for marker in (data_marker, runs_marker):
-            with marker.open('xb') as stream:
-                stream.write(b'{"id":"ci-update-finished","stages":[{"id":"draft","status":"done"}]}\n')
-        (state / 'ci-update-buyer.json').write_text(json.dumps({'data': str(data_marker), 'env': sha(env)}))
-        (state / 'ci-update-buyer.json').chmod(0o600)
+        # pathlib's parents=True applies mode only to the leaf directory.
+        # Use a private mask for every new ancestor and marker: otherwise WSL's
+        # usual 022 creates runs/ as 755 and doctor rejects legacy client data.
+        previous_mask = os.umask(0o077)
+        try:
+            runs_marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            for marker in (data_marker, runs_marker):
+                with marker.open('xb') as stream:
+                    stream.write(b'{"id":"ci-update-finished","stages":[{"id":"draft","status":"done"}]}\n')
+            (state / 'ci-update-buyer.json').write_text(json.dumps({'data': str(data_marker), 'env': sha(env)}))
+            (state / 'ci-update-buyer.json').chmod(0o600)
+        finally:
+            os.umask(previous_mask)
     evidence = json.loads(regular(state / 'ci-update-buyer.json'))
     modules_expected = sha((sha(regular(live / 'package-lock.json')) + ' ' +
                             json.loads(regular(live / 'install/tools.lock.json'))['node']['version'] + '\n').encode())

@@ -72,7 +72,7 @@ describe('Job A core, with no network or Windows processes', () => {
     expect(h.events).toEqual(['preflight', 'release', 'bootstrap', 'network', 'enable-wsl', 'wait-enable-wsl', 'record-distro', 'distro', 'source',
       'seed-wslconf', 'linux-name', 'linux-user', 'start-provision', 'wait-provision', 'linux-user', 'check-wslconf', 'start-net-probe', 'wait-net-probe',
       'start-clone', 'wait-clone', 'start-node', 'wait-node', 'start-python', 'wait-python', 'start-claude-install', 'wait-claude-install', 'claude-status', 'start-deps', 'wait-deps', 'start-browser', 'wait-browser', 'answers-ready', 'answers', 'start-configure', 'wait-configure', 'answers-gone',
-      'doctor-baseline', 'start-doctor', 'wait-doctor', 'doctor-report', 'onedrive-desktop', 'shortcut', 'check-shortcut', 'launch-gate',
+      'doctor-baseline', 'start-doctor', 'wait-doctor', 'doctor-diagnostics', 'doctor-report', 'onedrive-desktop', 'shortcut', 'check-shortcut', 'launch-gate',
       'stand-in-login', 'start-login-wait', 'wait-login-wait', 'doctor-baseline', 'start-doctor', 'wait-doctor', 'doctor-report', 'launch-board', 'stop-board', 'preview-fixture', 'cleanup']);
     for (const call of h.calls) {
       expect(call.timeoutMs).toBeGreaterThan(0);
@@ -1354,4 +1354,37 @@ it('collects diagnostics for an accepted advance refusal returned by start and w
     afterLaunch: async ({worker}: any) => { await worker('advance', ['need-user/UPDATE_BUSY']); } });
   expect(result).toBe(0);
   expect(h.events.filter(e => e === 'advance-diagnostics')).toHaveLength(2);
+});
+
+it.each(['fail/DOCTOR_FAIL', 'fail/STEP_TIMEOUT'])('collects doctor evidence before cleanup and preserves %s', async pair => {
+  const h = harness({ doctor: [pair, 'ok/DOCTOR_OK'] });
+  h.options.actions = async name => {
+    h.events.push(name);
+    if (name === 'release') return { curlPrefix: 'fake' };
+    if (name === 'linux-user') return 'runner';
+    if (name === 'doctor-diagnostics') throw Error('evidence unavailable');
+  };
+  const code = await runInstallation(h.options);
+  expect(code).toBe(pair === 'fail/DOCTOR_FAIL' ? 0 : 1);
+  expect(h.events.filter(e => e === 'doctor-diagnostics')).toHaveLength(1);
+  expect(h.events.indexOf('doctor-diagnostics')).toBeLessThan(h.events.indexOf('cleanup'));
+  expect(h.output).toContain('@@ci doctor diagnostics=unavailable');
+});
+
+it('reads bounded doctor evidence as the board user and redacts report and private log', async () => {
+  const calls: any[] = [], output: string[] = [];
+  const last = JSON.stringify({ schema: 1, ok: false, checks: [{ id: 'legacy-data-directory', status: 'fail', summary: 'mode 755' }] });
+  const actions = createActions({ root: process.cwd(), directory: '/tmp/fixture', env: { ...env, LOCALAPPDATA: '/tmp/local' },
+    emit: (line: string) => output.push(line), capture: async (spec: any) => {
+      calls.push(spec); return { exitCode: 0, stdout: '{"schema":1,"ok":true,"checks":[]}\n' + last + '\nAuthorization: secret-canary\n' };
+    } });
+  await actions('doctor-diagnostics', { name: 'board' });
+  expect(calls).toHaveLength(1);
+  expect(calls[0].args.slice(0, 4)).toEqual(['-d', 'Ubuntu-24.04', '-u', 'board']);
+  expect(calls[0].args.at(-1)).toContain('/usr/bin/tail -c 65536');
+  expect(calls[0].env).toMatchObject({ WSLENV: '', WSL_UTF8: '1' });
+  expect(output.join('\n')).toContain(last);
+  expect(output.join('\n')).toContain('@@ci doctor-run-log');
+  expect(output.join('\n')).not.toContain('secret-canary');
+  expect(output.join('\n')).toContain('[redacted]');
 });
