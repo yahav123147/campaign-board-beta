@@ -30,6 +30,9 @@ const CLIENT_GZIP_HEADER = Buffer.from("1f8b08000000000002ff", "hex");
 const SKILL_SOURCE = "client/claude-skill/campaign-board/";
 const SKILL_DESTINATION = ".claude/skills/campaign-board/";
 const REQUIRED_ARCHIVE_FILES = Object.freeze([
+  "install/windows/predecessors.txt",
+  "install/wsl/update.py",
+  "install/wsl/update.sh",
   ...["SKILL.md", "fixes.md", "messages-he.md"].map(name => SKILL_DESTINATION + name),
   "install/windows/bootstrap.ps1",
   "install/windows/board.ps1",

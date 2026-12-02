@@ -6,7 +6,8 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib/phases.ps1')
 . (Join-Path $PSScriptRoot 'lib/network.ps1')
 if ($env:CAMPAIGN_BOARD_TEST -eq '1' -and $env:CAMPAIGN_BOARD_WORKER_BODY_HOOK) { . $env:CAMPAIGN_BOARD_WORKER_BODY_HOOK }
-if ($args.Count -ne 2 -or !(Test-WorkerPhase $args[0]) -or $args[1] -cnotmatch '\A[0-9a-f]{32}\z') { exit 2 }
+$stopBoard = $args.Count -eq 3 -and $args[0] -ceq 'advance' -and $args[2] -ceq '--stop-board'
+if (($args.Count -ne 2 -and !$stopBoard) -or !(Test-WorkerPhase $args[0]) -or $args[1] -cnotmatch '\A[0-9a-f]{32}\z') { exit 2 }
 $phase = [string]$args[0]; $attempt = [string]$args[1]
 $lock = $null; $owned = $false; $started = $null; $exitCode = 20
 try {
@@ -33,6 +34,17 @@ try {
     $state = 'UNAVAILABLE'
     $record = Read-WorkerRecord $base -ReadState ([ref]$state) -ReservationHeld
     if ($state -in @('UNAVAILABLE', 'CORRUPT') -or ($state -eq 'RECORD' -and (Test-WorkerTerminal $record $attempt))) { exit 30 }
+    # Recheck admission when a delayed process/task actually claims its reservation.
+    # Start publishes ownership before releasing admission, so no competing phase
+    # can pass between that publication and this worker taking over.
+    try { $admission = Open-EntryLock $phases 'admission.lock' }
+    catch { Write-WorkerRecord $base $phase $attempt 'need-user' 'UPDATE_BUSY' 10; exit 10 }
+    try {
+        if (!(Test-WorkerAdmission $phases $phase)) {
+            Write-WorkerRecord $base $phase $attempt 'need-user' 'UPDATE_BUSY' 10
+            exit 10
+        }
+    } finally { $admission.Dispose() }
     $owned = $true
     $started = [DateTime]::UtcNow.ToString('o')
     $owner = Get-WorkerIdentity $PID
@@ -41,7 +53,7 @@ try {
     Write-WorkerOwner $lock $owner
     Write-AtomicUtf8 "$base.started.json" ($owner | ConvertTo-Json -Depth 20) -AllowAclFallback
     Write-WorkerRecord $base $phase $attempt 'running' 'WORKER_RUNNING' 30 $started
-    $code = 'DISTRO_REPAIRED'; $status = 'ok'; $exitCode = 0; $hostsText = ''
+    $code = 'DISTRO_REPAIRED'; $status = 'ok'; $exitCode = 0; $hostsText = ''; $updateWarning = $false; $itemText = ''; $stageRetained = ''
     if ($phase -eq 'selftest') {
         $seconds = 5
         if ($env:CAMPAIGN_BOARD_TEST -eq '1' -and $env:CAMPAIGN_BOARD_SELFTEST_SECONDS -match '\A[0-9]{1,3}\z') { $seconds = [int]$env:CAMPAIGN_BOARD_SELFTEST_SECONDS }
@@ -60,15 +72,19 @@ try {
             'ca' { Invoke-PhaseCa }
             'provision' { Invoke-PhaseProvision }
             'clone' { Invoke-PhaseClone }
+            'advance' { Invoke-PhaseUpdate -Operation 'advance' -StopBoard:$stopBoard }
             'net-probe' { Invoke-PhaseNetProbe }
             'login-wait' { Invoke-PhaseLoginWait }
             default { Invoke-PhaseLinuxStep $phase }
         }
+        $stageRetained = [string](Get-EntryOptionalField $result 'StageRetained')
         if ($phaseWorkerBudget.Clock.ElapsedMilliseconds -ge $phaseWorkerBudget.Deadline -and $result.Code -cnotin @('ADDTYPE_TEMP', 'NATIVE_UNAVAILABLE')) { $result = New-PhaseResult 'fail' 'STEP_TIMEOUT' }
         $status = $result.Status; $code = $result.Code; $exitCode = $result.ExitCode
         $hostsText = [string](Get-EntryOptionalField $result 'Hosts')
+        $updateWarning = [bool](Get-EntryOptionalField $result 'UpdateWarning')
+        $itemText = [string](Get-EntryOptionalField $result 'Item')
     }
-    Write-WorkerRecord $base $phase $attempt $status $code $exitCode $started -Hosts $hostsText
+    Write-WorkerRecord $base $phase $attempt $status $code $exitCode $started -Hosts $hostsText -UpdateWarning:$updateWarning -Item $itemText -StageRetained $stageRetained
 } catch {
     $exitCode = 20
     $failure = if ($_.Exception.Message -cin @('ADDTYPE_TEMP', 'NATIVE_UNAVAILABLE')) { $_.Exception.Message } else { 'WORKER_FAILED' }

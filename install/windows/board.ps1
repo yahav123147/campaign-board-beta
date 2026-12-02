@@ -6,7 +6,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib/worker.ps1')
 . (Join-Path $PSScriptRoot 'lib/phases.ps1')
 . (Join-Path $PSScriptRoot 'lib/network.ps1')
-$phase = if ($args.Count -eq 1 -and $args[0] -cin @('status', 'enable-wsl', 'wait-enable-wsl', 'distro', 'network', 'claude-status', 'claude-login', 'worker-clean')) { $args[0] } else { 'board' }
+$phase = if ($args.Count -eq 1 -and $args[0] -cin @('status', 'enable-wsl', 'wait-enable-wsl', 'distro', 'network', 'update-check', 'claude-status', 'claude-login', 'worker-clean')) { $args[0] } else { 'board' }
 
 function Complete-Board {
     param([string]$Status, [string]$Code, [int]$ExitCode, [string]$Attempt = '', [string]$RepairPhase = '', [string]$Hosts = '', [string]$Folder = '')
@@ -40,10 +40,15 @@ if ($args.Count -in @(1, 2) -and $args[0] -cin @('shortcut', 'first-start')) {
     Complete-Board $result.Status $result.Code $result.ExitCode -Folder ([string](Get-EntryOptionalField $result 'Folder'))
 }
 
-$workerCommand = $args.Count -eq 2 -and $args[0] -cin @('start', 'wait') -and (Test-WorkerPhase $args[1])
-if (!$workerCommand -and ($args.Count -ne 1 -or $args[0] -cnotin @('status', 'enable-wsl', 'wait-enable-wsl', 'distro', 'network', 'claude-status', 'claude-login', 'worker-clean'))) { Complete-Board 'fail' 'USAGE' 2 }
+$stopBoard = $args.Count -eq 3 -and $args[0] -ceq 'start' -and $args[1] -ceq 'advance' -and $args[2] -ceq '--stop-board'
+$workerCommand = ($args.Count -eq 2 -or $stopBoard) -and $args[0] -cin @('start', 'wait') -and (Test-WorkerPhase $args[1])
+if (!$workerCommand -and ($args.Count -ne 1 -or $args[0] -cnotin @('status', 'enable-wsl', 'wait-enable-wsl', 'distro', 'network', 'update-check', 'claude-status', 'claude-login', 'worker-clean'))) { Complete-Board 'fail' 'USAGE' 2 }
 
 try {
+    if ($phase -ceq 'update-check') {
+        $result = Invoke-PhaseUpdate -Operation 'check'
+        Complete-Board $result.Status $result.Code $result.ExitCode
+    }
     if ($phase -cin @('claude-status', 'claude-login')) {
         $result = if ($phase -ceq 'claude-status') { Invoke-PhaseLinuxStep 'claude-status' } else { Invoke-PhaseClaudeLogin }
         Complete-Board $result.Status $result.Code $result.ExitCode
@@ -58,9 +63,18 @@ try {
     if ($workerCommand -or $phase -eq 'worker-clean') {
         if ($workerCommand) {
             $phase = [string]$args[1]
-            $outcome = if ($args[0] -ceq 'start') { Start-BoardWorker $phases $phase } else { Wait-BoardWorker $phases $phase }
+            $outcome = if ($args[0] -ceq 'start') { Start-BoardWorker $phases $phase -StopBoard:$stopBoard } else { Wait-BoardWorker $phases $phase }
         } else { $outcome = Clear-BoardWorkers $phases }
-        Write-Output (Get-BoardMessage $outcome.code @{ hosts = [string](Get-EntryOptionalField $outcome 'hosts') })
+        if (Get-EntryOptionalField $outcome 'updateWarning') {
+            Write-Output (Get-BoardMessage 'doctor.update_journal')
+            Write-Output '@@warning code=UPDATE_JOURNAL'
+        }
+        $retained = [string](Get-EntryOptionalField $outcome 'stageRetained')
+        if ($retained) {
+            Write-Output (Get-BoardMessage 'UPDATE_STAGE_RETAINED')
+            Write-Output ('@@warning code=UPDATE_STAGE_RETAINED path=' + $retained)
+        }
+        Write-Output (Get-BoardMessage $outcome.code @{ hosts = [string](Get-EntryOptionalField $outcome 'hosts'); item = [string](Get-EntryOptionalField $outcome 'item') })
         Write-Output $outcome.lastLine
         exit $outcome.exitCode
     }

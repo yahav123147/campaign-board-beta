@@ -25,9 +25,10 @@ async function fixture() {
   await fs.writeFile(hook, `param([string]$EncodedCommand, [string]$TaskName, [string]$Operation)
 if ($Operation) { [IO.File]::AppendAllText((Join-Path $env:CAMPAIGN_BOARD_FIXTURE 'task-clean.txt'), $Operation + ':' + $TaskName + [Environment]::NewLine); return }
 [IO.File]::AppendAllText($env:CAMPAIGN_BOARD_LAUNCH_RECORD, $(if ($TaskName) { 'task' } else { 'process' }) + [Environment]::NewLine)
-if ($TaskName) {
+if ($TaskName -or $env:CAMPAIGN_BOARD_CAPTURE_BEFORE_PROCESS -eq '1') {
     $recordPath = Join-Path (Join-Path (Join-Path $env:CAMPAIGN_BOARD_LOCALAPPDATA 'CampaignBoard') 'phases') 'selftest.json'
-    if ([IO.File]::Exists($recordPath)) { [IO.File]::WriteAllText((Join-Path $env:CAMPAIGN_BOARD_FIXTURE 'before-task.json'), [IO.File]::ReadAllText($recordPath)) }
+    $snapshotName = if ($TaskName) { 'before-task.json' } else { 'before-process.json' }
+    if ([IO.File]::Exists($recordPath)) { [IO.File]::WriteAllText((Join-Path $env:CAMPAIGN_BOARD_FIXTURE $snapshotName), [IO.File]::ReadAllText($recordPath)) }
 }
 if (!$TaskName -and $env:CAMPAIGN_BOARD_LAUNCH_FAIL -eq '1') { return }
 if ($TaskName -and $env:CAMPAIGN_BOARD_TASK_FAIL -eq '1') { throw 'blocked' }
@@ -87,7 +88,7 @@ afterEach(async () => {
 });
 
 for (const shell of powershells.length ? powershells : ["unavailable"]) describe.skipIf(!powershells.length)(`Windows worker (${shell})`, { timeout: 60000 }, () => {
-  it.each(['ca', 'provision', 'clone', 'net-probe', 'node', 'python', 'claude-install', 'deps', 'browser', 'configure', 'doctor', 'login-wait'])("dispatches %s and preserves the body result through start/wait", async phase => {
+  it.each(['ca', 'provision', 'clone', 'advance', 'net-probe', 'node', 'python', 'claude-install', 'deps', 'browser', 'configure', 'doctor', 'login-wait'])("dispatches %s and preserves the body result through start/wait", async phase => {
     const f = await fixture();
     const hook = path.join(f.dir, 'bodies.ps1');
     await fs.writeFile(hook, `
@@ -101,6 +102,7 @@ function Save-FakeBody {
 function Invoke-PhaseCa { param([string]$Name) Save-FakeBody 'Ca' '' $Name }
 function Invoke-PhaseProvision { param([string]$Name) Save-FakeBody 'Provision' '' $Name }
 function Invoke-PhaseClone { param([string]$Name) Save-FakeBody 'Clone' '' $Name }
+function Invoke-PhaseUpdate { param([string]$Operation, [string]$Name, [switch]$StopBoard) Save-FakeBody 'Update' '' $Name }
 function Invoke-PhaseNetProbe { param([string]$Name) Save-FakeBody 'NetProbe' '' $Name }
 function Invoke-PhaseLinuxStep { param([string]$Step, [string]$Name) Save-FakeBody 'LinuxStep' $Step $Name }
 function Invoke-PhaseLoginWait { param([string]$Name) Save-FakeBody 'LoginWait' '' $Name }
@@ -112,8 +114,67 @@ function Invoke-PhaseLoginWait { param([string]$Name) Save-FakeBody 'LoginWait' 
     expect(waited.stdout).toContain(' hosts=github.com,nodejs.org');
     expect(waited.stdout).not.toContain('{hosts}');
     expect(await json(f, '.json', phase)).toMatchObject({ status: 'need-user', code: 'NET_BLOCKED', exitCode: 10, hosts: 'github.com,nodejs.org' });
-    const bodies: Record<string, string> = { ca: 'Ca', provision: 'Provision', clone: 'Clone', 'net-probe': 'NetProbe', 'login-wait': 'LoginWait' };
+    const bodies: Record<string, string> = { ca: 'Ca', provision: 'Provision', clone: 'Clone', advance: 'Update', 'net-probe': 'NetProbe', 'login-wait': 'LoginWait' };
     expect(JSON.parse(await fs.readFile(path.join(f.dir, 'body.json'), 'utf8'))).toEqual({ body: bodies[phase] || 'LinuxStep', step: bodies[phase] ? '' : phase, name: '' });
+  });
+  it.each([['advance', 'clone'], ['clone', 'advance']])('admits only one concurrent %s/%s start', async (first, second) => {
+    const f = await fixture(), hook = path.join(f.dir, 'update-race.ps1');
+    await fs.writeFile(hook, `
+function Invoke-PhaseUpdate { param([string]$Operation, [switch]$StopBoard) Start-Sleep -Seconds 5; New-PhaseResult 'ok' 'UPDATE_ADVANCED' }
+function Invoke-PhaseClone { Start-Sleep -Seconds 5; New-PhaseResult 'ok' 'CLONE_OK' }
+`);
+    f.env.CAMPAIGN_BOARD_WORKER_BODY_HOOK = hook;
+    f.env.CAMPAIGN_BOARD_WORKER_DELAY_MS = '500';
+    const both = await Promise.all([run(shell, f, ['start', first]), run(shell, f, ['start', second])]);
+    expect(both.map(r => r.code).sort()).toEqual([0, 10]);
+    const winner = both[0].code === 0 ? first : second;
+    result(both.find(r => r.code === 10)!, 'UPDATE_BUSY', 10);
+    result(await run(shell, f, ['wait', winner]), winner === 'advance' ? 'UPDATE_ADVANCED' : 'CLONE_OK', 0);
+  });
+  it.each(['doctor', 'advance'])('prints the %s warning through start/wait without changing its result', async phase => {
+    const f = await fixture(), hook = path.join(f.dir, 'warning.ps1');
+    const retained = '/home/board/.campaign-board-upd-tmp-Abcd1234';
+    await fs.writeFile(hook, phase === 'doctor' ? `function Invoke-PhaseLinuxStep { $r=New-PhaseResult 'ok' 'DOCTOR_OK'; $r | Add-Member -NotePropertyName UpdateWarning -NotePropertyValue $true; return $r }` : `function Invoke-PhaseUpdate { $r=New-PhaseResult 'ok' 'UPDATE_ADVANCED'; $r | Add-Member -NotePropertyName StageRetained -NotePropertyValue '${retained}'; return $r }`);
+    f.env.CAMPAIGN_BOARD_WORKER_BODY_HOOK = hook;
+    result(await run(shell, f, ['start', phase]), 'WORKER_STARTED', 0);
+    const r = await run(shell, f, ['wait', phase]); result(r, phase === 'doctor' ? 'DOCTOR_OK' : 'UPDATE_ADVANCED', 0);
+    expect(r.stdout).toContain(phase === 'doctor' ? '@@warning code=UPDATE_JOURNAL' : '@@warning code=UPDATE_STAGE_RETAINED path=' + retained);
+    if (phase === 'doctor') expect(r.stdout).toContain(messages['doctor.update_journal']);
+  });
+  it('a delayed worker rechecks admission, records UPDATE_BUSY and exits 10', async () => {
+    const f = await fixture(), attempt = 'a'.repeat(32);
+    await fs.writeFile(path.join(f.phases, 'clone.current'), attempt);
+    const r = await command(shell, f, `. ${quote(path.join(root, 'lib/entry.ps1'))}; . ${quote(path.join(root, 'lib/worker.ps1'))}; $lock=Open-WorkerLock ${quote(path.join(f.phases, 'advance'))}; Write-WorkerOwner $lock (Get-WorkerIdentity $PID); $lock.Dispose(); & ${quote(f.worker)} clone ${attempt}; exit $LASTEXITCODE`);
+    expect(r.code, r.stderr).toBe(10);
+    expect(await json(f, '.json', 'clone')).toMatchObject({status:'need-user',code:'UPDATE_BUSY',exitCode:10});
+    await expect(fs.stat(path.join(f.phases, 'clone.started.json'))).rejects.toThrow();
+  });
+  it('releases admission when its holder dies before publishing a child, then admits only one conflicting phase', async () => {
+    const f = await fixture(), ready = path.join(f.dir, 'admission-ready'), hook = path.join(f.dir, 'admission-bodies.ps1');
+    await fs.writeFile(hook, `function Invoke-PhaseUpdate { Start-Sleep -Seconds 5; New-PhaseResult 'ok' 'UPDATE_ADVANCED' }; function Invoke-PhaseClone { Start-Sleep -Seconds 5; New-PhaseResult 'ok' 'CLONE_OK' }`);
+    f.env.CAMPAIGN_BOARD_WORKER_BODY_HOOK = hook;
+    const body = `. ${quote(path.join(root, 'lib/entry.ps1'))}; . ${quote(path.join(root, 'lib/worker.ps1'))}; $admission=Open-EntryLock ${quote(f.phases)} 'admission.lock'; $lock=Open-WorkerLock ${quote(path.join(f.phases, 'advance'))}; Write-WorkerOwner $lock (Get-WorkerIdentity $PID); [IO.File]::WriteAllText(${quote(ready)}, 'ready'); Start-Sleep -Seconds 40`;
+    const child = spawn(shell, ['-NoProfile', '-EncodedCommand', Buffer.from(body, 'utf16le').toString('base64')], {env:f.env,stdio:'ignore'}); children.push(child);
+    for (let i=0; i<200; i++) { if (await fs.stat(ready).catch(() => null)) break; await new Promise(r => setTimeout(r, 50)); }
+    expect(await fs.readFile(ready, 'utf8')).toBe('ready');
+    child.kill('SIGKILL'); await new Promise<void>(resolve => child.once('exit', () => resolve()));
+    const both = await Promise.all([run(shell, f, ['start', 'advance']), run(shell, f, ['start', 'clone'])]);
+    expect(both.map(r => r.code).sort()).toEqual([0,10]);
+    result(both.find(r => r.code === 10)!, 'UPDATE_BUSY', 10);
+    const winner = both[0].code === 0 ? 'advance' : 'clone';
+    result(await run(shell, f, ['wait', winner]), winner === 'advance' ? 'UPDATE_ADVANCED' : 'CLONE_OK', 0);
+  });
+  it.each([false, true])('passes --stop-board through the hidden worker (task fallback %s)', async fallback => {
+    const f = await fixture(), hook = path.join(f.dir, 'stop-board.ps1');
+    await fs.writeFile(hook, `function Invoke-PhaseUpdate { param([string]$Operation, [switch]$StopBoard)
+ [IO.File]::WriteAllText((Join-Path $env:CAMPAIGN_BOARD_FIXTURE 'update-args.json'), (@{operation=$Operation;stop=[bool]$StopBoard} | ConvertTo-Json))
+ New-PhaseResult 'ok' 'UPDATE_ADVANCED'
+}`);
+    f.env.CAMPAIGN_BOARD_WORKER_BODY_HOOK = hook;
+    if (fallback) f.env.CAMPAIGN_BOARD_LAUNCH_FAIL = '1';
+    result(await run(shell, f, ['start', 'advance', '--stop-board']), 'WORKER_STARTED', 0);
+    result(await run(shell, f, ['wait', 'advance']), 'UPDATE_ADVANCED', 0);
+    expect(JSON.parse(await fs.readFile(path.join(f.dir, 'update-args.json'), 'utf8'))).toEqual({operation:'advance',stop:true});
   });
   it.each([['ok', 0], ['skip', 0], ['need-user', 10], ['fail', 20]] as const)("preserves a body terminal %s/%s", async (status, exitCode) => {
     const f = await fixture(), hook = path.join(f.dir, 'body-result.ps1');
@@ -177,12 +238,36 @@ if ($valid) { throw 'Injected hosts accepted' }
   it.each([false, true])("marks a stale lock lost before starting a replacement (reused PID=%s)", async reused => {
     const f = await fixture();
     const old = await seed(f, { pid: reused ? process.pid : 2147483647, created: "1" });
-    f.env.CAMPAIGN_BOARD_WORKER_DELAY_MS = "4000"; f.env.CAMPAIGN_BOARD_WORKER_MARKER_MS = "100";
-    result(await run(shell, f, ["start", "selftest"]), "WORKER_RUNNING", 30);
-    expect(await json(f)).toMatchObject({ attempt: old, status: "lost", code: "WORKER_LOST" });
-    expect(await current(f)).not.toBe(old);
+    // Gate worker entry until the lost record is inspected. A four-second sleep
+    // races PS 5.1 startup/CIM, and leaves only ~3 seconds of the old 8-second
+    // polling window for those operations plus terminal publication on CI.
+    const release = path.join(f.dir, 'release-worker');
+    const hook = path.join(f.dir, 'gate.ps1');
+    await fs.writeFile(hook, `$clock = [Diagnostics.Stopwatch]::StartNew()
+while (![IO.File]::Exists(${quote(release)})) {
+    if ($clock.ElapsedMilliseconds -ge 30000) { throw 'Test did not release the replacement worker' }
+    Start-Sleep -Milliseconds 50
+}
+`);
+    f.env.CAMPAIGN_BOARD_WORKER_BODY_HOOK = hook;
+    f.env.CAMPAIGN_BOARD_CAPTURE_BEFORE_PROCESS = "1";
+    f.env.CAMPAIGN_BOARD_WORKER_MARKER_MS = "100";
+    f.env.CAMPAIGN_BOARD_WAIT_MS = "30000";
+    let replacement = '';
+    try {
+      result(await run(shell, f, ["start", "selftest"]), "WORKER_RUNNING", 30);
+      const lost = { attempt: old, status: "lost", code: "WORKER_LOST" };
+      expect(JSON.parse(await fs.readFile(path.join(f.dir, 'before-process.json'), 'utf8'))).toMatchObject(lost);
+      expect(await json(f)).toMatchObject(lost);
+      replacement = await current(f);
+      expect(replacement).not.toBe(old);
+      expect(await launches(f)).toEqual(['process']);
+    } finally { await fs.writeFile(release, ''); }
     result(await run(shell, f, ["wait", "selftest"]), "WORKER_SELFTEST", 0);
-  });
+    expect(await current(f)).toBe(replacement);
+    expect(await json(f)).toMatchObject({ attempt: replacement, status: 'ok', code: 'WORKER_SELFTEST' });
+    expect(await launches(f)).toEqual(['process']);
+  }, 90000);
   it("ignores another attempt's terminal record and reports loss", async () => {
     const f = await fixture(), attempt = await seed(f);
     await fs.writeFile(path.join(f.phases, "selftest.json"), JSON.stringify({ attempt: "b".repeat(32), status: "ok", code: "WORKER_SELFTEST", exitCode: 0 }));
@@ -536,7 +621,7 @@ Test-WorkerIdentity (${quote(JSON.stringify(identity))} | ConvertFrom-Json) | Co
     result(await run(shell, f, ["start", "selftest"]), "WORKER_STARTED", 0);
     result(await run(shell, f, ["wait", "selftest"]), "WORKER_SELFTEST", 0);
     result(await run(shell, f, ["worker-clean"]), "WORKER_CLEAN", 0);
-    expect(await fs.readdir(f.phases)).toEqual([]);
+    expect(await fs.readdir(f.phases)).toEqual(['admission.lock']); // Never unlink the shared admission inode.
   });
   it.each([null, "UNKNOWN"])("detects PID reuse after an owner file with %j creation time", async created => {
     const f = await fixture(); await seed(f, { pid: process.pid, created });

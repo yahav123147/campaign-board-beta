@@ -7,6 +7,7 @@ import { packageClient, readClientTarGz } from "../../scripts/package-client.mjs
 const execFileAsync = promisify(execFile);
 export const temporaryRoots: string[] = [];
 const installerFiles = [
+  "install/windows/predecessors.txt", "install/wsl/update.py", "install/wsl/update.sh",
   "install/windows/bootstrap.ps1",
   "install/windows/board.ps1",
   "install/windows/elevated-wsl-install.ps1",
@@ -83,7 +84,7 @@ async function createRepository() {
       tokenKeychainService: null,
     },
   }));
-  await write(root, ".gitignore", "/dist\n");
+  await write(root, ".gitignore", "/dist\nnode_modules/\n.next/\n.env.local\nruns/\n");
   await write(root, "README.md", "# Client package\n");
   await write(root, "app/api/runs/route.ts", "export const safe = true;\n");
   // הריפו האמיתי מכיל vitest.config.mts; הפיקסטורה חייבת לשקף סיומות שהסורק

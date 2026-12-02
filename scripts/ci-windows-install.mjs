@@ -23,10 +23,12 @@ export const PHASE_MINUTES = Object.freeze({ 'linux-name': 42, network: 4,
 export const WORKER_TIMEOUT_MS = Object.freeze({ ca: 1215000, provision: 9300000,
   'net-probe': 5340000, clone: 5880000, node: 5040000, python: 5040000,
   'claude-install': 5340000, deps: 5940000, browser: 5940000, configure: 6060000,
-  doctor: 4440000, 'login-wait': 900000 });
+  doctor: 4440000, 'login-wait': 900000, advance: 1800000 });
 const WORKER_CALL_MS = 600000; // Buyer's maximum tool timeout, including startup.
 const WORKER_POLL_MS = 1000;
 const EXPECTED = {
+  status: ['ok/STATUS_READY', 'ok/STATUS_ENABLED'],
+  'update-check': ['ok/UPDATE_AVAILABLE'], advance: ['ok/UPDATE_ADVANCED'],
   bootstrap: ['ok/BOOT_OK'], 'enable-wsl': ['ok/WSL_ENABLED', 'skip/WSL_PRESENT', 'running/UAC_STARTED'],
   'wait-enable-wsl': ['ok/WSL_ENABLED', 'running/WSL_INSTALLING', 'running/UAC_WAITING'],
   distro: ['ok/DISTRO_OK', 'need-user/DISTRO_FIRST_RUN'], source: ['ok/SOURCE_SAVED'],
@@ -59,7 +61,7 @@ export function refusal(platform, env) {
   return '';
 }
 export function productCommand(kind, step, args = []) {
-  ensure(['bootstrap', 'board', 'phase'].includes(kind) && (Object.hasOwn(EXPECTED, step) || (kind === 'board' && ['start', 'wait'].includes(step) && args.length === 1 && Object.hasOwn(WORKER_TIMEOUT_MS, args[0]))), 'CI_COMMAND_INVALID');
+  ensure(['bootstrap', 'board', 'phase'].includes(kind) && (Object.hasOwn(EXPECTED, step) || (kind === 'board' && ['start', 'wait'].includes(step) && (args.length === 1 || (step === 'start' && args.length === 2 && args[0] === 'advance' && args[1] === '--stop-board')) && Object.hasOwn(WORKER_TIMEOUT_MS, args[0]))), 'CI_COMMAND_INVALID');
   for (const arg of args) ensure(full(/^[A-Za-z0-9_./-]+$/, arg) && !arg.includes('..'), 'CI_ARGUMENT_INVALID');
   const prefix = '$ProgressPreference="SilentlyContinue"; $ErrorActionPreference="Stop"; ';
   const command = prefix + (kind === 'bootstrap'
@@ -496,11 +498,11 @@ export async function probeBoard({ request, clock, log, deadlineMs, checkLaunche
 }
 
 /** Pure orchestration. All effects, including time, are injected. @param {any} options */
-export async function runInstallation({ platform, env, runner, actions, clock, emit, record, diagnose, mode = 'a' }) {
+export async function runInstallation({ platform, env, runner, actions, clock, emit, record, diagnose, mode = 'a', afterLaunch }) {
   const a2 = mode === 'a2', filter = mode === 'filter';
   const expectedResults = filter ? { ...EXPECTED, network: ['ok/NET_INSPECTED'], ca: ['ok/CA_IMPORTED'],
     ...Object.fromEntries(FILTER_PHASES.map(step => [step, EXPECTED[step].filter(pair => pair.startsWith('ok/'))])) } : EXPECTED;
-  if (!['a', 'a2', 'filter'].includes(mode)) { emit('@@ci a2-refused=1'); return 2; }
+  if (!['a', 'a2', 'filter', 'update'].includes(mode)) { emit('@@ci a2-refused=1'); return 2; }
   const reason = refusal(platform, env);
   if (reason) { emit(a2 ? '@@ci a2-refused=1' : reason); return 2; }
   let context;
@@ -521,12 +523,18 @@ export async function runInstallation({ platform, env, runner, actions, clock, e
   const product = async (kind, step, args = [], timeoutMs, accepted = expectedResults[step], operation = '') => {
     if (!operation) begin(step, accepted.join(', '));
     const extra = kind === 'bootstrap' ? { CAMPAIGN_BOARD_CURL_EXE: process.execPath, CAMPAIGN_BOARD_CURL_PREFIX: context.curlPrefix } : {};
-    const spec = { ...productCommand(kind, operation || step, operation ? [step] : args), step, operation, timeoutMs, env: productEnvironment(env, kind, extra) };
+    const spec = { ...productCommand(kind, operation || step, operation ? [step, ...args] : args), step, operation, timeoutMs, env: productEnvironment(env, kind, extra) };
     // Assert the actual environment handed to the runner, not just a template.
     assertProductEnvironment(spec.env, kind);
     result = undefined;
     result = await runner(spec);
     const parsed = parseProtocol(result, step, operation);
+    if (step === 'advance' && ['fail', 'need-user'].includes(parsed.status)) {
+      // Worker stderr is private and is not part of board wait's protocol output.
+      // Collect it even for expected refusals, before acceptance or cleanup.
+      try { await actions('advance-diagnostics', context); }
+      catch { emit('@@ci advance diagnostics=unavailable'); }
+    }
     if (operation && accepted.includes(parsed.pair) && (operation === 'start' || parsed.status === 'running')) return parsed;
     // A2 exposes strictly parsed pairs, never arbitrary protocol extras.
     if (a2) {
@@ -553,22 +561,30 @@ export async function runInstallation({ platform, env, runner, actions, clock, e
   };
   const phase = (step, withName = true, accepted = expectedResults[step]) => product('phase', step, withName ? [context.name] : [],
     PHASE_MINUTES[step] * MINUTE, accepted);
-  const worker = async (step, accepted = expectedResults[step]) => {
+  const worker = async (step, accepted = expectedResults[step], args = []) => {
     // Filter mode measures intercepted sessions across the whole start/wait cycle.
     const measured = filter && FILTER_PHASES.includes(step);
     if (measured) { context.filterStep = step; await effect('filter-before-phase'); }
-    const terminal = await runWorker(step, accepted);
+    const doctorEvidence = async () => {
+      if (step !== 'doctor' || a2) return;
+      try { await actions('doctor-diagnostics', context); }
+      catch { emit('@@ci doctor diagnostics=unavailable'); }
+    };
+    let terminal;
+    try { terminal = await runWorker(step, accepted, args); }
+    catch (error) { await doctorEvidence(); throw error; }
+    if (terminal.status === 'fail') await doctorEvidence();
     if (measured) await effect('filter-after-phase');
     return terminal;
   };
-  const runWorker = async (step, accepted) => {
+  const runWorker = async (step, accepted, args) => {
     begin(step, accepted.join(', '));
     const deadline = clock.now() + WORKER_TIMEOUT_MS[step];
     // An iteration bound also protects against an incorrectly stalled clock.
     const maxWaits = Math.ceil(WORKER_TIMEOUT_MS[step] / WORKER_POLL_MS);
     let startExit = -1, waits = 0, got = 'fail/CI_WORKER_FAILED';
     try {
-      const launch = await product('board', step, [], Math.min(WORKER_CALL_MS, deadline - clock.now()),
+      const launch = await product('board', step, args, Math.min(WORKER_CALL_MS, deadline - clock.now()),
         ['start/WORKER_STARTED', 'running/WORKER_RUNNING', ...accepted], 'start');
       startExit = result.exitCode;
       got = launch.pair;
@@ -656,6 +672,10 @@ export async function runInstallation({ platform, env, runner, actions, clock, e
     await effect('doctor-baseline'); await worker('doctor', ['ok/DOCTOR_OK']);
     await effect('doctor-report', 'all checks pass or warn; OAuth and Max pass');
     await effect('launch-board', 'Windows HTTP 200 with board marker twice');
+    if (mode === 'update') {
+      ensure(typeof afterLaunch === 'function', 'CI_UPDATE_CALLBACK');
+      await afterLaunch({ context, effect, product, worker });
+    }
     try { await effect('stop-board', 'diagnostic only'); }
     catch (error) {
       if (error?.message === 'CI_LAUNCH_EXITED') throw error;
@@ -663,10 +683,11 @@ export async function runInstallation({ platform, env, runner, actions, clock, e
     }
     if (filter) { await effect('filter-verify'); emit('@@ci filter-preview=skipped'); }
     else if (a2) emit('@@ci a2-preview=skipped');
+    else if (mode === 'update') emit('@@ci update-preview=skipped');
     else await effect('preview-fixture', 'Windows HTTP 200 with landing fixture marker twice');
     return 0;
   } catch (error) {
-    if (!recorded) await report((a2 ? /^(?:CI_[A-Z0-9_]+|PROTOCOL_ERROR)$/ : /^(?:CI_[A-Z_]+|FILTER_[A-Z_]+|PROTOCOL_ERROR)$/).test(error.message) ? error.message : a2 ? 'CI_A2_FAILED' : 'CI_DRIVER_FAILED');
+    if (!recorded) await report((a2 || mode === 'update' ? /^(?:CI_[A-Z0-9_]+|PROTOCOL_ERROR)$/ : /^(?:CI_[A-Z_]+|FILTER_[A-Z_]+|PROTOCOL_ERROR)$/).test(error.message) ? error.message : a2 ? 'CI_A2_FAILED' : 'CI_DRIVER_FAILED');
     if (!a2) await diagnose(active, result);
     return 1;
   } finally {
@@ -689,8 +710,9 @@ export function createCapture(directory, baseEnv) {
       exitCode = await new Promise(resolve => {
         let done = false, timer;
         const child = spawn(spec.executable, spec.args, { env: spec.env ?? baseEnv, cwd: spec.cwd,
-          windowsHide: true, windowsVerbatimArguments: spec.verbatim === true, stdio: ['ignore', out.fd, err.fd] });
+          windowsHide: true, windowsVerbatimArguments: spec.verbatim === true, stdio: [spec.stdin === undefined ? 'ignore' : 'pipe', out.fd, err.fd] });
         const finish = code => { if (!done) { done = true; clearTimeout(timer); resolve(code); } };
+        if (spec.stdin !== undefined) { child.stdin.on('error', () => {}); child.stdin.end(spec.stdin); }
         child.on('error', () => finish(-1));
         child.on('exit', code => finish(code ?? -1));
         timer = setTimeout(() => {
@@ -731,7 +753,7 @@ export const ONEDRIVE_PATH = "$word = -join ([char[]]@(0x5d3,0x5d5,0x5d2,0x5de,0
   "$folder = -join ([char[]]@(0x5e9,0x5d5,0x5dc,0x5d7,0x5df,0x20,0x5d4,0x5e2,0x5d1,0x5d5,0x5d3,0x5d4)); " +
   String.raw`$unexpanded = '%USERPROFILE%\OneDrive - ' + $word + '\' + $folder; $desktop = [Environment]::ExpandEnvironmentVariables($unexpanded); `;
 
-async function startBackground({ executable, args, env, directory, stem = 'launch-supervisor' }) {
+export async function startBackground({ executable, args, env, directory, stem = 'launch-supervisor' }) {
   const out = await fs.open(path.join(directory, stem + '.stdout.log'), 'wx');
   const err = await fs.open(path.join(directory, stem + '.stderr.log'), 'wx');
   const state = { exitCode: null };
@@ -768,9 +790,9 @@ export function createActions({ root, directory, env, capture, emit, request = f
   };
   const rootShell = (step, script) => raw(step, 'wsl.exe', [...ROOT_ARGS, script]);
   // Account paths come from getent, never Windows HOME or interpolated shell text.
-  const doctorLog = (step, name) => raw(step, 'wsl.exe', ['-d', 'Ubuntu-24.04', '-u', name,
+  const doctorLog = (step, name, tail = false) => raw(step, 'wsl.exe', ['-d', 'Ubuntu-24.04', '-u', name,
     '--exec', '/usr/bin/env', '-i', '/usr/bin/bash', '--norc', '-c',
-    'account=$(/usr/bin/id -un); home=$(/usr/bin/getent passwd "$account" | /usr/bin/cut -d: -f6); log="$home/.campaign-board/logs/doctor.log"; if [ -f "$log" ]; then /usr/bin/cat "$log"; fi']);
+    'account=$(/usr/bin/id -un); home=$(/usr/bin/getent passwd "$account" | /usr/bin/cut -d: -f6); log="$home/.campaign-board/logs/doctor.log"; if [ -f "$log" ]; then ' + (tail ? '/usr/bin/tail -c 65536 --' : '/usr/bin/cat') + ' "$log"; fi']);
   const checkedPS = async (step, body, timeoutMs) => {
     const result = await powershell(step, body, timeoutMs);
     ensure(!result.timedOut && result.exitCode === 0 && !result.truncated, 'CI_CHECK_FAILED'); return result.stdout;
@@ -778,6 +800,15 @@ export function createActions({ root, directory, env, capture, emit, request = f
   const shortcut = SHORTCUT_CHECK;
   return async (action, context) => {
     switch (action) {
+      case 'advance-diagnostics': {
+        const text = await checkedPS('advance-diagnostics',
+          `$p = Join-Path ${quotePS(state)} 'advance.stderr.log'; if (Test-Path -LiteralPath $p) { [Console]::Write([IO.File]::ReadAllText($p)) }`, 30000);
+        // An allowlist keeps arbitrary native stderr and process-controlled data private.
+        for (const line of text.split(/\r?\n/)) {
+          if (/^@@diag update reason=[A-Za-z0-9:._-]+ pid=[0-9]+ comm=(?:unknown|node|next-server|bash|python3|editor) inode=[0-9]+$/.test(line)) emit(line);
+        }
+        return;
+      }
       case 'wsl-install-evidence': {
         let evidence;
         try { evidence = JSON.parse((await fs.readFile(path.join(state, 'phases', 'enable-wsl.json'), 'utf8')).replace(/^\uFEFF/, '')); }
@@ -872,6 +903,29 @@ export function createActions({ root, directory, env, capture, emit, request = f
       case 'answers-gone': ensure(!(await fs.stat(path.join(state, 'answers.json')).then(() => true, error => {
         if (error?.code === 'ENOENT') return false; throw error;
       })), 'CI_ANSWERS_LEFT'); return;
+      case 'doctor-diagnostics': {
+        ensure(full(/^[a-z_][a-z0-9_-]{0,31}$/, context.name), 'CI_LINUX_NAME_INVALID');
+        const log = await doctorLog(action, context.name, true);
+        // Linux run.sh's private stderr log and the appended JSON report share
+        // logs/doctor.log. Read once as the account, before any cleanup.
+        let report, entry;
+        for (const line of log.split(/\r?\n/).reverse()) {
+          try {
+            const value = JSON.parse(line);
+            if (value?.schema === 1 && typeof value.ok === 'boolean' && Array.isArray(value.checks)) {
+              report = value; entry = line; break;
+            }
+          } catch { /* A partial tail or private stderr is not a JSON report. */ }
+        }
+        emit('@@ci doctor-last-json (last retained entry; may predate this attempt)');
+        emit(entry ? redactTail(entry, env.USERPROFILE) : '(unavailable)');
+        // Keep validated check identities useful even if a private summary
+        // causes the whole JSON line to be redacted by Job A's tail filter.
+        const ids = report?.checks?.filter(check => check?.status === 'fail').map(check => check.id);
+        if (ids?.every(id => full(/^[a-z0-9-]{1,40}$/, id))) emit('@@ci doctor-failures=' + ids.join(','));
+        evidenceTail(log, '@@ci doctor-run-log: ', 40, env.USERPROFILE, emit);
+        return;
+      }
       case 'doctor-baseline': {
         doctorBaseline = undefined;
         const log = await doctorLog(action, context.name);
@@ -1161,7 +1215,7 @@ exit $p.ExitCode;`], directory });
   };
 }
 
-async function tailFile(file) {
+export async function tailFile(file) {
   try {
     const handle = await fs.open(file, 'r');
     try {
@@ -1174,7 +1228,7 @@ async function tailFile(file) {
 }
 export function selectMode(argv) {
   if (!argv.length) return 'a';
-  if (argv.length === 1 && ['--a2', '--filter', '--cleanup', '--build-zip'].includes(argv[0])) return argv[0].slice(2);
+  if (argv.length === 1 && ['--a2', '--filter', '--cleanup', '--build-zip', '--update-from-published', '--cleanup-update'].includes(argv[0])) return argv[0].slice(2);
   throw new Error('CI_ARGUMENT_INVALID');
 }
 export async function main(argv = process.argv.slice(2)) {
@@ -1186,6 +1240,10 @@ export async function main(argv = process.argv.slice(2)) {
     if (reason) { emit(reason); return 2; }
   }
   try { mode = selectMode(argv); } catch { emit(argv.includes('--a2') ? '@@ci a2-refused=1' : 'Job A: invalid arguments.'); return 2; }
+  if (['update-from-published', 'cleanup-update'].includes(mode)) {
+    const { runPublishedUpdate } = await import('./ci-windows-install-update.mjs');
+    return runPublishedUpdate({ platform: process.platform, env, emit, cleanup: mode === 'cleanup-update' });
+  }
   if (mode === 'a2') {
     const { runA2 } = await import('./ci-windows-install-a2.mjs');
     return runA2({ platform: process.platform, env, emit });
@@ -1237,6 +1295,7 @@ export function startMain(run = main) {
   // before awaiting that adapter, avoiding a circular top-level-await deadlock.
   Promise.resolve().then(run).then(finish).catch(() => {
     process.stderr.write(process.argv.includes('--a2') ? '@@ci a2-driver=failed\n'
+      : process.argv.some(arg => ['--update-from-published','--cleanup-update'].includes(arg)) ? '@@ci windows-update driver=ci-windows-install-update.mjs failed\n'
       : 'Job A driver failed. Raw output remains in RUNNER_TEMP/job-a.\n');
     finish(1);
   });

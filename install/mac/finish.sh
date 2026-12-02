@@ -138,6 +138,23 @@ cb_doctor_body() {
     [ "$cb_rc" -eq 0 ] && [ "$cb_parse" -eq 0 ]
 }
 
+cb_doctor_finish_update() {
+    [ "${cb_tools_system:-}" = Linux ] || return 0
+    [ -e "$cb_state/update-journal.json" ] || [ -L "$cb_state/update-journal.json" ] || return 0
+    # Use the new checkout's updater and plain detached HEAD; never run git here.
+    local cb_update_head=''
+    if [ ! -L "$cb_board_root/.git" ] && [ ! -L "$cb_board_root/.git/HEAD" ] && [ -f "$cb_board_root/.git/HEAD" ]; then
+        IFS= read -r cb_update_head < "$cb_board_root/.git/HEAD"
+    fi
+    if [[ "$cb_update_head" =~ ^[0-9a-f]{40}$ ]] &&
+        /bin/bash --norc "$cb_board_root/install/wsl/update.sh" finish-done "$cb_update_head" >/dev/null 2>&1; then
+        return 0
+    fi
+    cb_message doctor.update_journal
+    printf '%s\n' '@@warning code=UPDATE_JOURNAL'
+    return 0
+}
+
 cb_doctor() (
     local cb_state cb_tools cb_node_dir cb_node_version cb_node_platform cb_uv_target cb_account_home cb_helper cb_env=()
     # Bash 3.2 unwinds function locals before its subshell EXIT trap runs.
@@ -157,7 +174,9 @@ cb_doctor() (
     cb_mktemp=$(cb_mac_tool DOCTOR_MKTEMP /usr/bin/mktemp) && cb_rm=$(cb_mac_tool DOCTOR_RM /bin/rm) || exit 20
     cb_doctor_file=$("$cb_mktemp" "$cb_state/.doctor.XXXXXX" 2>/dev/null) || { cb_doctor_file=''; exit 20; }
     cb_mac_foreground_bound 90 cb_doctor_body 2>/dev/null; cb_rc=$?
-    "$cb_rm" -f "$cb_doctor_file" >/dev/null 2>&1 || cb_rc=20
+    if "$cb_rm" -f "$cb_doctor_file" >/dev/null 2>&1; then cb_doctor_file=''
+    else cb_rc=20; fi
+    if [ "$cb_rc" -eq 0 ]; then cb_doctor_finish_update; fi
     exit "$cb_rc"
 )
 

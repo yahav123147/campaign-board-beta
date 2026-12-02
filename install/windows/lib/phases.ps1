@@ -49,6 +49,16 @@ function Convert-PhaseResult {
     }
     $result = New-PhaseResult $status $code $last
     if ($Native.ExitCode -ne $result.ExitCode) { return (New-PhaseResult 'fail' 'PROTOCOL_ERROR') }
+    if ($Step -ceq 'advance' -and $code -ceq 'UPDATE_FOLDER_IN_USE') {
+        $template = Get-BoardMessage 'UPDATE_FOLDER_IN_USE'
+        $pattern = '\A' + [regex]::Escape($template).Replace([regex]::Escape('{item}'), '([^@\p{Cc}\p{Cf}]{1,80})') + '\z'
+        foreach ($line in ($Native.Stdout -split '\r?\n')) {
+            if ($line -cmatch $pattern) { $result | Add-Member -NotePropertyName Item -NotePropertyValue $Matches[1]; break }
+        }
+    }
+    if ($Step -ceq 'doctor' -and $code -ceq 'DOCTOR_OK' -and $Native.Stdout -cmatch '(?m)^@@warning code=UPDATE_JOURNAL\r?$') {
+        $result | Add-Member -NotePropertyName UpdateWarning -NotePropertyValue $true
+    }
     return $result
 }
 
@@ -323,6 +333,206 @@ function Invoke-PhaseClone {
         $native = Invoke-Wsl -User $account.Name -Home $resolved.Home -Arguments @('/usr/bin/bash', '--norc', "$stage/clone.sh", $source.repository, $source.commit, $release.Commit) -TimeoutMs (Get-PhaseTimeout 900000)
         return (Convert-PhaseResult $native 'clone')
     } catch { return (Get-PhaseReleaseFailure $_ 'ENTRY_STATE') }
+}
+
+function Get-PhasePredecessors {
+    param([byte[]]$Bytes)
+    $text = (New-Object Text.UTF8Encoding $false, $true).GetString($Bytes)
+    $known = @{}; $tags = @{}
+    $lines = @($text -split '\r?\n')
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        if ($i -eq $lines.Count - 1 -and $lines[$i] -ceq '') { continue }
+        if ($lines[$i] -cnotmatch '\A(win-v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)) ([0-9a-f]{40}) ([0-9a-f]{64})\z') { throw 'UPDATE_UNKNOWN' }
+        if ($tags.ContainsKey($Matches[1]) -or $known.ContainsKey($Matches[2])) { throw 'UPDATE_UNKNOWN' }
+        $tags[$Matches[1]] = $true; $known[$Matches[2]] = $Matches[3]
+    }
+    return $known
+}
+
+function Get-PhaseOldManifest {
+    param([string]$Commit, $Known)
+    if (!$Known.ContainsKey($Commit)) { throw 'UPDATE_UNKNOWN' }
+    $releases = Join-Path (Get-EntryRoot) 'releases'
+    $release = Join-Path $releases $Commit
+    $file = Join-Path $release 'MANIFEST.sha256'
+    try {
+        foreach ($target in @($releases, $release, $file)) {
+            if ((Get-Item -LiteralPath $target -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'UPDATE_UNKNOWN' }
+        }
+        $bytes = [IO.File]::ReadAllBytes($file)
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { $hash = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant() }
+        finally { $sha.Dispose() }
+        if ($hash -cne $Known[$Commit]) { throw 'UPDATE_UNKNOWN' }
+        return ,$bytes
+    } catch { throw 'UPDATE_UNKNOWN' }
+}
+
+function Remove-PhaseUpdateStage {
+    param([string]$User, [string]$LinuxHome, [string]$Stage, [string]$Identity, $Files)
+    $hashes = @{}
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { foreach ($name in $Files.Keys) { $hashes[$name] = [BitConverter]::ToString($sha.ComputeHash($Files[$name])).Replace('-', '').ToLowerInvariant() } }
+    finally { $sha.Dispose() }
+    $cleanupProbe = @'
+import base64, hashlib, json, os, pathlib, re, stat, sys
+p = pathlib.Path(sys.argv[1]); fd = None
+try:
+    if not re.fullmatch(r'\.campaign-board-upd-tmp-[A-Za-z0-9]{8}', p.name): raise ValueError()
+    fd = os.open(p, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    info = os.fstat(fd)
+    if f'{info.st_dev}:{info.st_ino}' != sys.argv[2] or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700: raise ValueError()
+    expected = json.loads(base64.b64decode(sys.argv[3], validate=True))
+    allowed = {'update.py', 'update.sh', 'messages-he.json', 'MANIFEST.sha256', 'OLD-MANIFEST.sha256', 'predecessors.txt'}
+    if set(expected) != allowed: raise ValueError()
+    names = os.listdir(fd)
+    if set(names) - allowed: raise ValueError()
+    def identity(st):
+        return (st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    verified = {}
+    for name in names:
+        child = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        with os.fdopen(child, 'rb') as stream:
+            st = os.fstat(stream.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1 or st.st_size > 16 * 1024 * 1024: raise ValueError()
+            if hashlib.sha256(stream.read()).hexdigest() != expected[name]: raise ValueError()
+            verified[name] = st
+    # No recursive removal, and no following directory entries through links.
+    for name, st in verified.items():
+        if identity(os.stat(name, dir_fd=fd, follow_symlinks=False)) != identity(st): raise ValueError()
+        os.unlink(name, dir_fd=fd)
+    current = p.lstat()
+    if current.st_dev != info.st_dev or current.st_ino != info.st_ino: raise ValueError()
+    os.rmdir(p)
+    print('REMOVED')
+except (OSError, ValueError, KeyError):
+    print('RETAINED')
+finally:
+    if fd is not None: os.close(fd)
+'@
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($hashes | ConvertTo-Json -Depth 20 -Compress)))
+    $result = Invoke-Wsl -User $User -Home $LinuxHome -Arguments @('/usr/bin/python3', '-I', '-S', '-', $Stage, $Identity, $encoded) -Stdin ([Text.Encoding]::UTF8.GetBytes($cleanupProbe)) -TimeoutMs 15000
+    return (!$result.Code -and !$result.TimedOut -and !$result.StdoutTruncated -and $result.ExitCode -eq 0 -and $result.Stdout.Trim() -ceq 'REMOVED')
+}
+
+function Invoke-PhaseUpdate {
+    param([ValidateSet('check', 'advance')][string]$Operation, [string]$Name = '', [switch]$StopBoard)
+    $stage = ''; $stageIdentity = ''; $outcome = $null; $files = @{}
+    try {
+        $source = Read-EntryJson (Join-Path (Get-EntryRoot) 'source.json')
+        if (!(Test-PhaseSource $source)) { return (New-PhaseResult 'need-user' 'SOURCE_MISSING') }
+        $release = Get-PhaseReleaseData @('install/wsl/update.sh', 'install/wsl/update.py', 'install/windows/predecessors.txt', 'install/messages-he.json')
+        if ($source.commit -cne $release.Commit) { return (New-PhaseResult 'need-user' 'UPDATE_UNKNOWN') }
+        $chain = $release.Files['install/windows/predecessors.txt'].Bytes
+        $known = Get-PhasePredecessors $chain
+        $account = Resolve-PhaseName $Name
+        if ($account.Result) { return $account.Result }
+        $ownership = Confirm-PhaseOwner $account.Name
+        if ($ownership.ExitCode -ne 0) { return $ownership }
+        $resolved = Resolve-WslHome -User $account.Name -TimeoutMs (Get-PhaseTimeout 120000)
+        if (!$resolved.Success -or !(Test-WslHome $resolved.Home)) { return (New-PhaseResult 'fail' 'HOME_INVALID') }
+        $linuxHome = $resolved.Home.TrimEnd('/')
+        if ($Operation -ceq 'check') {
+            # stdin executes only the authenticated NEW release bytes. The small
+            # chain is inert base64 argv data. No Linux staging or journal writes.
+            $native = Invoke-Wsl -User $account.Name -Home $resolved.Home -Arguments @('/usr/bin/python3', '-I', '-S', '-', 'check', $source.repository, $release.Commit, '--predecessors-base64', [Convert]::ToBase64String($chain)) -Stdin $release.Files['install/wsl/update.py'].Bytes -TimeoutMs (Get-PhaseTimeout 120000)
+            return (Convert-PhaseResult $native 'update-check')
+        }
+        # Read detached HEAD as data, without invoking any installed checkout code.
+        # Recovery stages the journal's newX manifest after exchange, otherwise plain HEAD.
+        $headProbe = @'
+import json, os, pathlib, re, stat, sys
+h = pathlib.Path(sys.argv[1]); live = h / 'campaign-board'
+def regular(p):
+    if not stat.S_ISREG(p.lstat().st_mode): raise ValueError()
+    return p.read_bytes()
+try:
+    if not os.path.lexists(live): print('NONE'); sys.exit(0)
+    for p in (h, live, live / '.git'):
+        if not stat.S_ISDIR(p.lstat().st_mode): raise ValueError()
+    old = regular(live / '.git/HEAD').decode('ascii').removesuffix('\n')
+    journal = h / '.campaign-board/update-journal.json'
+    if os.path.lexists(journal):
+        try:
+            if not stat.S_ISDIR(journal.parent.lstat().st_mode): raise ValueError()
+            j = json.loads(regular(journal))
+            state = j['state']
+            if state in ('swapped', 'superseded') or (state == 'swapping' and live.lstat().st_ino == j['stageInode']):
+                if live.lstat().st_ino != j['stageInode'] or old != j['newX']: raise ValueError()
+                old = j['newX']
+            elif state == 'done':
+                if old != j['newX']: raise ValueError()
+            elif state not in ('planned', 'swapping', 'rolled-back') and not re.fullmatch(r'(moving|moved):[0-9]+', state):
+                raise ValueError()
+        except Exception:
+            print('JOURNAL'); sys.exit(0)
+    if not isinstance(old, str) or not re.fullmatch('[0-9a-f]{40}', old): raise ValueError()
+    print('@@board step=update-check status=ok code=UPDATE_SOURCE oldX=' + old)
+except Exception:
+    print('UNKNOWN')
+'@
+        $head = Invoke-Wsl -User $account.Name -Home $resolved.Home -Arguments @('/usr/bin/python3', '-I', '-S', '-', $linuxHome) -Stdin ([Text.Encoding]::UTF8.GetBytes($headProbe)) -TimeoutMs (Get-PhaseTimeout 120000)
+        if ($head.Code -ceq 'NATIVE_UNAVAILABLE') { throw 'NATIVE_UNAVAILABLE' }
+        if ($head.TimedOut -or $head.Code -or $head.StdoutTruncated -or $head.ExitCode -ne 0) { throw 'UPDATE_UNKNOWN' }
+        $old = $head.Stdout.TrimEnd([char[]]"`r`n")
+        if ($old -ceq 'NONE') { throw 'UPDATE_UNKNOWN' }
+        if ($old -ceq 'JOURNAL') { return (New-PhaseResult 'fail' 'UPDATE_JOURNAL') }
+        if ($old -cnotmatch '\A@@board step=update-check status=ok code=UPDATE_SOURCE oldX=([0-9a-f]{40})\z') { throw 'UPDATE_UNKNOWN' }
+        $old = $Matches[1]
+        # A current-release retry may be cleaning a done journal. Otherwise the
+        # only authority for retained old bytes is the new release's chain.
+        $oldManifest = if ($old -ceq $release.Commit) { $release.Manifest } else { Get-PhaseOldManifest $old $known }
+        $mkdir = Invoke-Wsl -User $account.Name -Home $resolved.Home -Arguments @('/usr/bin/mktemp', '-d', "$linuxHome/.campaign-board-upd-tmp-XXXXXXXX") -TimeoutMs (Get-PhaseTimeout 120000)
+        if ($mkdir.Code -ceq 'NATIVE_UNAVAILABLE') { throw 'NATIVE_UNAVAILABLE' }
+        if ($mkdir.TimedOut -or $mkdir.Code -or $mkdir.StdoutTruncated -or $mkdir.ExitCode -ne 0) { throw 'UPDATE_FAILED' }
+        if ($mkdir.Stdout -cnotmatch ('\A' + [regex]::Escape("$linuxHome/.campaign-board-upd-tmp-") + '[A-Za-z0-9]{8}\r?\n?\z')) { throw 'UPDATE_FAILED' }
+        $stage = $mkdir.Stdout.TrimEnd([char[]]"`r`n")
+        $files = @{
+            'update.sh' = $release.Files['install/wsl/update.sh'].Bytes
+            'update.py' = $release.Files['install/wsl/update.py'].Bytes
+            'messages-he.json' = $release.Files['install/messages-he.json'].Bytes
+            'MANIFEST.sha256' = $release.Manifest
+            'predecessors.txt' = $chain
+            'OLD-MANIFEST.sha256' = $oldManifest
+        }
+        $identityProbe = @'
+import os, stat, sys
+p = os.lstat(sys.argv[1])
+if not stat.S_ISDIR(p.st_mode) or p.st_uid != os.getuid() or stat.S_IMODE(p.st_mode) != 0o700: sys.exit(1)
+print(f'{p.st_dev}:{p.st_ino}')
+'@
+        $identity = Invoke-Wsl -User $account.Name -Home $resolved.Home -Arguments @('/usr/bin/python3', '-I', '-S', '-', $stage) -Stdin ([Text.Encoding]::UTF8.GetBytes($identityProbe)) -TimeoutMs (Get-PhaseTimeout 15000)
+        if ($identity.Code -or $identity.TimedOut -or $identity.StdoutTruncated -or $identity.ExitCode -ne 0 -or $identity.Stdout -cnotmatch '\A[0-9]+:[0-9]+\r?\n?\z') { throw 'UPDATE_FAILED' }
+        $stageIdentity = $identity.Stdout.Trim()
+        foreach ($file in $files.Keys) {
+            if (!(Copy-WslUserBytes -User $account.Name -LinuxHome $resolved.Home -Target "$stage/$file" -Bytes $files[$file] -TimeoutMs 120000)) { throw 'UPDATE_FAILED' }
+        }
+        $arguments = @('/usr/bin/bash', '--norc', "$stage/update.sh", 'advance', $source.repository, $release.Commit, "$stage/MANIFEST.sha256", "$stage/OLD-MANIFEST.sha256", "$stage/predecessors.txt")
+        if ($StopBoard) { $arguments += '--stop-board' }
+        # Fixed CI fault only; neither a buyer nor an inherited WSLENV enables it.
+        if ($env:CAMPAIGN_BOARD_TEST -ceq '1' -and $env:CAMPAIGN_BOARD_CI_RUNNER -ceq '1' -and $env:CAMPAIGN_BOARD_CI_UPDATE_CRASH -ceq 'after-env') {
+            $arguments = @('/usr/bin/env', 'CAMPAIGN_BOARD_TEST=1', 'CAMPAIGN_BOARD_CI_RUNNER=1', 'CAMPAIGN_BOARD_CI_UPDATE_CRASH=after-env') + $arguments
+        }
+        # Best-effort, owner-private stderr survives stage cleanup and worker exit.
+        # A diagnostic write failure must never prevent or change advance.
+        $stderrLog = Join-Path (Get-EntryRoot) 'advance.stderr.log'
+        try { Write-AtomicUtf8 -Path $stderrLog -Text '' -AllowAclFallback } catch {}
+        $native = Invoke-Wsl -User $account.Name -Home $resolved.Home -Arguments $arguments -TimeoutMs (Get-PhaseTimeout 1800000)
+        try { Write-AtomicUtf8 -Path $stderrLog -Text ([string](Get-EntryOptionalField $native 'Stderr')) -AllowAclFallback } catch {}
+        $outcome = Convert-PhaseResult $native 'advance'
+        return $outcome
+    } catch {
+        $outcome = if ($_.Exception.Message -ceq 'UPDATE_UNKNOWN') { New-PhaseResult 'need-user' 'UPDATE_UNKNOWN' } else { Get-PhaseReleaseFailure $_ 'UPDATE_FAILED' }
+        return $outcome
+    } finally {
+        if ($stage) {
+            $removed = $false
+            if ($stageIdentity) {
+                try { $removed = Remove-PhaseUpdateStage $account.Name $resolved.Home $stage $stageIdentity $files } catch {}
+            }
+            if (!$removed -and $outcome) { $outcome | Add-Member -NotePropertyName StageRetained -NotePropertyValue $stage }
+        }
+    }
 }
 
 function Get-PhaseAnswersFile {

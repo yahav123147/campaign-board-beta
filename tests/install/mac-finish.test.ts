@@ -91,7 +91,7 @@ const r = cp.spawnSync(${JSON.stringify(process.execPath)}, args, {stdio:'inheri
     fake("open", `printf '%s\\n' "$@" > ${quote(path.join(base, "open.args"))}; [ ! -f ${quote(path.join(base, "open-fail"))} ]`);
     fake("caffeinate", `printf '%s\\n' "$@" > ${quote(path.join(base, "caffeinate.args"))}`);
     fake("curl", `printf '%s\\n' "$@" > ${quote(path.join(base, "curl.args"))}; if [ -f ${quote(path.join(base, "http-fail"))} ]; then echo 503; else echo 200; fi`);
-    write(path.join(root, "node_modules/.bin/next"), `#!/bin/bash\nprintf '%s\\n' "$@" > ${quote(path.join(base, "next.args"))}\nprintf '%s\\n' "$TEST_KEEP" "$PATH" > ${quote(path.join(base, "next.env"))}\nsleep 2\n`, 0o700);
+    write(path.join(root, "node_modules/.bin/next"), `#!/bin/bash\nprintf '%s\\n' "$@" > ${quote(path.join(base, "next.args"))}\nprintf '%s\\n' "$TEST_KEEP" "$PATH" > ${quote(path.join(base, "next.env"))}\nprintf '%s' "\${NEXT_TELEMETRY_DISABLED-unset}" > ${quote(path.join(base, "next.telemetry"))}\nsleep 2\n`, 0o700);
     write(path.join(state, "answers.json"), '{"name":"Private business","fact":"Private fact"}');
     write(path.join(root, ".env.local"), 'KEEP=original\nPREVIEW_PORT="4326"\n');
   });
@@ -585,9 +585,11 @@ const link=fs.link; fs.link=async(...args)=>{await link(...args); process.kill(p
     result(command("status", "configure"), "CONFIGURE_OK"); expect(fs.existsSync(marker)).toBe(false);
   });
   it("runs with port fallback, preserves the caller environment, and opens the chosen URL", () => {
+    env.NEXT_TELEMETRY_DISABLED = "0";
     write(path.join(base, "port-busy"), ""); result(command("launcher"), "LAUNCHER_OK");
     const r = launch(); expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(read(path.join(base, "next.args"))).toBe("dev\n-H\n127.0.0.1\n--port\n4311\n");
+    expect(read(path.join(base, "next.telemetry"))).toBe("1");
     expect(read(path.join(base, "open.args"))).toBe("http://127.0.0.1:4311\n");
     expect(read(path.join(base, "caffeinate.args"))).toMatch(/^-i\n-w\n\d+\n$/);
     expect(read(path.join(base, "next.env"))).toContain(`kept\n${path.dirname(node)}:${base}:`);

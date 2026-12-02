@@ -1952,7 +1952,7 @@ An identical file without verified success is retried.
 ## Windows background worker
 
 `board.ps1 start <phase>` and `board.ps1 wait <phase>` support `distro-install`,
-`distro-version`, `ca`, `provision`, `clone`, `net-probe`, `node`, `python`,
+`distro-version`, `ca`, `provision`, `clone`, `advance`, `net-probe`, `node`, `python`,
 `claude-install`, `deps`, `browser`, `configure`, `doctor`, `login-wait`,
 and the test-only `selftest`. No other start/wait phases are accepted. The CIM worker runs with the
 caller's token, normally unelevated, in the current user's session. The task fallback uses a limited
@@ -1968,6 +1968,7 @@ thrown, records fail/NATIVE_UNAVAILABLE (20). Rerun `distro` after either repair
 
 The worker dot-sources phases.ps1 and network.ps1. Dispatch is ca to
 Invoke-PhaseCa, provision to Invoke-PhaseProvision, clone to Invoke-PhaseClone,
+advance to Invoke-PhaseUpdate,
 net-probe to Invoke-PhaseNetProbe, login-wait to Invoke-PhaseLoginWait, and the
 seven remaining body phases to Invoke-PhaseLinuxStep with the phase as step.
 No Linux-name argument is supplied: the bodies resolve the saved name.
@@ -2005,6 +2006,7 @@ owner verification (2 x 300000 + 120000) and home resolution (120000).
 | configure | selection 3000000 + owner 720000 + home 120000 + answers 120000 + step 1800000 | 6060000 |
 | doctor | selection 3000000 + owner 720000 + home 120000 + step 300000 | 4440000 |
 | login-wait | aggregate polling budget 600000 | 900000 |
+| advance | aggregate update budget 1500000 | 1800000 |
 
 These are worst-case ceilings, not expected running times. Net-probe allows
 30000 + 20000 per Windows/both endpoint (currently fifteen). Its fixed 30000 ms
@@ -2779,7 +2781,7 @@ shortcut folder fallback and OneDrive desktop sync without changing settings.
 On need-user follow the returned Hebrew line; on failure stop for support.
 Windows has no support bundle yet: send the last Hebrew and machine lines.
 worker-clean is a consented support-only cleanup command. Uninstall is not
-available yet on Windows; ask support. Update is not available yet on Windows.
+available yet on Windows; ask support. Windows release updates use update-check and the consented advance worker described below.
 
 ## Windows release tool
 
@@ -3588,3 +3590,99 @@ identity before reconstructing output. Each run accepts at most 60 capture lines
 `@@ci a2-evidence truncated=1` marker when that cap is exceeded. Invalid lines do
 not consume this budget. EvidenceProcess reports bounded process
 completion, not success of every probe. Raw captures remain private.
+
+
+## Windows release update
+
+The newest Windows sentence installs the authenticated new release in
+`%LOCALAPPDATA%\CampaignBoard\releases\<newX>`. After `source`, before clone,
+`board.ps1 update-check` runs the new release's update.py through Invoke-Wsl as
+an owned account (Confirm-PhaseOwner, Resolve-WslHome). It is a foreground,
+read-only Linux check: Python receives authenticated source on stdin and the
+ASCII predecessor chain as inert base64 argv, without creating a stage or
+changing a journal. A fresh home or matching HEAD returns skip/UPDATE_NONE.
+A known older HEAD returns ok/UPDATE_AVAILABLE; an unknown or newer HEAD gives
+need-user/UPDATE_UNKNOWN and asks for the newest sentence, then support.
+
+`install/windows/predecessors.txt` is committed into X, one ASCII line per
+older release: `<win-vN.N.N> <X sha1> <MANIFEST.sha256 sha256>`. The first entry
+is win-v0.1.0, X 24430100cbccdaa3e6c7d95d66a04252bf5e89bc, manifest hash
+90ae6ebdb0c036cc135a510b208a05e616e87e5b9083cd19c84b9034f6077d58.
+The chain, update.py and update.sh are required archive files. Release-check
+rejects malformed/duplicate entries and versions at or above its tag; it checks
+published release data (CLI requires network verification unless --offline is explicit; network errors or unverified predecessors fail the check. The module API defaults to offline local verification; only offline mode may report PREDECESSORS_UNVERIFIED) and verifies newX's ignore rules for
+node_modules/, .next/, .env.local and runs/ in an isolated checkout.
+
+Consent uses exactly: יש לך כבר בורד מותקן. לעדכן אותו לגרסה החדשה? העסקים, הקמפיינים וההתחברות ל-Claude נשמרים.
+After yes Claude tells the buyer to keep the board closed until completion,
+then runs `board.ps1 start advance` / `board.ps1 wait advance`. Advance has a
+1800-second total worker budget (including setup and terminal publication),
+a hidden process with the usual scheduled-task fallback, and one optional
+literal argument `--stop-board`. Every worker start and fallback admission
+holds `phases/admission.lock` briefly while checking conflicting phase entry
+reservations and pid/creation-time owners, then publishing ownership. Advance
+refuses every other live worker, and every other worker refuses a live advance.
+Owner checks share a fifteen-second deadline while holding admission; exhausted time returns UPDATE_BUSY.
+A delayed worker rechecks admission when it claims its phase reservation.
+worker-clean leaves the shared admission.lock inode in place.
+A second advance also returns need-user/UPDATE_BUSY. Linux additionally holds
+all eight step locks and maintenance/server/startup reservations throughout.
+
+Advance reads plain detached .git/HEAD without running Git in the live tree.
+The read-only query reports `@@board step=update-check status=ok code=UPDATE_SOURCE oldX=<sha>`. After an exchange, oldX is the journal's newX, checked against live HEAD and the recorded staging inode; otherwise it is plain HEAD. Windows reads the retained
+`releases\<oldX>\MANIFEST.sha256` and authenticates its bytes against the new
+chain before copying anything; absent or mismatched bytes give UPDATE_UNKNOWN.
+The current release manifest covers an already-current retry. The new updater,
+its message catalog, new MANIFEST, predecessor chain and authenticated old
+MANIFEST are copied with Copy-WslUserBytes into an owned
+`~/.campaign-board-upd-tmp-XXXXXXXX` folder, outside clone's sweep patterns.
+The command is `bash --norc <stage>/update.sh advance <repo> <newX>
+<new-manifest> <old-manifest> <predecessors> [--stop-board]`. No code is loaded
+from the old checkout. Stage bytes are private and verified after transfer. After advance returns, Windows removes only that stage, pinned by device/inode, with an allowlist and hash/ownership checks of regular single-link files. It never recursively follows links. Uncertain cleanup retains the folder and lists its exact path in `@@warning code=UPDATE_STAGE_RETAINED path=<stage>`, preserved through start/wait.
+
+Results use one @@board line: ok/skip exit 0, need-user exit 10, fail exit 20;
+worker start/wait retain their existing running exit 30 protocol.
+UPDATE_BOARD_OPEN asks the buyer to close the window and retry. After two
+consecutive occurrences Claude offers exactly: לסגור את הבורד בשבילך?
+Only a yes permits advance --stop-board, which checks active runs before
+signalling the identity-verified board server (TERM, then KILL only after a
+fresh identity check). UPDATE_RUN_ACTIVE and UPDATE_FOLDER_IN_USE require
+finishing work or closing the named other application; stop-board cannot
+bypass them. UPDATE_PORT_IN_USE: follow its line once (close programs or restart); if it repeats after a restart, stop for support.
+UPDATE_STOP_FAILED asks for a reboot and the newest sentence.
+UPDATE_BUSY asks to wait. UPDATE_LOCAL_CHANGES, UPDATE_GIT_CONFIG,
+UPDATE_COLLISION, UPDATE_CONFLICT, UPDATE_JOURNAL and UPDATE_FAILED stop for
+support; follow each Hebrew line, without manual renames/deletions or log reads.
+
+The mode-600 journal `~/.campaign-board/update-journal.json` records oldX/newX,
+staging/previous paths, identities and carry inventory before moving buyer
+files. States are planned, moving:<i>, moved:<i>, swapping, swapped, done,
+rolled-back, and superseded. Pre-swap recovery rolls back with NOREPLACE; swapping uses
+recorded inodes to determine whether RENAME_EXCHANGE happened; after exchange
+recovery only finishes forward. The live folder is never absent. Previous
+folders remain; this update never deletes them. update-check never recovers
+or removes journals. UPDATE_JOURNAL_PENDING for a different release than the pasted sentence requires Claude to ask the update consent question before advance; on no, stop. If the pending release cannot be established from the conversation, ask as well. Resuming the same already approved release routes back to advance;
+UPDATE_ROLLED_BACK reruns the check, and a different requested X first resumes
+the journal's transaction. After finishing X1 forward, advance authenticates X1 in X2's predecessor chain and the supplied X1 MANIFEST, archives the X1 journal as superseded without deleting any tree, and completes a fresh X1 to X2 transaction in the same call. Missing or untrusted X1 data returns UPDATE_UNKNOWN without retrying. The active journal, including rolled-back state, stays in place until the next planned journal atomically replaces it. Done cleanup belongs only to advance when returning UPDATE_NONE, under reservations after matching the doctor-passed journal newX to HEAD and the requested release. finish-done returns success without reservations for an already done journal matching plain HEAD.
+
+UPDATE_ADVANCED resumes the normal guide at clone (CLONE_PRESENT), then node,
+python, claude-install, Claude status/login, deps, browser, configure, doctor,
+shortcut and first-start. The new launch.sh refuses startup until journal done.
+Only successful Linux cb_doctor, as used by Windows, invokes the new checkout's
+update.sh/update.py finish-done with its plain HEAD, and only if a journal
+exists. The updater requires journal newX == HEAD for a swapped transaction. After a rollback, doctor may instead mark done only when journal oldX == requested X == plain HEAD and the live folder matches the recorded liveInode, and only after its staging folder has been archived. The done journal records that verified live X; every other rolled-back case remains gated. Marking failure prints a
+Hebrew warning to contact support (`@@warning code=UPDATE_JOURNAL`, also printed by Windows, persisted as the validated worker updateWarning boolean); DOCTOR_OK remains successful and the startup
+gate remains closed. It never marks done after doctor failure.
+
+Business data and Claude login outside the checkout remain untouched; ignored
+buyer files, including .env.local (moved first) and runs/, retain their identities.
+Regenerable caches stay in the previous folder; later dependency steps may
+rebuild node_modules, .next and the Python environment. Manually saved files
+inside rebuilt dependency/cache folders are outside the preservation contract.
+
+Compatibility boundary: published win-v0.1.0 cannot change. Its old sentence
+after an update safely returns CLONE_FOLDER_EXISTS and needs support. Atomic
+exchange prevents its clone from observing an absent target. Its launcher
+before exchange may show its old maintenance/removal message; during a crash
+after .env.local moves it fails closed. Use only the newest sentence and keep
+the board closed through successful doctor. Uninstall remains deferred.

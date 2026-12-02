@@ -54,6 +54,22 @@ case "$cb_gate_rc" in
     0) ;; 30) cb_message ops.uninstall_in_progress; exit 10 ;;
     *) cb_message launcher.failed; exit 20 ;;
 esac
+# A journal remains until the new release's doctor confirms this exact HEAD.
+# Use only the new launcher's adjacent verifier; no Git invocation or writes.
+if ! /usr/bin/python3 -I -S - "$cb_board_root/install/wsl/update.py" "$cb_state" "$cb_board_root" <<'PY_GATE'
+import pathlib, runpy, sys
+try:
+    updater = runpy.run_path(sys.argv[1])
+    state = pathlib.Path(sys.argv[2])
+    allowed = updater['journal_gate'](state.parent, pathlib.Path(sys.argv[3]), state)
+except Exception:
+    allowed = False
+sys.exit(0 if allowed else 10)
+PY_GATE
+then
+    cb_message UPDATE_STARTUP_BLOCKED
+    exit 10
+fi
 # A launcher only loads existing installation state; it never creates it.
 [ -f "$cb_state/env" ] && [ ! -L "$cb_state/env" ] || { cb_message launcher.failed; exit 20; }
 cb_tools="$cb_state/tools"
@@ -155,7 +171,7 @@ cb_cleanup() {
         cb_server_forget || :
     fi
 }
-"$cb_board_root/node_modules/.bin/next" dev -H 127.0.0.1 --port "$PORT" 3>&- 4>&- 5>&- 6>&- & cb_server=$!
+NEXT_TELEMETRY_DISABLED=1 "$cb_board_root/node_modules/.bin/next" dev -H 127.0.0.1 --port "$PORT" 3>&- 4>&- 5>&- 6>&- & cb_server=$!
 cb_owned_server=$cb_server
 cb_owned_started=$(cb_proc_started "$cb_server") || exit 20
 cb_server_data server-write "$cb_state/server.json" "$cb_server" "$cb_owned_started" "$PORT" "$cb_board_root" || exit 20

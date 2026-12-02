@@ -2,7 +2,7 @@
 function Test-WorkerPhase {
     param([string]$Phase)
     if ($Phase -ceq 'selftest') { return ($env:CAMPAIGN_BOARD_TEST -eq '1') }
-    return ($Phase -cin @('distro-install', 'distro-version', 'ca', 'provision', 'clone', 'net-probe', 'node', 'python', 'claude-install', 'deps', 'browser', 'configure', 'doctor', 'login-wait'))
+    return ($Phase -cin @('distro-install', 'distro-version', 'ca', 'provision', 'clone', 'advance', 'net-probe', 'node', 'python', 'claude-install', 'deps', 'browser', 'configure', 'doctor', 'login-wait'))
 }
 
 # Sum of sequential call bounds plus publication/native-cleanup margin.
@@ -19,6 +19,7 @@ function Get-WorkerPhaseTimeout {
         'distro-install' = @(1200000); 'distro-version' = @(1200000); selftest = @(999000)
         ca = @(15000, 600000, 300000)
         provision = @(3000000, 600000, 1800000, 3300000, 300000)
+        advance = @(1500000) # 1800 s total, including setup and publication.
         clone = @(3000000, 720000, 120000, 120000, 720000, 900000)
         'net-probe' = @(3000000, 720000, 120000, 120000, 720000, 330000, 30000)
         node = @(3000000, 720000, 120000, 900000)
@@ -232,11 +233,11 @@ function Test-WorkerTerminal {
 }
 
 function New-WorkerResult {
-    param([string]$Phase, [string]$Attempt, [string]$Status, [string]$Code, [int]$ExitCode, [string]$Hosts = '')
+    param([string]$Phase, [string]$Attempt, [string]$Status, [string]$Code, [int]$ExitCode, [string]$Hosts = '', [bool]$UpdateWarning = $false, [string]$Item = '', [string]$StageRetained = '')
     $line = "@@board step=$Phase status=$Status code=$Code"
     if ($Attempt) { $line += " attempt=$Attempt" }
     if ($Hosts) { $line += " hosts=$Hosts" }
-    return @{ hosts = $Hosts; phase = $Phase; attempt = $Attempt; status = $Status; code = $Code; exitCode = $ExitCode; lastLine = $line }
+    return @{ stageRetained = $StageRetained; item = $Item; updateWarning = $UpdateWarning; hosts = $Hosts; phase = $Phase; attempt = $Attempt; status = $Status; code = $Code; exitCode = $ExitCode; lastLine = $line }
 }
 
 function ConvertTo-WorkerResult {
@@ -246,6 +247,12 @@ function ConvertTo-WorkerResult {
     $status = Get-EntryOptionalField $Record 'status'
     $code = Get-EntryOptionalField $Record 'code'
     $line = Get-EntryOptionalField $Record 'lastLine'
+    $item = Get-EntryOptionalField $Record 'item'
+    if ($null -ne $item -and ($item -isnot [string] -or ($item -and ($Phase -cne 'advance' -or $code -cne 'UPDATE_FOLDER_IN_USE' -or $item.Length -gt 80 -or $item -cmatch '[@\p{Cc}\p{Cf}]')))) { return $invalid }
+    $stageRetained = Get-EntryOptionalField $Record 'stageRetained'
+    if ($null -ne $stageRetained -and ($stageRetained -isnot [string] -or ($stageRetained -and ($Phase -cne 'advance' -or $stageRetained -cnotmatch '\A/(?:[A-Za-z0-9._-]+/)*\.campaign-board-upd-tmp-[A-Za-z0-9]{8}\z')))) { return $invalid }
+    $warning = Get-EntryOptionalField $Record 'updateWarning'
+    if ($null -ne $warning -and ($warning -isnot [bool] -or ($warning -and ($Phase -cne 'doctor' -or $code -cne 'DOCTOR_OK' -or $status -cne 'ok')))) { return $invalid }
     $hostsText = Get-EntryOptionalField $Record 'hosts'
     if ($null -ne $hostsText -and ($hostsText -isnot [string] -or ($hostsText -and $hostsText -cnotmatch '\A[a-z0-9]+(?:[.-][a-z0-9]+)*(?:,[a-z0-9]+(?:[.-][a-z0-9]+)*)*\z'))) { return $invalid }
     if ($status -isnot [string] -or $status -cnotin @('ok', 'skip', 'need-user', 'fail', 'lost') -or
@@ -262,7 +269,7 @@ function ConvertTo-WorkerResult {
         ($Matches[4] -and $Matches[4] -cne $Attempt) -or [string]$Matches[5] -cne [string]$hostsText) { return $invalid }
     try { $null = Get-BoardMessage $code } catch { return $invalid }
     if ($Valid) { $Valid.Value = $true }
-    return (New-WorkerResult $Phase $Attempt $printedStatus $code $exitCode -Hosts ([string]$hostsText))
+    return (New-WorkerResult $Phase $Attempt $printedStatus $code $exitCode -Hosts ([string]$hostsText) -UpdateWarning:([bool]$warning) -Item ([string]$item) -StageRetained ([string]$stageRetained))
 }
 
 function Read-WorkerRecord {
@@ -294,27 +301,27 @@ function Read-WorkerRecord {
 }
 
 function Write-WorkerRecord {
-    param([string]$Base, [string]$Phase, [string]$Attempt, [string]$Status, [string]$Code, [int]$ExitCode, $StartedAt = $null, $Clock = $null, [long]$DeadlineMs = [long]::MaxValue, [string]$Hosts = '')
+    param([string]$Base, [string]$Phase, [string]$Attempt, [string]$Status, [string]$Code, [int]$ExitCode, $StartedAt = $null, $Clock = $null, [long]$DeadlineMs = [long]::MaxValue, [string]$Hosts = '', [bool]$UpdateWarning = $false, [string]$Item = '', [string]$StageRetained = '')
     if ((Get-WorkerCurrent $Base -Clock $Clock -DeadlineMs $DeadlineMs -ReservationHeld) -cne $Attempt) { return }
-    $record = New-WorkerResult $Phase $Attempt $Status $Code $ExitCode -Hosts $Hosts
+    $record = New-WorkerResult $Phase $Attempt $Status $Code $ExitCode -Hosts $Hosts -UpdateWarning:$UpdateWarning -Item $Item -StageRetained $StageRetained
     $record.startedAt = $StartedAt
     $record.endedAt = if ($Status -eq 'running') { $null } else { [DateTime]::UtcNow.ToString('o') }
     if ($Status -eq 'lost') { $record.lastLine = "@@board step=$Phase status=fail code=$Code attempt=$Attempt" }
-    $record.message = Get-BoardMessage $Code @{ hosts = $Hosts }
+    $record.message = Get-BoardMessage $Code @{ hosts = $Hosts; item = $Item }
     Write-AtomicUtf8 "$Base.json" ($record | ConvertTo-Json -Depth 20) -AllowAclFallback -Clock $Clock -DeadlineMs $DeadlineMs
 }
 
 function Set-WorkerLost {
-    param([string]$Base, [string]$Phase, [string]$Attempt, [ref]$Reconciled)
+    param([string]$Base, [string]$Phase, [string]$Attempt, [ref]$Reconciled, $Clock = $null, [long]$DeadlineMs = [long]::MaxValue)
     if ($Reconciled) { $Reconciled.Value = $false }
     if (!$Attempt) { if ($Reconciled) { $Reconciled.Value = $true }; return }
     $state = 'UNAVAILABLE'
-    $record = Read-WorkerRecord $Base -ReadState ([ref]$state) -ReservationHeld
+    $record = Read-WorkerRecord $Base -Clock $Clock -DeadlineMs $DeadlineMs -ReadState ([ref]$state) -ReservationHeld
     if ($state -eq 'UNAVAILABLE') { return }
     if ($state -ne 'RECORD' -or !(Test-WorkerTerminal $record $Attempt)) {
         $started = if ($record -and (Get-EntryOptionalField $record 'attempt') -ceq $Attempt) { Get-EntryOptionalField $record 'startedAt' } else { $null }
-        Write-WorkerRecord $Base $Phase $Attempt 'lost' 'WORKER_LOST' 20 $started
-        Remove-WorkerTask "CampaignBoard-$Phase-$Attempt"
+        Write-WorkerRecord $Base $Phase $Attempt 'lost' 'WORKER_LOST' 20 $started -Clock $Clock -DeadlineMs $DeadlineMs
+        Remove-WorkerTask "CampaignBoard-$Phase-$Attempt" -Clock $Clock -DeadlineMs $DeadlineMs
     }
     if ($Reconciled) { $Reconciled.Value = $true }
 }
@@ -324,8 +331,8 @@ function Get-WorkerDirectory {
 }
 
 function Get-WorkerEncodedCommand {
-    param([string]$Phase, [string]$Attempt, [string]$TaskName = '', [string]$RegisteredUser = '')
-    if ($TaskName -and $TaskName -cnotmatch '\ACampaignBoard-(selftest|distro-install|distro-version|ca|provision|clone|net-probe|node|python|claude-install|deps|browser|configure|doctor|login-wait)-[0-9a-f]{32}\z') { throw 'ENTRY_STATE' }
+    param([string]$Phase, [string]$Attempt, [string]$TaskName = '', [string]$RegisteredUser = '', [switch]$StopBoard)
+    if ($TaskName -and $TaskName -cnotmatch '\ACampaignBoard-(selftest|distro-install|distro-version|ca|provision|clone|advance|net-probe|node|python|claude-install|deps|browser|configure|doctor|login-wait)-[0-9a-f]{32}\z') { throw 'ENTRY_STATE' }
     if ($TaskName -and !$RegisteredUser) {
         try {
             $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -339,7 +346,8 @@ function Get-WorkerEncodedCommand {
         foreach ($item in Get-ChildItem Env:CAMPAIGN_BOARD_*) { $settings[$item.Name] = $item.Value }
     }
     $config = @{ script = (Join-Path (Split-Path $PSScriptRoot -Parent) 'worker.ps1'); phase = $Phase; attempt = $Attempt
-        environment = $settings; directory = (Get-WorkerDirectory); task = $TaskName; registeredUser = $RegisteredUser }
+        arguments = @(); environment = $settings; directory = (Get-WorkerDirectory); task = $TaskName; registeredUser = $RegisteredUser }
+    if ($StopBoard) { $config.arguments = @('--stop-board') }
     $payload = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($config | ConvertTo-Json -Depth 20 -Compress)))
     $command = @'
 $ProgressPreference = 'SilentlyContinue'
@@ -353,7 +361,8 @@ try {
     foreach ($item in $config.environment.PSObject.Properties) { [Environment]::SetEnvironmentVariable($item.Name, [string]$item.Value, 'Process') }
     [Environment]::CurrentDirectory = $config.directory
     Set-Location -LiteralPath $config.directory
-    & $config.script $config.phase $config.attempt
+    $workerArguments = @($config.phase, $config.attempt) + @($config.arguments)
+    & $config.script @workerArguments
     $result = $LASTEXITCODE
 } finally {
     # The task token remains available even if decoding or Set-Location fails.
@@ -374,7 +383,7 @@ exit $result
 }
 
 function Start-WorkerProcess {
-    param([string]$EncodedCommand)
+    param([string]$EncodedCommand, $Clock = $null)
     if ($env:CAMPAIGN_BOARD_TEST -eq '1' -and $env:CAMPAIGN_BOARD_WORKER_START_HOOK) {
         return (& $env:CAMPAIGN_BOARD_WORKER_START_HOOK -EncodedCommand $EncodedCommand)
     }
@@ -384,18 +393,27 @@ function Start-WorkerProcess {
     $command = (ConvertTo-WindowsArgument $executable) + ' -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ' + $EncodedCommand
     $created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $command; ProcessStartupInformation = $startup; CurrentDirectory = (Get-WorkerDirectory) } -OperationTimeoutSec 20 -ErrorAction Stop
     if ($created.ReturnValue -ne 0) { return $null }
+    if ($Clock) {
+        try { return (Get-AdmissionIdentity ([int]$created.ProcessId) $Clock) }
+        catch {
+            if ($_.Exception.Message -cne 'UPDATE_BUSY') { throw }
+            # Create succeeded. Preserve the PID even when its identity lookup
+            # exhausted admission, so the next start cannot assume it is dead.
+            return @{ pid = [int]$created.ProcessId; created = 'UNKNOWN' }
+        }
+    }
     return (Get-WorkerIdentity ([int]$created.ProcessId))
 }
 
 function Start-WorkerTask {
-    param([string]$Phase, [string]$Attempt, [string]$TaskName)
-    $encoded = Get-WorkerEncodedCommand $Phase $Attempt $TaskName
+    param([string]$Phase, [string]$Attempt, [string]$TaskName, [switch]$StopBoard)
+    $encoded = Get-WorkerEncodedCommand $Phase $Attempt $TaskName -StopBoard:$StopBoard
     if ($env:CAMPAIGN_BOARD_TEST -eq '1' -and $env:CAMPAIGN_BOARD_WORKER_TASK_HOOK) {
         return (& $env:CAMPAIGN_BOARD_WORKER_TASK_HOOK -EncodedCommand $encoded -TaskName $TaskName)
     }
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     try { $user = $identity.Name } finally { $identity.Dispose() }
-    $encoded = Get-WorkerEncodedCommand $Phase $Attempt $TaskName -RegisteredUser $user
+    $encoded = Get-WorkerEncodedCommand $Phase $Attempt $TaskName -StopBoard:$StopBoard -RegisteredUser $user
     $session = $null
     try {
         # ScheduledTasks cmdlets expose their operation timeout via CimSession.
@@ -451,7 +469,7 @@ function Test-WorkerTaskOwner {
 function Remove-WorkerTask {
     param([string]$TaskName = '', $Clock = $null, [long]$DeadlineMs = [long]::MaxValue, [switch]$SkipNameResolution)
     if ($Clock -and $Clock.ElapsedMilliseconds -ge $DeadlineMs) { return }
-    $pattern = '\ACampaignBoard-(selftest|distro-install|distro-version|ca|provision|clone|net-probe|node|python|claude-install|deps|browser|configure|doctor|login-wait)-[0-9a-f]{32}\z'
+    $pattern = '\ACampaignBoard-(selftest|distro-install|distro-version|ca|provision|clone|advance|net-probe|node|python|claude-install|deps|browser|configure|doctor|login-wait)-[0-9a-f]{32}\z'
     if ($TaskName -and $TaskName -cnotmatch $pattern) { return }
     if ($env:CAMPAIGN_BOARD_TEST -eq '1' -and $env:CAMPAIGN_BOARD_WORKER_TASK_HOOK) {
         $operation = if ($TaskName) { 'remove' } else { 'clean' }
@@ -487,24 +505,88 @@ function Wait-WorkerMarker {
     return $false
 }
 
+# Called only while admission.lock is held. A held reservation or an owner whose
+# pid/creation time is live (or unknown) blocks admission, including queued tasks.
+function Get-AdmissionIdentity {
+    param([int]$ProcessId, $Clock)
+    $remaining = 15000 - $Clock.ElapsedMilliseconds
+    if ($remaining -lt 1000) { throw 'UPDATE_BUSY' }
+    $seconds = [int][Math]::Min(5, [Math]::Floor($remaining / 1000))
+    $owner = Get-WorkerIdentity $ProcessId -OperationTimeoutSec $seconds
+    if ($Clock.ElapsedMilliseconds -ge 15000) { throw 'UPDATE_BUSY' }
+    return $owner
+}
+
+function Test-AdmissionOwner {
+    param($Owner, [string]$OwnerPath, $Clock, [int]$Deadline)
+    # Do not begin a provider call unless its whole timeout fits. Unknown or
+    # over-budget identity fails closed, with at most fifteen seconds in total.
+    $remaining = $Deadline - $Clock.ElapsedMilliseconds
+    if ($remaining -lt 1000) { return $null }
+    $seconds = [int][Math]::Min(5, [Math]::Floor($remaining / 1000))
+    $alive = Test-WorkerIdentity $Owner -OperationTimeoutSec $seconds -OwnerPath $OwnerPath
+    if ($Clock.ElapsedMilliseconds -ge $Deadline) { return $null }
+    return $alive
+}
+
+function Test-WorkerAdmission {
+    param([string]$Phases, [string]$Phase, [switch]$IncludeSelf, $Clock = $null)
+    if (!$Clock) { $Clock = [Diagnostics.Stopwatch]::StartNew() }
+    $deadline = 15000
+    $names = if ($Phase -ceq 'advance') {
+        @('selftest', 'distro-install', 'distro-version', 'ca', 'provision', 'clone', 'advance', 'net-probe', 'node', 'python', 'claude-install', 'deps', 'browser', 'configure', 'doctor', 'login-wait')
+    } else { @('advance') }
+    foreach ($name in $names) {
+        if (!$IncludeSelf -and $name -ceq $Phase) { continue }
+        if ($Clock.ElapsedMilliseconds -ge $deadline) { return $false }
+        $base = Join-Path $Phases $name
+        $reservation = $null; $ownerLock = $null
+        try {
+            $reservation = [IO.File]::Open("$base.entry.lock", 'OpenOrCreate', 'ReadWrite', 'None')
+            if ([IO.File]::Exists("$base.lock")) {
+                $ownerLock = Open-WorkerLock $base -ExistingOnly
+                if (!$ownerLock) { return $false }
+                $state = 'UNAVAILABLE'
+                $owner = Read-WorkerOwner $ownerLock -Clock $Clock -DeadlineMs $deadline -ReadState ([ref]$state)
+                if ($state -eq 'UNAVAILABLE' -or (Test-AdmissionOwner $owner "$base.lock" $Clock $deadline) -ne $false) { return $false }
+            }
+            $state = 'UNAVAILABLE'
+            $marker = Read-EntryJson "$base.started.json" -Clock $Clock -DeadlineMs $deadline -ReadState ([ref]$state) -ReservationHeld
+            if ($state -eq 'UNAVAILABLE' -or (Test-AdmissionOwner $marker "$base.started.json" $Clock $deadline) -ne $false) { return $false }
+        } catch { return $false }
+        finally { if ($ownerLock) { $ownerLock.Dispose() }; if ($reservation) { $reservation.Dispose() } }
+    }
+    return ($Clock.ElapsedMilliseconds -lt $deadline)
+}
+
 function Start-BoardWorker {
-    param([string]$Phases, [string]$Phase)
+    param([string]$Phases, [string]$Phase, [switch]$StopBoard, $Clock = $null)
     $base = Join-Path $Phases $Phase
-    $entry = Open-EntryLock $Phases "$Phase.entry.lock"
-    $lock = $null; $created = $null
+    $admissionClock = if ($Clock) { $Clock } else { [Diagnostics.Stopwatch]::StartNew() }
+    try { $admission = Open-EntryLock $Phases 'admission.lock' }
+    catch { return (New-WorkerResult $Phase '' 'need-user' 'UPDATE_BUSY' 10) }
+    if (!(Test-WorkerAdmission $Phases $Phase -IncludeSelf -Clock $admissionClock)) {
+        $admission.Dispose()
+        return (New-WorkerResult $Phase '' 'need-user' 'UPDATE_BUSY' 10)
+    }
+    $entry = $null; $lock = $null; $created = $null
     try {
+        $entry = Open-EntryLock $Phases "$Phase.entry.lock"
         $lock = Open-WorkerLock $base
         $state = 'UNAVAILABLE'
-        $attempt = Get-WorkerCurrent $base -ReadState ([ref]$state) -ReservationHeld
+        $attempt = Get-WorkerCurrent $base -Clock $admissionClock -DeadlineMs 15000 -ReadState ([ref]$state) -ReservationHeld
         if ($state -eq 'UNAVAILABLE') { return (New-WorkerResult $Phase '' 'running' 'WORKER_RUNNING' 30) }
         if (!$lock) { return (New-WorkerResult $Phase $attempt 'running' 'WORKER_RUNNING' 30) }
-        $owner = Read-WorkerOwner $lock -ReadState ([ref]$state)
-        if ($state -eq 'UNAVAILABLE' -or (Test-WorkerIdentity $owner -OwnerPath "$base.lock") -ne $false) { return (New-WorkerResult $Phase $attempt 'running' 'WORKER_RUNNING' 30) }
+        $owner = Read-WorkerOwner $lock -Clock $admissionClock -DeadlineMs 15000 -ReadState ([ref]$state)
+        if (15000 - $admissionClock.ElapsedMilliseconds -lt 1000) { return (New-WorkerResult $Phase $attempt 'need-user' 'UPDATE_BUSY' 10) }
+        $alive = Test-AdmissionOwner $owner -OwnerPath "$base.lock" -Clock $admissionClock -Deadline 15000
+        if ($admissionClock.ElapsedMilliseconds -ge 15000) { return (New-WorkerResult $Phase $attempt 'need-user' 'UPDATE_BUSY' 10) }
+        if ($state -eq 'UNAVAILABLE' -or $alive -ne $false) { return (New-WorkerResult $Phase $attempt 'running' 'WORKER_RUNNING' 30) }
         $state = 'UNAVAILABLE'
-        $null = Read-WorkerRecord $base -ReadState ([ref]$state) -ReservationHeld
+        $null = Read-WorkerRecord $base -Clock $admissionClock -DeadlineMs 15000 -ReadState ([ref]$state) -ReservationHeld
         if ($state -eq 'UNAVAILABLE') { return (New-WorkerResult $Phase $attempt 'running' 'WORKER_RUNNING' 30) }
         $reconciled = $false
-        Set-WorkerLost $base $Phase $attempt -Reconciled ([ref]$reconciled)
+        Set-WorkerLost $base $Phase $attempt -Clock $admissionClock -DeadlineMs 15000 -Reconciled ([ref]$reconciled)
         if (!$reconciled) { return (New-WorkerResult $Phase $attempt 'running' 'WORKER_RUNNING' 30) }
         # No valid current means Set-WorkerLost cannot publish a terminal guard.
         # Both locks are held and the saved owner is gone, so remove corruption
@@ -514,56 +596,75 @@ function Start-BoardWorker {
             catch [IO.IOException] { return (New-WorkerResult $Phase '' 'running' 'WORKER_RUNNING' 30) }
             catch [UnauthorizedAccessException] { return (New-WorkerResult $Phase '' 'running' 'WORKER_RUNNING' 30) }
         }
+        $owner = Get-AdmissionIdentity $PID $admissionClock
         $attempt = New-WorkerAttempt
         Write-AtomicUtf8 "$base.current" $attempt -AllowAclFallback
         # Publish the launcher's identity until Create returns. A killed launcher
         # releases both handles; a queued worker still checks current on entry.
-        $owner = Get-WorkerIdentity $PID
         if (!$owner) { $owner = @{ pid = $PID; created = 'UNKNOWN' } }
         $owner.attempt = $attempt
         Write-WorkerOwner $lock $owner
-        try { $created = Start-WorkerProcess (Get-WorkerEncodedCommand $Phase $attempt) } catch { if ($_.Exception.Message -cin @('ADDTYPE_TEMP', 'NATIVE_UNAVAILABLE')) { throw }; $created = $null }
+        try { $created = Start-WorkerProcess (Get-WorkerEncodedCommand $Phase $attempt -StopBoard:$StopBoard) -Clock $admissionClock } catch { if ($_.Exception.Message -cin @('ADDTYPE_TEMP', 'NATIVE_UNAVAILABLE')) { throw }; $created = $null }
         $owner = @{ attempt = $attempt; pid = $null; created = $null }
         if ($created) { $owner.pid = $created.pid; $owner.created = Get-EntryOptionalField $created 'created' }
         Write-WorkerOwner $lock $owner
-    } finally { if ($lock) { $lock.Dispose() }; $entry.Dispose() }
+        # If Create succeeded, retain its identity through the marker wait even
+        # when the identity lookup exhausted the admission budget.
+    } catch {
+        if ($_.Exception.Message -ceq 'UPDATE_BUSY') { return (New-WorkerResult $Phase '' 'need-user' 'UPDATE_BUSY' 10) }
+        throw
+    } finally { if ($lock) { $lock.Dispose() }; if ($entry) { $entry.Dispose() }; if ($admission) { $admission.Dispose(); $admission = $null } }
     if (Wait-WorkerMarker $base $attempt) { return (New-WorkerResult $Phase $attempt 'start' 'WORKER_STARTED' 0) }
     # Keep the process identity returned by Create: never discover a substitute.
     if ((Test-WorkerIdentity $created) -ne $false) { return (New-WorkerResult $Phase $attempt 'running' 'WORKER_RUNNING' 30) }
-    $entry = Open-EntryLock $Phases "$Phase.entry.lock"; $lock = $null
+    $admissionClock = if ($Clock) { $Clock } else { [Diagnostics.Stopwatch]::StartNew() }
+    try { $admission = Open-EntryLock $Phases 'admission.lock' }
+    catch { return (New-WorkerResult $Phase '' 'need-user' 'UPDATE_BUSY' 10) }
+    if (!(Test-WorkerAdmission $Phases $Phase -Clock $admissionClock)) {
+        $admission.Dispose()
+        return (New-WorkerResult $Phase '' 'need-user' 'UPDATE_BUSY' 10)
+    }
+    $entry = $null; $lock = $null
     $taskName = ''; $replacement = ''; $taskCreated = $null
     try {
-        if ((Get-WorkerCurrent $base -ReservationHeld) -cne $attempt) { return (New-WorkerResult $Phase (Get-WorkerCurrent $base -ReservationHeld) 'running' 'WORKER_RUNNING' 30) }
+        $entry = Open-EntryLock $Phases "$Phase.entry.lock"
+        if ((Get-WorkerCurrent $base -Clock $admissionClock -DeadlineMs 15000 -ReservationHeld) -cne $attempt) { return (New-WorkerResult $Phase (Get-WorkerCurrent $base -Clock $admissionClock -DeadlineMs 15000 -ReservationHeld) 'running' 'WORKER_RUNNING' 30) }
         $lock = Open-WorkerLock $base
         if (!$lock) { return (New-WorkerResult $Phase $attempt 'running' 'WORKER_RUNNING' 30) }
         $state = 'UNAVAILABLE'
-        $owner = Read-WorkerOwner $lock -ReadState ([ref]$state)
-        if ($state -eq 'UNAVAILABLE' -or (Test-WorkerIdentity $owner -OwnerPath "$base.lock") -ne $false) { return (New-WorkerResult $Phase $attempt 'running' 'WORKER_RUNNING' 30) }
+        $owner = Read-WorkerOwner $lock -Clock $admissionClock -DeadlineMs 15000 -ReadState ([ref]$state)
+        if (15000 - $admissionClock.ElapsedMilliseconds -lt 1000) { return (New-WorkerResult $Phase $attempt 'need-user' 'UPDATE_BUSY' 10) }
+        $alive = Test-AdmissionOwner $owner -OwnerPath "$base.lock" -Clock $admissionClock -Deadline 15000
+        if ($admissionClock.ElapsedMilliseconds -ge 15000) { return (New-WorkerResult $Phase $attempt 'need-user' 'UPDATE_BUSY' 10) }
+        if ($state -eq 'UNAVAILABLE' -or $alive -ne $false) { return (New-WorkerResult $Phase $attempt 'running' 'WORKER_RUNNING' 30) }
         $state = 'UNAVAILABLE'
-        $record = Read-WorkerRecord $base -ReadState ([ref]$state) -ReservationHeld
+        $record = Read-WorkerRecord $base -Clock $admissionClock -DeadlineMs 15000 -ReadState ([ref]$state) -ReservationHeld
         if ($state -eq 'UNAVAILABLE') { return (New-WorkerResult $Phase '' 'running' 'WORKER_RUNNING' 30) }
         if ($state -eq 'RECORD' -and (Test-WorkerTerminal $record $attempt)) { return (ConvertTo-WorkerResult $record $Phase $attempt) }
         if ($record -and (Get-EntryOptionalField $record 'attempt') -ceq $attempt) {
             $reconciled = $false
-            Set-WorkerLost $base $Phase $attempt -Reconciled ([ref]$reconciled)
+            Set-WorkerLost $base $Phase $attempt -Clock $admissionClock -DeadlineMs 15000 -Reconciled ([ref]$reconciled)
             if (!$reconciled) { return (New-WorkerResult $Phase $attempt 'running' 'WORKER_RUNNING' 30) }
             return (New-WorkerResult $Phase $attempt 'fail' 'WORKER_LOST' 20)
         }
         $reconciled = $false
-        Set-WorkerLost $base $Phase $attempt -Reconciled ([ref]$reconciled)
+        Set-WorkerLost $base $Phase $attempt -Clock $admissionClock -DeadlineMs 15000 -Reconciled ([ref]$reconciled)
         if (!$reconciled) { return (New-WorkerResult $Phase $attempt 'running' 'WORKER_RUNNING' 30) }
+        $owner = Get-AdmissionIdentity $PID $admissionClock
         $replacement = New-WorkerAttempt
         Write-AtomicUtf8 "$base.current" $replacement -AllowAclFallback
         $taskName = "CampaignBoard-$Phase-$replacement"
-        $owner = Get-WorkerIdentity $PID
         if (!$owner) { $owner = @{ pid = $PID; created = 'UNKNOWN' } }
         $owner.attempt = $replacement
         Write-WorkerOwner $lock $owner
-        try { $taskCreated = Start-WorkerTask $Phase $replacement $taskName } catch { if ($_.Exception.Message -cin @('ADDTYPE_TEMP', 'NATIVE_UNAVAILABLE')) { throw }; $taskCreated = $null }
+        try { $taskCreated = Start-WorkerTask $Phase $replacement $taskName -StopBoard:$StopBoard } catch { if ($_.Exception.Message -cin @('ADDTYPE_TEMP', 'NATIVE_UNAVAILABLE')) { throw }; $taskCreated = $null }
         # The task can be queued without a PID. The launcher reserves ownership
         # until its bounded marker wait finishes, preventing a competing start.
         if ($taskCreated) { $taskCreated.attempt = $replacement; Write-WorkerOwner $lock $taskCreated }
-    } finally { if ($lock) { $lock.Dispose() }; $entry.Dispose() }
+    } catch {
+        if ($_.Exception.Message -ceq 'UPDATE_BUSY') { return (New-WorkerResult $Phase '' 'need-user' 'UPDATE_BUSY' 10) }
+        throw
+    } finally { if ($lock) { $lock.Dispose() }; if ($entry) { $entry.Dispose() }; if ($admission) { $admission.Dispose(); $admission = $null } }
     if (Wait-WorkerMarker $base $replacement) { return (New-WorkerResult $Phase $replacement 'start' 'WORKER_STARTED' 0) }
     if ((Test-WorkerIdentity $taskCreated) -ne $false) { return (New-WorkerResult $Phase $replacement 'running' 'WORKER_RUNNING' 30) }
     $entry = Open-EntryLock $Phases "$Phase.entry.lock"; $lock = $null
@@ -579,7 +680,7 @@ function Start-BoardWorker {
         Write-WorkerOwner $lock @{ attempt = $replacement; pid = $null; created = $null }
         Remove-WorkerTask $taskName
         return (New-WorkerResult $Phase $replacement 'need-user' 'WORKER_BLOCKED' 10)
-    } finally { if ($lock) { $lock.Dispose() }; $entry.Dispose() }
+    } finally { if ($lock) { $lock.Dispose() }; if ($entry) { $entry.Dispose() }; if ($admission) { $admission.Dispose(); $admission = $null } }
 }
 
 function Wait-BoardWorker {
@@ -739,7 +840,7 @@ function Wait-BoardWorker {
 function Clear-BoardWorkers {
     param([string]$Phases)
     Remove-WorkerTask
-    foreach ($phase in @('selftest', 'distro-install', 'distro-version', 'ca', 'provision', 'clone', 'net-probe', 'node', 'python', 'claude-install', 'deps', 'browser', 'configure', 'doctor', 'login-wait')) {
+    foreach ($phase in @('selftest', 'distro-install', 'distro-version', 'ca', 'provision', 'clone', 'advance', 'net-probe', 'node', 'python', 'claude-install', 'deps', 'browser', 'configure', 'doctor', 'login-wait')) {
         $base = Join-Path $Phases $phase
         $exists = $false
         foreach ($suffix in @('.entry.lock', '.lock', '.current', '.json', '.started.json', '.unknown.json')) {
