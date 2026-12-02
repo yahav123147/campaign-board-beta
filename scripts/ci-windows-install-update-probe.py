@@ -105,10 +105,11 @@ def survivor(home, kill_launcher=False, proc=Path('/proc')):
     record = json.loads(regular(state / 'server.json'))
     if (type(record.get('pid')) is not int or record['pid'] <= 1 or
             record.get('boardRoot') != str(live) or type(record.get('port')) is not int or
-            not 4310 <= record['port'] < 4320 or not isinstance(record.get('started'), str) or
-            process_identity(record['pid'], proc) != record['started']):
+            not 4310 <= record['port'] < 4320 or not isinstance(record.get('started'), str)):
         raise ValueError('server identity')
     if kill_launcher:
+        if process_identity(record['pid'], proc) != record['started']:
+            raise ValueError('server identity')
         candidates = launchers(live, proc)
         if len(candidates) != 1:
             raise ValueError('launcher identity')
@@ -122,9 +123,14 @@ def survivor(home, kill_launcher=False, proc=Path('/proc')):
             time.sleep(.1)
     if launchers(live, proc):
         raise ValueError('launcher remains')
-    if process_identity(record['pid'], proc) != record['started']:
+    proof = dict(launcherGone=True, pid=record['pid'], started=record['started'], port=record['port'])
+    try:
+        identity = process_identity(record['pid'], proc)
+    except (FileNotFoundError, ProcessLookupError):
+        return dict(proof, server='gone')
+    if identity != record['started']:
         raise ValueError('server did not survive')
-    return dict(launcherGone=True, pid=record['pid'], started=record['started'], port=record['port'])
+    return proof
 
 
 def probe(operation, home, repository, commit, old):

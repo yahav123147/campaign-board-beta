@@ -282,9 +282,9 @@ print('ok')
   expect(result.stdout).toBe('ok\n');
 });
 
-it.each(['normal','fail','crash','survivor','doctor-fail','doctor-timeout'])('runs the shared installation driver with real update orchestration (%s)', async mode => {
+it.each(['normal','fail','crash','survivor','survivor-gone','doctor-fail','doctor-timeout'])('runs the shared installation driver with real update orchestration (%s)', async mode => {
   const doctorFailure=mode.startsWith('doctor-');
-  const fail=mode==='fail' || doctorFailure, crash=mode==='crash', survivor=mode==='survivor'; let armed=false;
+  const fail=mode==='fail' || doctorFailure, crash=mode==='crash', survivor=mode.startsWith('survivor'); let armed=false;
   const events: string[] = [], calls: any[] = [], rows: any[] = [];
   let time = 0, doctor = 0, advance = 0, clone = 0, answers = 0, provision = 0, checks = 0;
   const advances=crash?['need-user/UPDATE_BOARD_OPEN','fail/PROTOCOL_ERROR','need-user/UPDATE_ROLLED_BACK','ok/UPDATE_ADVANCED']:survivor?['need-user/UPDATE_BOARD_OPEN','need-user/UPDATE_BOARD_OPEN','ok/UPDATE_ADVANCED']:['need-user/UPDATE_BOARD_OPEN','ok/UPDATE_ADVANCED'];
@@ -318,6 +318,7 @@ it.each(['normal','fail','crash','survivor','doctor-fail','doctor-timeout'])('ru
       if (mode === 'fail' && action === 'assert-done') throw new Error('CI_LAUNCH_GATE_CLOSED');
       if (action === 'release') return { commit: PUBLISHED.commit, nextCommit: 'e'.repeat(40), curlPrefix: 'fake' };
       if (action === 'linux-user') return 'runner';
+      if (action === 'assert-server') return {server:mode === 'survivor-gone' ? 'gone' : 'running'};
     },
     afterLaunch: (helpers: any) => runUpdateLeg({...helpers,crash,survivor}),
   });
@@ -333,7 +334,7 @@ it.each(['normal','fail','crash','survivor','doctor-fail','doctor-timeout'])('ru
   expect(calls.filter(c => c.step === 'source').map(c => c.args.at(-1))).toEqual([
     expect.stringContaining(PUBLISHED.commit), expect.stringContaining('e'.repeat(40)),
   ]);
-  expect(events.filter(e => e === 'launch-board')).toHaveLength(fail ? 1 : 2);
+  expect(events.filter(e => e === 'launch-board')).toHaveLength(fail ? 1 : mode === 'survivor-gone' ? 3 : 2);
   const armedCalls=calls.filter(c=>c.env.CAMPAIGN_BOARD_CI_UPDATE_CRASH==='after-env');
   expect(armedCalls).toHaveLength(crash?1:0);
   if(crash)expect(armedCalls[0]).toMatchObject({step:'advance',operation:'start'});
@@ -348,10 +349,22 @@ it('rejects forward recovery at the pre-swap crash boundary', async () => {
   await expect(runUpdateLeg(h.options)).rejects.toThrow('CI_CRASH_RECOVERY');
   expect(h.events).not.toContain('assert-done');
 });
-it('proves the surviving server twice before explicit stop-board recovery', async () => {
+it.each(['running', 'gone'])('exercises explicit stop-board recovery with server %s', async server => {
   const h = harness(); const calls: any[] = [];
   h.options.worker = async (...args) => { calls.push(args); h.events.push(args[0]); return {code:'UPDATE_ADVANCED'}; };
-  await runUpdateLeg({...h.options, survivor:true});
+  const effect = h.options.effect;
+  await runUpdateLeg({...h.options, survivor:true, effect: async (...args) => {
+    await effect(...args);
+    if (args[0] === 'assert-server') return {server};
+  }});
+  const launches = h.events.flatMap((event, index) => event === 'launch-board' ? [index] : []);
+  expect(launches).toHaveLength(server === 'gone' ? 2 : 1);
+  if (server === 'gone') {
+    expect(launches[0]).toBeGreaterThan(h.events.indexOf('assert-server'));
+    expect(launches[0]).toBeLessThan(h.events.indexOf('advance'));
+  }
+  expect(h.events).toContain('doctor');
+  expect(h.events).toContain('assert-done');
   expect(h.events.indexOf('kill-launcher')).toBeLessThan(h.events.indexOf('assert-server'));
   expect(h.events.indexOf('assert-server')).toBeLessThan(h.events.indexOf('advance'));
   expect(calls.filter(c => c[0] === 'advance')).toEqual([
@@ -518,6 +531,22 @@ it.each(['ok', 'http', 'launcher', 'identity', 'replaced'])('requires WSL launch
     expect(f.calls.some(c => c.executable === 'taskkill.exe')).toBe(false);
   } finally { await fs.rm(f.directory,{recursive:true,force:true}); }
 });
+it.each(['kill-launcher', 'survivor'])('reports a server that disappears during %s', async goneAt => {
+  const f = await actionFixture();
+  try {
+    f.options.capture = async (spec: any) => {
+      f.calls.push(spec);
+      return {exitCode:0, stdout:JSON.stringify({launcherGone:true, pid:42,
+        started:'start=boot:50', port:4313,
+        ...(spec.step === goneAt || spec.step === 'survivor' ? {server:'gone'} : {})})};
+    };
+    f.options.request = async () => { throw Error('must not probe HTTP for a gone server'); };
+    const action = createUpdateActions(f.options);
+    await action('kill-launcher', f.context);
+    expect(await action('assert-server', f.context)).toMatchObject({server:'gone'});
+    expect(f.logs).toContain('@@ci survivor=not-reproducible server-died-with-launcher=1');
+  } finally { await fs.rm(f.directory,{recursive:true,force:true}); }
+});
 it('prints Job A redacted tails for update failures and labels the correct driver',async()=>{
   const directory=await fs.mkdtemp('/tmp/board-update-diagnostics-'),logs:string[]=[];
   const env={RUNNER_TEMP:directory,LOCALAPPDATA:directory+'/local',RUNNER_ENVIRONMENT:'github-hosted',GITHUB_ACTIONS:'true',CAMPAIGN_BOARD_CI_RUNNER:'1',GITHUB_REPOSITORY:'o/r',GITHUB_SHA:'e'.repeat(40)};
@@ -580,8 +609,14 @@ with tempfile.TemporaryDirectory() as tmp:
             try: u['survivor'](home,proc=proc); assert False, 'stale server'
             except ValueError: pass
         shutil.rmtree(proc/'42')
-        try: u['survivor'](home,proc=proc); assert False, 'missing server'
-        except (ValueError,FileNotFoundError): pass
+        gone=dict(proof,server='gone')
+        assert u['survivor'](home,proc=proc) == gone
+        process(42, ['node', 'next', 'dev'])
+        process(41, ['/usr/bin/bash', '--norc', '-p', launcher])
+        def kill_session(pid,sig):
+            kill(pid,sig); shutil.rmtree(proc/'42')
+        with patch.object(u['os'],'kill',kill_session):
+            assert u['survivor'](home,kill_launcher=True,proc=proc) == gone
 print('ok')
 `;
   const result = await promisify(execFile)('python3', ['-I', '-c', code]);

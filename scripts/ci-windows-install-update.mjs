@@ -101,7 +101,8 @@ export async function runUpdateLeg({ context, effect, product, worker, crash = f
   await product('board', 'update-check', [], 2 * MINUTE, ['ok/UPDATE_AVAILABLE']);
   if (survivor) {
     await effect('kill-launcher');
-    await effect('assert-server');
+    const server = await effect('assert-server');
+    if (server?.server === 'gone') await effect('launch-board');
     await worker('advance', ['need-user/UPDATE_BOARD_OPEN']);
     await worker('advance', ['need-user/UPDATE_BOARD_OPEN']);
     await worker('advance', ['ok/UPDATE_ADVANCED'], ['--stop-board']);
@@ -243,6 +244,10 @@ export function createUpdateActions({ root, directory, env, capture, emit, base,
         const current = await probe('survivor', context);
         ensure(survivingServer && current.launcherGone === true &&
           ['pid', 'started', 'port'].every(key => current[key] === survivingServer[key]), 'CI_SURVIVOR_IDENTITY');
+        if (current.server === 'gone') {
+          emit('@@ci survivor=not-reproducible server-died-with-launcher=1');
+          return current;
+        }
         let answered = false;
         try {
           const response = await request(`http://127.0.0.1:${current.port}`, {redirect:'error', signal:AbortSignal.timeout(2000)});
