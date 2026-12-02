@@ -529,6 +529,12 @@ export async function runInstallation({ platform, env, runner, actions, clock, e
     result = undefined;
     result = await runner(spec);
     const parsed = parseProtocol(result, step, operation);
+    if (step === 'advance' && ['fail', 'need-user'].includes(parsed.status)) {
+      // Worker stderr is private and is not part of board wait's protocol output.
+      // Collect it even for expected refusals, before acceptance or cleanup.
+      try { await actions('advance-diagnostics', context); }
+      catch { emit('@@ci advance diagnostics=unavailable'); }
+    }
     if (operation && accepted.includes(parsed.pair) && (operation === 'start' || parsed.status === 'running')) return parsed;
     // A2 exposes strictly parsed pairs, never arbitrary protocol extras.
     if (a2) {
@@ -786,6 +792,15 @@ export function createActions({ root, directory, env, capture, emit, request = f
   const shortcut = SHORTCUT_CHECK;
   return async (action, context) => {
     switch (action) {
+      case 'advance-diagnostics': {
+        const text = await checkedPS('advance-diagnostics',
+          `$p = Join-Path ${quotePS(state)} 'advance.stderr.log'; if (Test-Path -LiteralPath $p) { [Console]::Write([IO.File]::ReadAllText($p)) }`, 30000);
+        // An allowlist keeps arbitrary native stderr and process-controlled data private.
+        for (const line of text.split(/\r?\n/)) {
+          if (/^@@diag update reason=[A-Za-z0-9:._-]+ pid=[0-9]+ comm=(?:unknown|node|next-server|bash|python3|editor) inode=[0-9]+$/.test(line)) emit(line);
+        }
+        return;
+      }
       case 'wsl-install-evidence': {
         let evidence;
         try { evidence = JSON.parse((await fs.readFile(path.join(state, 'phases', 'enable-wsl.json'), 'utf8')).replace(/^\uFEFF/, '')); }

@@ -18,6 +18,18 @@ if ${canBind ? 'False' : 'True'}:
             return super().bind(address)
     socket.socket=HarnessSocket
 `;
+// Real socket smoke tests map virtual board ports to one OS-assigned private
+// port. Other probes bind port zero, so parallel files cannot reserve our ports.
+const privatePortProbes = `
+OriginalSocket=socket.socket
+class PrivatePortSocket(OriginalSocket):
+    def bind(self,address):
+        host,port=address
+        if 4310 <= port <= 4319: port=private_port if port==4319 else 0
+        return super().bind((host,port))
+socket.socket=PrivatePortSocket
+u['Update'].bound_ports=runpy.run_path(sys.argv[1])['Update'].bound_ports
+`;
 const dirs: string[] = [], children: ChildProcess[] = [];
 const hash = (s: Buffer | string) => createHash('sha256').update(s).digest('hex');
 const script = path.join(root, 'install/wsl/update.sh');
@@ -31,7 +43,9 @@ async function run(args: string[], env: NodeJS.ProcessEnv) {
   catch (e: any) { if (typeof e.code !== 'number') throw e; return { stdout: e.stdout, stderr: e.stderr, code: e.code }; }
 }
 function result(r: { stdout: string; stderr: string; code: number }, code: string, exit = 10) {
-  expect(r.stderr).toBe(''); expect(r.code, r.stdout).toBe(exit);
+  for (const line of r.stderr.trim().split('\n').filter(Boolean)) expect(line).toMatch(/^@@diag update reason=[a-zA-Z0-9:._-]+ pid=\d+ comm=(?:unknown|node|next-server|bash|python3|editor) inode=\d+$/);
+  if (['UPDATE_BUSY', 'UPDATE_PORT_IN_USE', 'UPDATE_FOLDER_IN_USE', 'UPDATE_STOP_FAILED'].includes(code)) expect(r.stderr).toContain('@@diag update reason=');
+  expect(r.code, r.stdout + r.stderr).toBe(exit);
   expect(r.stdout.trim().split('\n').at(-1)).toMatch(new RegExp(`^@@board step=[a-z-]+ status=${exit === 10 ? 'need-user' : exit === 20 ? 'fail' : code === 'UPDATE_NONE' ? 'skip' : 'ok'} code=${code}$`));
   expect(r.stdout.match(/@@board /g)).toHaveLength(1);
   expect(r.stdout.split('\n')[0]).toMatch(/[א-ת]/);
@@ -84,8 +98,8 @@ async function fixture(newIgnore?: string, newFiles: Record<string, string> = {}
   await fs.copyFile(path.join(root, 'install/wsl/clone.sh'), path.join(cloneStage, 'clone.sh'));
   await fs.copyFile(oldManifest, path.join(cloneStage, 'MANIFEST.sha256'));
   const pythonHarness = path.join(dir, 'python-harness');
-  await fs.writeFile(pythonHarness, `#!${python}\nimport os,sys,runpy,socket\n${socketHarness}\nargs=sys.argv[1:]\nwhile args and args[0].startswith('-'): args.pop(0)\nsys.argv=args\nrunpy.run_path(args[0],run_name='__main__')\n`, { mode: 0o700 });
-  const env = { ...process.env, CAMPAIGN_BOARD_TEST: '1', CAMPAIGN_BOARD_PYTHON: canBind ? python : pythonHarness, CAMPAIGN_BOARD_UPDATE_HOME: home, CAMPAIGN_BOARD_UPDATE_URL: `file://${bare}` };
+  await fs.writeFile(pythonHarness, `#!${python}\nimport os,sys,runpy,socket\n${socketHarness}\n# Ordinary transactions use fake proc tables and no host bind probes.\nclass IsolatedSocket(socket.socket):\n    def bind(self,address):\n        if os.environ.get('CAMPAIGN_BOARD_PROC_ROOT') != '/proc': return\n        return super().bind(address)\nsocket.socket=IsolatedSocket\nargs=sys.argv[1:]\nwhile args and args[0].startswith('-'): args.pop(0)\nsys.argv=args\nrunpy.run_path(args[0],run_name='__main__')\n`, { mode: 0o700 });
+  const env = { ...process.env, CAMPAIGN_BOARD_TEST: '1', CAMPAIGN_BOARD_PYTHON: pythonHarness, CAMPAIGN_BOARD_PROC_ROOT: await fakeProc({ dir }), CAMPAIGN_BOARD_UPDATE_HOME: home, CAMPAIGN_BOARD_UPDATE_URL: `file://${bare}` };
   await exec('/bin/bash', [path.join(cloneStage, 'clone.sh'), 'example/board', oldX, oldX], { env: { ...env, CAMPAIGN_BOARD_PYTHON: python, CAMPAIGN_BOARD_CLONE_HOME: home, CAMPAIGN_BOARD_CLONE_URL: `file://${bare}` } });
   await fs.writeFile(path.join(live, '.env.local'), 'PRIVATE=preserve\n');
   for (const name of ['runs', 'node_modules', '.next', 'ignored/empty']) await fs.mkdir(path.join(live, name), { recursive: true });
@@ -109,14 +123,26 @@ async function nextRelease(f: Awaited<ReturnType<typeof fixture>>) {
   await fs.appendFile(f.predecessors, `win-v0.2.0 ${f.newX} ${hash(await fs.readFile(f.newManifest))}\n`);
   return {newest, args:['advance', 'example/board', newest, manifest, f.newManifest, f.predecessors]};
 }
-async function waitFile(file: string) {
-  for (let i = 0; i < 500; i++) { try { await fs.access(file); return; } catch { await new Promise(r => setTimeout(r, 20)); } }
-  throw new Error('Timed out waiting for ' + file);
+async function waitFile(file: string, child?: ChildProcess, output = () => '') {
+  // Full-suite CPU/filesystem contention can outlast the old 10-second budget.
+  // Stay well below the updater's 90-second checkpoint timeout and fail early
+  // with its actual protocol/diagnostics if the child exits before arriving.
+  const deadline = Date.now() + 30000;
+  while (Date.now() < deadline) {
+    try { await fs.access(file); return; } catch {}
+    if (child && (child.exitCode !== null || child.signalCode)) {
+      throw new Error(`Child exited before ${file}: ${child.exitCode ?? child.signalCode}\n${output()}`);
+    }
+    await new Promise(r => setTimeout(r, 20));
+  }
+  throw new Error('Timed out waiting for ' + file + '\n' + output());
 }
-async function paused(f: Awaited<ReturnType<typeof fixture>>, point: string, stdio: 'ignore' | 'pipe' = 'ignore') {
+async function paused(f: Awaited<ReturnType<typeof fixture>>, point: string, stdio: 'ignore' | 'pipe' = 'pipe') {
   const pause = path.join(await fs.mkdtemp(path.join(f.dir, 'pause-')), 'checkpoint');
   const child = spawn('/bin/bash', [script, ...f.args], { env: { ...f.env, CAMPAIGN_BOARD_UPDATE_POINT: point, CAMPAIGN_BOARD_UPDATE_PAUSE: pause }, stdio }); children.push(child);
-  await waitFile(pause + '.ready'); return { child, pause };
+  let output = '';
+  child.stdout?.on('data', b => { output += b; }); child.stderr?.on('data', b => { output += b; });
+  await waitFile(pause + '.ready', child, () => output); return { child, pause };
 }
 async function crash(f: Awaited<ReturnType<typeof fixture>>, point: string) {
   const { child } = await paused(f, point);
@@ -374,11 +400,11 @@ cb_doctor`, 'test', root, f.state, f.live], {env:f.env});
 
 // Synthetic /proc fixtures exercise the production scanner even on macOS.
 // Native Linux smoke cases below additionally exercise kernel-owned entries.
-async function fakeProc(f: Awaited<ReturnType<typeof fixture>>) {
+async function fakeProc(f: { dir: string }) {
   const proc = path.join(f.dir, 'proc');
   await fs.mkdir(path.join(proc, 'sys/kernel/random'), { recursive: true });
   await fs.writeFile(path.join(proc, 'sys/kernel/random/boot_id'), 'test-boot\n');
-  await fs.mkdir(path.join(proc, 'net'));
+  await fs.mkdir(path.join(proc, 'net'), { recursive: true });
   for (const name of ['tcp', 'tcp6', 'udp', 'udp6']) await fs.writeFile(path.join(proc, 'net', name), 'header\n');
   return proc;
 }
@@ -399,6 +425,134 @@ async function procProcess(proc: string, pid: number, live: string, use = '', pa
 }
 
 describe.skipIf(!capable)('Update process checks and stop identity', { timeout: 120000 }, () => {
+  it.each(['04', '06', '09', '0A'])('ignores orphaned inode zero in TCP state %s', async state => {
+    const f = await fixture();
+    await fs.writeFile(path.join(f.env.CAMPAIGN_BOARD_PROC_ROOT, 'net/tcp'), `header\n0: 0100007F:10D6 00000000:0000 ${state} 0:0 0:0 0 ${process.getuid!()} 0 0\n`);
+    result(await f.advance(), 'UPDATE_ADVANCED', 0);
+  });
+  it.each(['06', '0C'])('ignores kernel-owned TCP state %s even with a synthetic inode', async state => {
+    const f = await fixture();
+    await fs.writeFile(path.join(f.env.CAMPAIGN_BOARD_PROC_ROOT, 'net/tcp'), `header\n0: 0100007F:10D6 00000000:0000 ${state} 0:0 0:0 0 ${process.getuid!()} 0 1234\n`);
+    result(await f.advance(), 'UPDATE_ADVANCED', 0);
+  });
+  it('keeps unconnected UDP sockets attributable and logs unexpected scan errors without their message', async () => {
+    const f = await fixture();
+    await fs.writeFile(path.join(f.env.CAMPAIGN_BOARD_PROC_ROOT, 'net/udp'), `header\n0: 0100007F:10D6 00000000:0000 07 0:0 0:0 0 ${process.getuid!()} 0 1234\n`);
+    result(await f.advance(), 'UPDATE_BUSY');
+    const r = await patched(f, `
+def broken(self): raise OSError('private path and user data')
+u['Update'].bound_ports=broken`);
+    result(r, 'UPDATE_BUSY');
+    expect(r.stderr).toBe('@@diag update reason=exception:OSError pid=0 comm=unknown inode=0\n');
+  });
+  it.each(['01', '08', '0A'])('keeps unattributed live socket state %s fail-closed', async state => {
+    const f = await fixture();
+    await fs.writeFile(path.join(f.env.CAMPAIGN_BOARD_PROC_ROOT, 'net/tcp'), `header\n0: 0100007F:10D6 00000000:0000 ${state} 0:0 0:0 0 ${process.getuid!()} 0 1234\n`);
+    const r = await f.advance(); result(r, 'UPDATE_BUSY');
+    expect(r.stderr).toContain('reason=socket-unattributed pid=0 comm=unknown inode=1234');
+  });
+  it.each(['unrelated', 'node', 'next', 'folder', 'unreadable-command'])('fails closed before any move with hidden cwd in live (%s)', async mode => {
+    const f = await fixture(), proc = await fakeProc(f), p = await procProcess(proc, 90001, f.live, 'cwd');
+    const before = await snapshot(f.live), identity = (await fs.stat(path.join(f.live, '.env.local'))).ino;
+    await fs.writeFile(path.join(p, 'cmdline'), mode === 'folder' ? `editor\0${f.live}/app.txt\0` : `${mode}\0`);
+    await fs.writeFile(path.join(p, 'comm'), 'secret-name\n');
+    if (mode === 'unreadable-command') await fs.chmod(path.join(p, 'cmdline'), 0);
+    const r = await patched(f, `
+original=os.readlink
+def unreadable(p,*a,**kw):
+    if str(p)==${JSON.stringify(path.join(p, 'cwd'))}: raise PermissionError('private user data')
+    return original(p,*a,**kw)
+os.readlink=unreadable`);
+    result(r, 'UPDATE_BUSY');
+    expect(r.stderr).toContain('reason=proc-unreadable pid=90001 comm=unknown');
+    expect(r.stderr).not.toContain(f.live); expect(r.stderr).not.toContain('private user data');
+    expect(await snapshot(f.live)).toEqual(before);
+    expect((await fs.stat(path.join(f.live, '.env.local'))).ino).toBe(identity);
+    await expect(fs.stat(f.journal)).rejects.toThrow();
+    expect((await fs.readdir(f.home)).filter(n => n.startsWith('.campaign-board-update-'))).toEqual([]);
+  });
+  it.each(['usr-lib', 'lib', 'different-parent', 'extra-arg', 'joined-args', 'wrong-comm', 'padded-comm', 'other-uid', 'unreadable-parent', 'unreadable-stat', 'missing-parent'])('allows only the systemd user manager PAM helper (%s)', async mode => {
+    const f = await fixture(), proc = await fakeProc(f);
+    const parent = await procProcess(proc, 90002, f.live);
+    const p = await procProcess(proc, 90001, f.live, '', 90002);
+    await fs.writeFile(path.join(p, 'comm'), mode === 'wrong-comm' ? 'helper\n' : mode === 'padded-comm' ? ' (sd-pam)\n' : '(sd-pam)\n');
+    const command = mode === 'lib' ? '/lib/systemd/systemd\0--user\0' : mode === 'different-parent' ? '/usr/bin/sleep\0forever\0' : mode === 'extra-arg' ? '/usr/lib/systemd/systemd\0--user\0--extra\0' : mode === 'joined-args' ? '/usr/lib/systemd/systemd --user\0' : '/usr/lib/systemd/systemd\0--user\0';
+    await fs.writeFile(path.join(parent, 'cmdline'), command);
+    if (mode === 'unreadable-parent') await fs.chmod(path.join(parent, 'cmdline'), 0);
+    if (mode === 'unreadable-stat') await fs.chmod(path.join(p, 'stat'), 0);
+    if (mode === 'missing-parent') await fs.rm(parent, { recursive: true });
+    const r = await patched(f, `
+original_link=os.readlink
+original_stat=Path.stat
+def unreadable(p,*a,**kw):
+    if str(p)==${JSON.stringify(path.join(p, 'cwd'))}: raise PermissionError()
+    return original_link(p,*a,**kw)
+def owner(p,*a,**kw):
+    st=original_stat(p,*a,**kw)
+    if ${mode === 'other-uid' ? 'True' : 'False'} and str(p)==${JSON.stringify(parent)}:
+        values=list(st); values[4]=os.getuid()+1; return os.stat_result(values)
+    return st
+os.readlink=unreadable
+Path.stat=owner`);
+    const allowed = ['usr-lib', 'lib'].includes(mode);
+    result(r, allowed ? 'UPDATE_ADVANCED' : 'UPDATE_BUSY', allowed ? 0 : 10);
+  });
+  it.each(['fd', 'maps'])('fails closed when readable cwd is in live and later %s is denied', async entry => {
+    const f = await fixture(), proc = await fakeProc(f), p = await procProcess(proc, 90001, f.live, 'cwd', 90002);
+    // Even the PAM allowlist must not override positive folder-use evidence.
+    await fs.writeFile(path.join(p, 'comm'), '(sd-pam)\n');
+    const parent = await procProcess(proc, 90002, f.live);
+    await fs.writeFile(path.join(parent, 'cmdline'), '/usr/lib/systemd/systemd\0--user\0');
+    const r = await patched(f, `
+original_read=Path.read_text
+original_iter=Path.iterdir
+def unreadable(p,*a,**kw):
+    if str(p)==${JSON.stringify(path.join(p, entry))}: raise PermissionError()
+    return original_read(p,*a,**kw)
+def unlistable(p,*a,**kw):
+    if str(p)==${JSON.stringify(path.join(p, entry))}: raise PermissionError()
+    return original_iter(p,*a,**kw)
+Path.read_text=unreadable
+Path.iterdir=unlistable`);
+    result(r, 'UPDATE_BUSY');
+    expect(r.stderr).toContain('reason=proc-unreadable pid=90001');
+  });
+  it('fails closed when a PAM helper has an attributed socket but unreadable cmdline', async () => {
+    const f = await fixture(), proc = await fakeProc(f), p = await procProcess(proc, 90001, f.live, 'port', 90002);
+    const parent = await procProcess(proc, 90002, f.live);
+    await fs.writeFile(path.join(parent, 'cmdline'), '/usr/lib/systemd/systemd\0--user\0');
+    await fs.writeFile(path.join(p, 'comm'), '(sd-pam)\n');
+    await fs.chmod(path.join(p, 'cmdline'), 0);
+    const r = await f.advance(); result(r, 'UPDATE_BUSY');
+    expect(r.stderr).toContain('reason=proc-unreadable pid=90001');
+  });
+  it('prints the defensive inode-zero diagnostic once per scan across all tables', async () => {
+    const f = await fixture();
+    for (const table of ['tcp', 'tcp6', 'udp', 'udp6']) {
+      await fs.writeFile(path.join(f.env.CAMPAIGN_BOARD_PROC_ROOT, 'net', table), 'header\n' + `0: 0100007F:10D6 00000000:0000 06 0:0 0:0 0 ${process.getuid!()} 0 0\n`.repeat(3));
+    }
+    const r = await patched(f, `u['Update'](home).closed_processes(None, False)`, ['check', 'example/board', f.newX, f.predecessors]);
+    result(r, 'UPDATE_AVAILABLE', 0);
+    expect(r.stderr).toBe('@@diag update reason=socket-orphan pid=0 comm=unknown inode=0\n');
+  });
+  it.skipIf(process.platform !== 'linux' || !canBind)('advances with every real same-uid process and its own ancestors', async () => {
+    const f = await fixture();
+    // Enumerate inside the updater so its own PID and current ancestors are included.
+    // Keep network tables synthetic and restore real bind probes on a private port.
+    result(await patched(f, `
+proc=Path(os.environ['CAMPAIGN_BOARD_PROC_ROOT'])
+for entry in Path('/proc').iterdir():
+    if entry.name.isdigit():
+        try:
+            if entry.stat().st_uid==os.getuid(): (proc/entry.name).symlink_to(entry)
+        except (FileNotFoundError, ProcessLookupError): pass
+(proc/'self').symlink_to('/proc/self')
+reservation=socket.socket()
+reservation.bind(('127.0.0.1',0))
+private_port=reservation.getsockname()[1]
+reservation.close()
+${privatePortProbes}`), 'UPDATE_ADVANCED', 0);
+  });
   it.each(['cwd', 'exe', 'fd', 'maps', 'port'])('identifies the non-board program using %s without signalling it', async use => {
     const f = await fixture(), proc = await fakeProc(f); await procProcess(proc, 90001, f.live, use);
     const r = await f.advance({ CAMPAIGN_BOARD_PROC_ROOT: proc }, ['--stop-board']); result(r, use === 'port' ? 'UPDATE_PORT_IN_USE' : 'UPDATE_FOLDER_IN_USE'); if (use !== 'port') expect(r.stdout).toContain('editor');
@@ -548,16 +702,29 @@ describe.skipIf(!capable)('Update launcher compatibility', { timeout: 120000 }, 
   });
 });
 
-describe.skipIf(!capable || process.platform !== 'linux')('Native Linux /proc update guards', { timeout: 120000 }, () => {
+describe.skipIf(!capable || !canBind || process.platform !== 'linux')('Native Linux /proc update guards', { timeout: 120000 }, () => {
   it.each(['cwd', 'fd', 'maps', 'port', 'bound-port'])('detects a real process using %s', async use => {
-    const f = await fixture(), ready = path.join(f.dir, 'native-ready');
-    const code = `import os,sys,time,socket,mmap\np=sys.argv[1]\n` + ({
+    const f = await fixture(), ready = path.join(f.dir, 'native-ready'), proc = f.env.CAMPAIGN_BOARD_PROC_ROOT;
+    const code = `import os,sys,time,socket,mmap\np=sys.argv[1]\nport=0\n` + ({
       cwd: 'os.chdir(p)\n', fd: 'f=open(p+"/app.txt")\n', maps: 'f=open(p+"/app.txt"); m=mmap.mmap(f.fileno(),0,access=mmap.ACCESS_READ); f.close()\n',
-      port: 's=socket.socket(); s.bind(("127.0.0.1",4319)); s.listen()\n',
-      'bound-port': 's=socket.socket(); s.bind(("127.0.0.1",4319))\n',
-    }[use]) + 'open(sys.argv[2],"w").close(); time.sleep(90)';
+      port: 's=socket.socket(); s.bind(("127.0.0.1",0)); port=s.getsockname()[1]; s.listen()\n',
+      'bound-port': 's=socket.socket(); s.bind(("127.0.0.1",0)); port=s.getsockname()[1]\n',
+    }[use]) + 'open(sys.argv[2]+".tmp","w").write(str(port)); os.rename(sys.argv[2]+".tmp",sys.argv[2]); time.sleep(90)';
     const child = spawn(python, ['-I', '-c', code, f.live, ready]); children.push(child); await waitFile(ready);
-    result(await f.advance(), ['port', 'bound-port'].includes(use) ? 'UPDATE_PORT_IN_USE' : 'UPDATE_FOLDER_IN_USE');
+    // Scan real kernel entries for this child only, not Vitest or other files.
+    await fs.symlink(`/proc/${child.pid}`, path.join(proc, String(child.pid)));
+    const privatePort = Number(await fs.readFile(ready, 'utf8'));
+    if (use === 'port') {
+      const entries = (await fs.readFile('/proc/net/tcp', 'utf8')).split('\n').slice(1)
+        .filter(line => parseInt(line.trim().split(/\s+/)[1]?.split(':')[1] ?? '', 16) === privatePort)
+        .map(line => line.replace(/^(\s*\d+:\s+[0-9A-F]+:)[0-9A-F]+/, (_match, prefix) => prefix + '10DF'));
+      expect(entries).toHaveLength(1);
+      await fs.writeFile(path.join(proc, 'net/tcp'), 'header\n' + entries.join('\n') + '\n');
+    }
+    const r = ['port', 'bound-port'].includes(use)
+      ? await patched(f, `private_port=${privatePort}\n${privatePortProbes}`)
+      : await f.advance();
+    result(r, ['port', 'bound-port'].includes(use) ? 'UPDATE_PORT_IN_USE' : 'UPDATE_FOLDER_IN_USE');
   });
 });
 
@@ -600,7 +767,7 @@ it.skipIf(!capable)('carries unusual Linux buyer filenames and nested repository
 
 // Inject faults in the loaded module, without adding production environment hooks.
 async function patched(f: Awaited<ReturnType<typeof fixture>>, patch: string, args = f.args) {
-  const code = `import runpy,sys,os,json,types,errno,socket\nfrom pathlib import Path\nfrom unittest.mock import patch\nu=runpy.run_path(sys.argv[1])['main'].__globals__\nhome=Path(sys.argv[2]); live=home/'campaign-board'\n${socketHarness}\n${patch}\nsys.exit(u['main'](sys.argv[3:]))`;
+  const code = `import runpy,sys,os,json,types,errno,socket\nfrom pathlib import Path\nfrom unittest.mock import patch\nu=runpy.run_path(sys.argv[1])['main'].__globals__\nhome=Path(sys.argv[2]); live=home/'campaign-board'\n${socketHarness}\nu['Update'].bound_ports=lambda self: False\n${patch}\nsys.exit(u['main'](sys.argv[3:]))`;
   try { return { ...await exec(python, ['-I', '-c', code, path.join(root, 'install/wsl/update.py'), f.home, ...args], { env: f.env, timeout: 90000 }), code: 0 }; }
   catch (e: any) { if (typeof e.code !== 'number') throw e; return { stdout: e.stdout, stderr: e.stderr, code: e.code }; }
 }
@@ -770,23 +937,27 @@ Path.iterdir=unlistable`), entry === 'maps' ? 'UPDATE_BUSY' : 'UPDATE_ADVANCED',
     const f = await fixture(), proc = await fakeProc(f);
     result(await patched(f, `os.environ['CAMPAIGN_BOARD_PROC_ROOT']=${JSON.stringify(proc)}
 s=socket.socket(socket.AF_INET6 if ':' in ${JSON.stringify(address)} else socket.AF_INET)
-s.bind((${JSON.stringify(address)},4319))`), 'UPDATE_PORT_IN_USE', 10);
+s.bind((${JSON.stringify(address)},0))
+private_port=s.getsockname()[1]
+${privatePortProbes}`), 'UPDATE_PORT_IN_USE', 10);
   });
   it.skipIf(!canBind || process.platform !== 'linux')('advances immediately after a real server closes with TIME_WAIT', async () => {
     const f = await fixture(), proc = await fakeProc(f);
     result(await patched(f, `os.environ['CAMPAIGN_BOARD_PROC_ROOT']=${JSON.stringify(proc)}
 listener=socket.socket()
 listener.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
-listener.bind(('127.0.0.1',4319))
+listener.bind(('127.0.0.1',0))
+private_port=listener.getsockname()[1]
 listener.listen(1)
-client=socket.create_connection(('127.0.0.1',4319),timeout=5)
+client=socket.create_connection(('127.0.0.1',private_port),timeout=5)
 connection,_=listener.accept()
 connection.shutdown(socket.SHUT_WR)
 assert client.recv(1)==b''
 client.close()
 connection.close()
 listener.close()
-assert any(line.split()[1].endswith(':10DF') and line.split()[3]=='06' for line in Path('/proc/net/tcp').read_text().splitlines()[1:])
+assert any(int(line.split()[1].split(':')[1],16)==private_port and line.split()[3]=='06' for line in Path('/proc/net/tcp').read_text().splitlines()[1:])
+${privatePortProbes}
 updater=object.__new__(u['Update'])
 assert not updater.bound_ports()`), 'UPDATE_ADVANCED', 0);
   });
@@ -846,7 +1017,8 @@ class Probe:
     def bind(self,address):
         assert self.reuse==1
         if address==(${JSON.stringify(address)},4319): raise OSError(errno.EADDRINUSE,'bound')
-socket.socket=Probe`), 'UPDATE_PORT_IN_USE', 10);
+socket.socket=Probe
+u['Update'].bound_ports=runpy.run_path(sys.argv[1])['Update'].bound_ports`), 'UPDATE_PORT_IN_USE', 10);
   });
   it('refuses roots that currently occupy different filesystems', async () => {
     const f = await fixture(); await crash(f, 'moved:0');
@@ -923,7 +1095,8 @@ class IPv4Only:
     def __exit__(self,*a): pass
     def setsockopt(self,*a): pass
     def bind(self,address): pass
-socket.socket=IPv4Only`), 'UPDATE_ADVANCED', 0);
+socket.socket=IPv4Only
+u['Update'].bound_ports=runpy.run_path(sys.argv[1])['Update'].bound_ports`), 'UPDATE_ADVANCED', 0);
 }, 120000);
 
 it.skipIf(!capable)('CI-only crash kills real advance after env move, then recovers its bytes', { timeout: 120000 }, async () => {

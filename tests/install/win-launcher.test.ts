@@ -170,7 +170,10 @@ const r = cp.spawnSync(${JSON.stringify(process.execPath)}, args, {stdio:'inheri
     await until(() => fs.existsSync(path.join(base, 'next.powershell')), 15000);
     expect(JSON.parse(read(path.join(base, 'doctor.args'))).env).not.toHaveProperty('CAMPAIGN_BOARD_POWERSHELL_PATH');
     expect(read(path.join(base, 'next.powershell'))).toBe('unset');
-    write(path.join(base, 'release'), ''); expect(await first.done).toBe(0);
+    // next.powershell is written before the launcher checks HTTP readiness.
+    // Keep the fake server alive until the browser proves that check finished.
+    await until(() => fs.existsSync(path.join(base, 'browser.args')));
+    write(path.join(base, 'release'), ''); expect(await first.done, first.output()).toBe(0);
   });
   it.each([{ args: [] }, { args: ['--check-ready', '--test'] }])("ignores inherited test hooks without a leading --test ($args)", ({ args }) => {
     // Stop immediately after the production guard, before any real account state is accessed.

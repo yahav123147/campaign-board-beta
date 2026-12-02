@@ -196,6 +196,7 @@ it.each(['normal','fail','crash','survivor'])('runs the shared installation driv
   });
   expect(result).toBe(fail ? 1 : 0);
   expect(events.at(-1)).toBe('cleanup');
+  expect(events.filter(e => e === 'advance-diagnostics')).toHaveLength(crash ? 3 : survivor ? 2 : 1);
   expect(events).not.toContain('preview-fixture');
   expect(calls.filter(c => c.step === 'source').map(c => c.args.at(-1))).toEqual([
     expect.stringContaining(PUBLISHED.commit), expect.stringContaining('e'.repeat(40)),

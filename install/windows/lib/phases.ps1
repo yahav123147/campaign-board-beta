@@ -513,7 +513,12 @@ print(f'{p.st_dev}:{p.st_ino}')
         if ($env:CAMPAIGN_BOARD_TEST -ceq '1' -and $env:CAMPAIGN_BOARD_CI_RUNNER -ceq '1' -and $env:CAMPAIGN_BOARD_CI_UPDATE_CRASH -ceq 'after-env') {
             $arguments = @('/usr/bin/env', 'CAMPAIGN_BOARD_TEST=1', 'CAMPAIGN_BOARD_CI_RUNNER=1', 'CAMPAIGN_BOARD_CI_UPDATE_CRASH=after-env') + $arguments
         }
+        # Best-effort, owner-private stderr survives stage cleanup and worker exit.
+        # A diagnostic write failure must never prevent or change advance.
+        $stderrLog = Join-Path (Get-EntryRoot) 'advance.stderr.log'
+        try { Write-AtomicUtf8 -Path $stderrLog -Text '' -AllowAclFallback } catch {}
         $native = Invoke-Wsl -User $account.Name -Home $resolved.Home -Arguments $arguments -TimeoutMs (Get-PhaseTimeout 1800000)
+        try { Write-AtomicUtf8 -Path $stderrLog -Text ([string](Get-EntryOptionalField $native 'Stderr')) -AllowAclFallback } catch {}
         $outcome = Convert-PhaseResult $native 'advance'
         return $outcome
     } catch {

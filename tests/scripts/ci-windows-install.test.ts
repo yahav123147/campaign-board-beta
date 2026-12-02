@@ -1334,3 +1334,24 @@ it('fails when the answers file is still in the state root after configure (buye
   expect(h.events.indexOf('wait-configure')).toBeLessThan(h.events.indexOf('answers-gone'));
   expect(h.events.indexOf('answers-gone')).toBeLessThan(h.events.indexOf('start-doctor'));
 });
+
+it('prints only updater machine diagnostics from the private advance log', async () => {
+  const output: string[] = [];
+  const line = '@@diag update reason=socket-unattributed pid=0 comm=unknown inode=1234';
+  const actions = createActions({ root: process.cwd(), directory: '/tmp', env: { ...env, LOCALAPPDATA: '/tmp' },
+    emit: (s: string) => output.push(s), capture: async (spec: any) => {
+      expect(spec.step).toBe('advance-diagnostics');
+      expect(spec.args.join(' ')).toContain('advance.stderr.log');
+      return {exitCode:0, stdout: `private text\n${line}\n@@diag update reason=bad pid=0 comm=/home/buyer inode=0\n`};
+    } });
+  await actions('advance-diagnostics', {});
+  expect(output).toEqual([line]);
+});
+
+it('collects diagnostics for an accepted advance refusal returned by start and wait', async () => {
+  const h = harness({ 'start-advance': ['need-user/UPDATE_BUSY'], advance: ['need-user/UPDATE_BUSY'] });
+  const result = await runInstallation({ ...h.options, mode: 'update',
+    afterLaunch: async ({worker}: any) => { await worker('advance', ['need-user/UPDATE_BUSY']); } });
+  expect(result).toBe(0);
+  expect(h.events.filter(e => e === 'advance-diagnostics')).toHaveLength(2);
+});

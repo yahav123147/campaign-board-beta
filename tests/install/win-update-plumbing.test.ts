@@ -52,7 +52,7 @@ it('uses catalog messages for completion warnings and neutral automatic recovery
 });
 
 // Exercise cb_doctor itself, including the EXIT trap and its single terminal line.
-describe('Windows doctor update completion', () => {
+describe.skipIf(process.platform === 'win32')('Windows doctor update completion', () => {
   it.each(['success', 'mark-fails', 'doctor-fails', 'no-journal', 'mac'])('%s', async mode => {
     const dir = await temp();
     await fs.mkdir(path.join(dir, '.git'));
@@ -225,7 +225,7 @@ function Invoke-Wsl {
     $text=if ($Arguments -ccontains '/home/board/.campaign-board-upd-tmp-Abcd1234') { if ($Arguments.Count -eq 5) { '1:2' } else { 'REMOVED' } } elseif ($Arguments -ccontains 'check') { '@@board step=update-check status=ok code=UPDATE_AVAILABLE' } else { '@@board step=update-check status=ok code=UPDATE_SOURCE oldX=${oldX}' }
   } elseif ($Arguments[0] -ceq '/usr/bin/mktemp') { $text='/home/board/.campaign-board-upd-tmp-Abcd1234' }
   elseif ($Arguments[0] -ceq '/usr/bin/bash') { $text='@@board step=advance status=ok code=UPDATE_ADVANCED' }
-  return @{ Code=''; TimedOut=$false; StdoutTruncated=$false; ExitCode=0; Stdout=$text }
+  return @{ Code=''; TimedOut=$false; StdoutTruncated=$false; ExitCode=0; Stdout=$text; Stderr='@@diag update reason=socket-orphan pid=0 comm=unknown inode=0' }
 }
 function Copy-WslUserBytes {
  param([string]$User, [string]$LinuxHome, [string]$Target, [byte[]]$Bytes, [int]$TimeoutMs)
@@ -246,11 +246,36 @@ function Copy-WslUserBytes {
     expect(copies).toHaveLength(6);
     for (const c of copies) { expect(c.user).toBe('board'); expect(c.target).toMatch(/^\/home\/board\/\.campaign-board-upd-tmp-Abcd1234\//); }
     expect(Buffer.from(copies.find(c => c.target.endsWith('/OLD-MANIFEST.sha256')).bytes, 'base64').toString()).toBe(f.oldManifest);
+    expect(await fs.readFile(path.join(f.dir, 'CampaignBoard/advance.stderr.log'), 'utf8')).toContain('@@diag update reason=socket-orphan');
     const advance = calls.find(c => c.args[0] === '/usr/bin/bash');
     expect(advance.args.at(-1)).toBe('--stop-board');
     expect(calls.at(-1).args).toContain('/home/board/.campaign-board-upd-tmp-Abcd1234');
     expect(Buffer.from(calls.at(-1).stdin, 'base64').toString()).toContain('os.unlink');
     expect(advance.args.slice(0, 4)).toEqual(['/usr/bin/bash', '--norc', '/home/board/.campaign-board-upd-tmp-Abcd1234/update.sh', 'advance']);
+  });
+  it.each(['clear', 'capture', 'both'])('preserves advance success when diagnostic log writes fail (%s)', async failure => {
+    const f = await fixture('valid');
+    const source = f.mock + `
+$script:originalWriteAtomic = (Get-Command Write-AtomicUtf8).ScriptBlock
+$script:logWrites = 0
+function Write-AtomicUtf8 {
+ param([string]$Path, [string]$Text, [switch]$AllowAclFallback)
+ if ($Path.EndsWith('advance.stderr.log')) {
+   $script:logWrites++
+   if ('${failure}' -eq 'both' -or ('${failure}' -eq 'clear' -and $script:logWrites -eq 1) -or ('${failure}' -eq 'capture' -and $script:logWrites -eq 2)) { throw [IO.IOException]::new('log unavailable') }
+ }
+ & $script:originalWriteAtomic -Path $Path -Text $Text -AllowAclFallback:$AllowAclFallback
+}
+$outcome = Invoke-PhaseUpdate -Operation advance
+@{ outcome=$outcome; writes=$script:logWrites } | ConvertTo-Json -Compress`;
+    const r = await fileCommand(shell, ['-NoProfile', '-Command', source], { cwd: f.dir, env: process.env, timeout: 20000 });
+    expect(r.code, r.stderr).toBe(0);
+    const actual = JSON.parse(r.stdout);
+    expect(actual.outcome.Code).toBe('UPDATE_ADVANCED');
+    expect(actual.writes).toBe(2);
+    const calls = (await fs.readFile(path.join(f.dir, 'calls'), 'utf8')).trim().split('\n').map(s => JSON.parse(s));
+    expect(calls.filter(c => c.args[0] === '/usr/bin/bash')).toHaveLength(1);
+    expect(calls.at(-1).args).toContain('/home/board/.campaign-board-upd-tmp-Abcd1234');
   });
   it.each([['1', '1'], ['1', '0'], ['0', '1'], ['0', '0']])('forwards the fixed CI fault only with both gates (%s/%s)', async (test, ci) => {
     const f = await fixture('valid');

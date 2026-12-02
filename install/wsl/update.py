@@ -38,7 +38,19 @@ class Refused(Exception):
         self.code, self.item = code, item
 
 
-def refuse(code, item=''):
+DIAGNOSTIC_CODES = {'UPDATE_BUSY', 'UPDATE_PORT_IN_USE', 'UPDATE_FOLDER_IN_USE', 'UPDATE_STOP_FAILED'}
+
+
+def diagnostic(reason, pid=0, comm='unknown', inode=0):
+    # comm is process-controlled: only fixed program names may leave the machine.
+    # Never print paths, cmdline bytes, exception messages, or arbitrary comm text.
+    comm = comm if comm in ('node', 'next-server', 'bash', 'python3', 'editor') else 'unknown'
+    print(f'@@diag update reason={reason} pid={int(pid)} comm={comm} inode={int(inode)}', file=sys.stderr, flush=True)
+
+
+def refuse(code, item='', *, reason=None, pid=0, comm='unknown', inode=0):
+    if code in DIAGNOSTIC_CODES:
+        diagnostic(reason or 'state-invalid', pid, comm, inode)
     raise Refused(code, item)
 
 
@@ -655,7 +667,7 @@ class Update:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                refuse('UPDATE_BUSY')
+                refuse('UPDATE_BUSY', reason='lock:' + ('home' if is_dir else path.name))
             self.locks.append(fd)
         except BaseException:
             os.close(fd)
@@ -714,8 +726,8 @@ class Update:
             if not isinstance(record, dict) or type(record.get('pid')) is not int or not 1 < record['pid'] < 1000000000 or type(record.get('port')) is not int or not 1024 <= record['port'] <= 65535 or record.get('boardRoot') != str(self.live) or not isinstance(record.get('started'), str) or not re.fullmatch(r'start=[^\x00-\x20]{1,150}:[0-9]+', record['started']):
                 refuse('UPDATE_STOP_FAILED')
             return record
-        except (OSError, ValueError):
-            refuse('UPDATE_STOP_FAILED')
+        except (OSError, ValueError) as error:
+            refuse('UPDATE_STOP_FAILED', reason='exception:' + type(error).__name__)
 
     def server_live(self, server):
         if server is None:
@@ -726,8 +738,8 @@ class Update:
             return proc_identity(server['pid'], self.proc) == server['started']
         except (FileNotFoundError, ProcessLookupError):
             return False
-        except (OSError, ValueError, IndexError):
-            refuse('UPDATE_STOP_FAILED')
+        except (OSError, ValueError, IndexError) as error:
+            refuse('UPDATE_STOP_FAILED', reason='exception:' + type(error).__name__, pid=server['pid'])
 
     def stop(self, server):
         if active_runs(self.live):
@@ -740,11 +752,13 @@ class Update:
                 os.kill(server['pid'], sig)
             except ProcessLookupError:
                 return
+            except OSError as error:
+                refuse('UPDATE_STOP_FAILED', reason='exception:' + type(error).__name__, pid=server['pid'])
             until = time.monotonic() + (15 if sig == signal.SIGTERM else 2)
             while self.server_live(server) and time.monotonic() < until:
                 time.sleep(.1)
         if self.server_live(server):
-            refuse('UPDATE_STOP_FAILED')
+            refuse('UPDATE_STOP_FAILED', reason='server-alive', pid=server['pid'])
 
     def closed(self, stop=False):
         server = self.server()
@@ -796,12 +810,16 @@ class Update:
             while parent > 0 and parent not in ancestors:
                 ancestors.add(parent)
                 if parent in pids:
-                    cwd = os.readlink(self.proc / str(parent) / 'cwd').removesuffix(' (deleted)')
+                    try:
+                        cwd = os.readlink(self.proc / str(parent) / 'cwd').removesuffix(' (deleted)')
+                    except (PermissionError, FileNotFoundError, ProcessLookupError):
+                        cwd = str(self.live)  # Keep it in the scan if exclusion cannot be proved.
                     if cwd != str(self.live) and not cwd.startswith(str(self.live) + '/'):
                         excluded.add(parent)
                 parent = pids.get(parent, 0)
             bound = self.bound_ports()
             sockets = set()
+            orphan_reported = False
             for table in ('net/tcp', 'net/tcp6', 'net/udp', 'net/udp6'):
                 try:
                     lines = (self.proc / table).read_text().splitlines()[1:]
@@ -812,13 +830,27 @@ class Update:
                 for line in lines:
                     fields = line.split()
                     if 4310 <= int(fields[1].split(':')[1], 16) <= 4319 and int(fields[7]) == os.getuid():
+                        # Real orphan/TIME_WAIT rows carry uid 0 and are already
+                        # excluded by the uid filter for this non-root updater.
+                        # Inode zero is a defensive filter: no userspace fd owns it.
+                        # TCP TIME_WAIT/NEW_SYN_RECV are kernel-owned transients;
+                        # UDP state 07 is a live unconnected socket, so retain it.
+                        if fields[9] == '0':
+                            if not orphan_reported:
+                                diagnostic('socket-orphan')
+                                orphan_reported = True
+                            continue
+                        if table.startswith('net/tcp') and fields[3] in ('06', '0C'):
+                            continue
                         sockets.add('socket:[' + fields[9] + ']')
             seen_sockets = set()
             for pid in pids.keys() - excluded:
                 item = self.proc / str(pid)
+                comm, paths = 'unknown', []
                 try:
-                    comm = (item / 'comm').read_text().strip()
-                    paths = [os.readlink(item / n) for n in ('cwd', 'exe')]
+                    comm = (item / 'comm').read_text().removesuffix('\n')
+                    for name in ('cwd', 'exe'):
+                        paths.append(os.readlink(item / name))
                     for entry in (item / 'fd').iterdir():
                         try:
                             paths.append(os.readlink(entry))
@@ -832,10 +864,42 @@ class Update:
                         command = (item / 'cmdline').read_bytes().replace(b'\0', b' ')
                         board = (server is not None and pid == server['pid'] and self.server_live(server)) or b'next-server' in command or (b'next' in command and b' dev ' in command)
                         if board:
-                            refuse('UPDATE_STOP_FAILED' if stop else 'UPDATE_BOARD_OPEN')
+                            refuse('UPDATE_STOP_FAILED' if stop else 'UPDATE_BOARD_OPEN', reason='board-process', pid=pid, comm=comm)
                         if uses:
-                            refuse('UPDATE_FOLDER_IN_USE', comm)
-                        refuse('UPDATE_PORT_IN_USE')
+                            refuse('UPDATE_FOLDER_IN_USE', comm, reason='folder-use', pid=pid, comm=comm)
+                        refuse('UPDATE_PORT_IN_USE', reason='port-bound', pid=pid, comm=comm, inode=min(int(p[8:-1]) for p in ports))
+                except PermissionError:
+                    # Missing cwd/fd/maps evidence cannot prove folder closure.
+                    # Only systemd's login-time PAM helper is exempt: it starts
+                    # with cwd / and never enters the board tree. This relies on
+                    # that helper's lifecycle, not on a generic command looking
+                    # unrelated; comm/argv are not proof against same-uid spoofing.
+                    # Require its exact name, readable parentage, same-uid parent
+                    # and exact user-manager argv. Any observed folder/socket
+                    # use overrides the exemption; all other unreadable tasks
+                    # fail closed. Bind and unattributed-socket checks still run.
+                    try:
+                        command = (item / 'cmdline').read_bytes().replace(b'\0', b' ')
+                    except (PermissionError, FileNotFoundError, ProcessLookupError):
+                        command = b''
+                    related = (os.fsencode(self.live) in command or
+                               re.search(rb'(?<![A-Za-z0-9_])(?:node|next)(?![A-Za-z0-9_])', command) or
+                               any(p.removesuffix(' (deleted)') == str(self.live) or p.startswith(str(self.live) + '/') for p in paths) or
+                               sockets.intersection(paths))
+                    pam_helper = False
+                    if comm == '(sd-pam)' and not related:
+                        try:
+                            fields = (item / 'stat').read_text().rsplit(') ', 1)[1].split()
+                            parent = self.proc / str(int(fields[1]))
+                            pam_helper = (parent.stat().st_uid == os.getuid() and
+                                          (parent / 'cmdline').read_bytes() in (
+                                              b'/usr/lib/systemd/systemd\0--user\0',
+                                              b'/lib/systemd/systemd\0--user\0'))
+                        except (OSError, ValueError, IndexError):
+                            pass  # An unprovable parent identity is not an exemption.
+                    if not pam_helper:
+                        refuse('UPDATE_BUSY', reason='proc-unreadable', pid=pid, comm=comm)
+                    diagnostic('proc-unreadable', pid, comm)
                 except (FileNotFoundError, ProcessLookupError):
                     # Distinguish a vanished fd/process from an unreadable process.
                     if not item.exists():
@@ -845,14 +909,14 @@ class Update:
                             continue
                     except FileNotFoundError:
                         continue
-                    refuse('UPDATE_BUSY')
+                    refuse('UPDATE_BUSY', reason='proc-unreadable', pid=pid, comm=comm)
             if bound:
                 # Binding can fail for another uid or an unattributed socket too.
-                refuse('UPDATE_PORT_IN_USE')
+                refuse('UPDATE_PORT_IN_USE', reason='port-bound')
             if sockets - seen_sockets:
-                refuse('UPDATE_BUSY')
-        except (OSError, ValueError, IndexError):
-            refuse('UPDATE_BUSY')
+                refuse('UPDATE_BUSY', reason='socket-unattributed', inode=min(int(p[8:-1]) for p in sockets - seen_sockets))
+        except (OSError, ValueError, IndexError) as error:
+            refuse('UPDATE_BUSY', reason='exception:' + type(error).__name__)
 
     def bound_ports(self):
         # A bound socket need not appear in /proc/net until listen/connect.
