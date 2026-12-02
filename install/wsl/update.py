@@ -588,6 +588,31 @@ def proc_identity(pid, proc=Path('/proc')):
     return 'start=' + (proc / 'sys/kernel/random/boot_id').read_text().strip() + ':' + data[19]
 
 
+def proc_paths(item):
+    # Permission denial on one entry must not hide positive evidence in another.
+    paths, unreadable = [], False
+    for name in ('cwd', 'exe'):
+        try:
+            paths.append(os.readlink(item / name))
+        except PermissionError:
+            unreadable = True
+    try:
+        for entry in (item / 'fd').iterdir():
+            try:
+                paths.append(os.readlink(entry))
+            except PermissionError:
+                unreadable = True
+            except (FileNotFoundError, ProcessLookupError):
+                continue  # A closed fd cannot hold the folder.
+    except PermissionError:
+        unreadable = True
+    try:
+        paths.extend(line.split(None, 5)[5] for line in (item / 'maps').read_text().splitlines() if len(line.split(None, 5)) == 6)
+    except PermissionError:
+        unreadable = True
+    return paths, unreadable
+
+
 def active_runs(live):
     """Read data only, never import the old checkout's finish.mjs or dependencies.
 
@@ -650,6 +675,7 @@ class Update:
         self.locks = []
         self.repos = []
         self.proc = Path(os.environ.get('CAMPAIGN_BOARD_PROC_ROOT', '/proc')) if TEST else Path('/proc')
+        self.proc_exemptions = set()
 
     def close(self):
         for repo in self.repos:
@@ -844,19 +870,39 @@ class Update:
                             continue
                         sockets.add('socket:[' + fields[9] + ']')
             seen_sockets = set()
+
+            def related_paths(paths):
+                return (any(p.removesuffix(' (deleted)') == str(self.live) or p.startswith(str(self.live) + '/') for p in paths) or
+                        bool(sockets.intersection(paths)))
+
+            def systemd_user(item):
+                try:
+                    status = dict(line.split(':', 1) for line in (item / 'status').read_text().splitlines() if ':' in line)
+                    if (item.stat().st_uid != os.getuid() or
+                            status.get('Name', '').removeprefix('\t') != 'systemd' or
+                            status.get('PPid', '').strip() != '1' or
+                            status.get('Uid', '').split() != [str(os.getuid())] * 4 or
+                            (item / 'cmdline').read_bytes() not in (
+                                b'/usr/lib/systemd/systemd\0--user\0',
+                                b'/lib/systemd/systemd\0--user\0')):
+                        return False
+                    paths, _ = proc_paths(item)
+                    return not related_paths(paths)
+                except (OSError, ValueError):
+                    return False  # An unprovable identity is not an exemption.
+
             for pid in pids.keys() - excluded:
                 item = self.proc / str(pid)
                 comm, paths = 'unknown', []
                 try:
-                    comm = (item / 'comm').read_text().removesuffix('\n')
-                    for name in ('cwd', 'exe'):
-                        paths.append(os.readlink(item / name))
-                    for entry in (item / 'fd').iterdir():
-                        try:
-                            paths.append(os.readlink(entry))
-                        except (FileNotFoundError, ProcessLookupError):
-                            continue  # A closed fd cannot hold the folder.
-                    paths.extend(line.split(None, 5)[5] for line in (item / 'maps').read_text().splitlines() if len(line.split(None, 5)) == 6)
+                    unreadable_comm = False
+                    try:
+                        comm = (item / 'comm').read_text().removesuffix('\n')
+                    except PermissionError:
+                        unreadable_comm = True
+                    paths, unreadable = proc_paths(item)
+                    if unreadable or unreadable_comm:
+                        raise PermissionError()
                     uses = any(p.removesuffix(' (deleted)') == str(self.live) or p.startswith(str(self.live) + '/') for p in paths)
                     ports = sockets.intersection(paths)
                     seen_sockets.update(ports)
@@ -870,36 +916,37 @@ class Update:
                         refuse('UPDATE_PORT_IN_USE', reason='port-bound', pid=pid, comm=comm, inode=min(int(p[8:-1]) for p in ports))
                 except PermissionError:
                     # Missing cwd/fd/maps evidence cannot prove folder closure.
-                    # Only systemd's login-time PAM helper is exempt: it starts
-                    # with cwd / and never enters the board tree. This relies on
-                    # that helper's lifecycle, not on a generic command looking
-                    # unrelated; comm/argv are not proof against same-uid spoofing.
-                    # Require its exact name, readable parentage, same-uid parent
-                    # and exact user-manager argv. Any observed folder/socket
-                    # use overrides the exemption; all other unreadable tasks
-                    # fail closed. Bind and unattributed-socket checks still run.
+                    # WSL Ubuntu 24.04 CI run 46795744902: systemd --user, PPid 1,
+                    # all Uids 1000, CapPrm=CapEff=0000000800000000 (WAKE_ALARM),
+                    # cwd /, no board fds. Its capabilities deny same-uid ptrace
+                    # reads of cwd/fd/maps; its (sd-pam) child is also unreadable.
+                    # Exempt only this exact status/argv identity and its PAM
+                    # helper, with no readable folder/socket use. A same-uid
+                    # program could spoof these fields, but could already modify
+                    # the folder; the retained previous tree prevents loss.
+                    # Every other unreadable task fails closed. Bind and
+                    # unattributed-socket checks still run.
                     try:
                         command = (item / 'cmdline').read_bytes().replace(b'\0', b' ')
                     except (PermissionError, FileNotFoundError, ProcessLookupError):
                         command = b''
                     related = (os.fsencode(self.live) in command or
                                re.search(rb'(?<![A-Za-z0-9_])(?:node|next)(?![A-Za-z0-9_])', command) or
-                               any(p.removesuffix(' (deleted)') == str(self.live) or p.startswith(str(self.live) + '/') for p in paths) or
-                               sockets.intersection(paths))
-                    pam_helper = False
+                               related_paths(paths))
+                    exemption = 'proc-exempt-systemd-user' if not related and systemd_user(item) else None
                     if comm == '(sd-pam)' and not related:
                         try:
                             fields = (item / 'stat').read_text().rsplit(') ', 1)[1].split()
                             parent = self.proc / str(int(fields[1]))
-                            pam_helper = (parent.stat().st_uid == os.getuid() and
-                                          (parent / 'cmdline').read_bytes() in (
-                                              b'/usr/lib/systemd/systemd\0--user\0',
-                                              b'/lib/systemd/systemd\0--user\0'))
+                            if systemd_user(parent):
+                                exemption = 'proc-exempt-sd-pam'
                         except (OSError, ValueError, IndexError):
                             pass  # An unprovable parent identity is not an exemption.
-                    if not pam_helper:
+                    if not exemption:
                         refuse('UPDATE_BUSY', reason='proc-unreadable', pid=pid, comm=comm)
-                    diagnostic('proc-unreadable', pid, comm)
+                    if (pid, exemption) not in self.proc_exemptions:
+                        diagnostic(exemption, pid, comm)
+                        self.proc_exemptions.add((pid, exemption))
                 except (FileNotFoundError, ProcessLookupError):
                     # Distinguish a vanished fd/process from an unreadable process.
                     if not item.exists():

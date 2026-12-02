@@ -25,9 +25,10 @@ async function fixture() {
   await fs.writeFile(hook, `param([string]$EncodedCommand, [string]$TaskName, [string]$Operation)
 if ($Operation) { [IO.File]::AppendAllText((Join-Path $env:CAMPAIGN_BOARD_FIXTURE 'task-clean.txt'), $Operation + ':' + $TaskName + [Environment]::NewLine); return }
 [IO.File]::AppendAllText($env:CAMPAIGN_BOARD_LAUNCH_RECORD, $(if ($TaskName) { 'task' } else { 'process' }) + [Environment]::NewLine)
-if ($TaskName) {
+if ($TaskName -or $env:CAMPAIGN_BOARD_CAPTURE_BEFORE_PROCESS -eq '1') {
     $recordPath = Join-Path (Join-Path (Join-Path $env:CAMPAIGN_BOARD_LOCALAPPDATA 'CampaignBoard') 'phases') 'selftest.json'
-    if ([IO.File]::Exists($recordPath)) { [IO.File]::WriteAllText((Join-Path $env:CAMPAIGN_BOARD_FIXTURE 'before-task.json'), [IO.File]::ReadAllText($recordPath)) }
+    $snapshotName = if ($TaskName) { 'before-task.json' } else { 'before-process.json' }
+    if ([IO.File]::Exists($recordPath)) { [IO.File]::WriteAllText((Join-Path $env:CAMPAIGN_BOARD_FIXTURE $snapshotName), [IO.File]::ReadAllText($recordPath)) }
 }
 if (!$TaskName -and $env:CAMPAIGN_BOARD_LAUNCH_FAIL -eq '1') { return }
 if ($TaskName -and $env:CAMPAIGN_BOARD_TASK_FAIL -eq '1') { throw 'blocked' }
@@ -237,12 +238,36 @@ if ($valid) { throw 'Injected hosts accepted' }
   it.each([false, true])("marks a stale lock lost before starting a replacement (reused PID=%s)", async reused => {
     const f = await fixture();
     const old = await seed(f, { pid: reused ? process.pid : 2147483647, created: "1" });
-    f.env.CAMPAIGN_BOARD_WORKER_DELAY_MS = "4000"; f.env.CAMPAIGN_BOARD_WORKER_MARKER_MS = "100";
-    result(await run(shell, f, ["start", "selftest"]), "WORKER_RUNNING", 30);
-    expect(await json(f)).toMatchObject({ attempt: old, status: "lost", code: "WORKER_LOST" });
-    expect(await current(f)).not.toBe(old);
+    // Gate worker entry until the lost record is inspected. A four-second sleep
+    // races PS 5.1 startup/CIM, and leaves only ~3 seconds of the old 8-second
+    // polling window for those operations plus terminal publication on CI.
+    const release = path.join(f.dir, 'release-worker');
+    const hook = path.join(f.dir, 'gate.ps1');
+    await fs.writeFile(hook, `$clock = [Diagnostics.Stopwatch]::StartNew()
+while (![IO.File]::Exists(${quote(release)})) {
+    if ($clock.ElapsedMilliseconds -ge 30000) { throw 'Test did not release the replacement worker' }
+    Start-Sleep -Milliseconds 50
+}
+`);
+    f.env.CAMPAIGN_BOARD_WORKER_BODY_HOOK = hook;
+    f.env.CAMPAIGN_BOARD_CAPTURE_BEFORE_PROCESS = "1";
+    f.env.CAMPAIGN_BOARD_WORKER_MARKER_MS = "100";
+    f.env.CAMPAIGN_BOARD_WAIT_MS = "30000";
+    let replacement = '';
+    try {
+      result(await run(shell, f, ["start", "selftest"]), "WORKER_RUNNING", 30);
+      const lost = { attempt: old, status: "lost", code: "WORKER_LOST" };
+      expect(JSON.parse(await fs.readFile(path.join(f.dir, 'before-process.json'), 'utf8'))).toMatchObject(lost);
+      expect(await json(f)).toMatchObject(lost);
+      replacement = await current(f);
+      expect(replacement).not.toBe(old);
+      expect(await launches(f)).toEqual(['process']);
+    } finally { await fs.writeFile(release, ''); }
     result(await run(shell, f, ["wait", "selftest"]), "WORKER_SELFTEST", 0);
-  });
+    expect(await current(f)).toBe(replacement);
+    expect(await json(f)).toMatchObject({ attempt: replacement, status: 'ok', code: 'WORKER_SELFTEST' });
+    expect(await launches(f)).toEqual(['process']);
+  }, 90000);
   it("ignores another attempt's terminal record and reports loss", async () => {
     const f = await fixture(), attempt = await seed(f);
     await fs.writeFile(path.join(f.phases, "selftest.json"), JSON.stringify({ attempt: "b".repeat(32), status: "ok", code: "WORKER_SELFTEST", exitCode: 0 }));

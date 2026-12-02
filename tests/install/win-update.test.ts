@@ -423,6 +423,13 @@ async function procProcess(proc: string, pid: number, live: string, use = '', pa
   }
   return p;
 }
+async function systemdUser(proc: string, pid: number, live: string, use = '', parent = 1) {
+  const p = await procProcess(proc, pid, live, use, parent);
+  await fs.writeFile(path.join(p, 'comm'), 'systemd\n');
+  await fs.writeFile(path.join(p, 'status'), `Name:\tsystemd\nPPid:\t${parent}\nUid:\t${Array(4).fill(process.getuid!()).join('\t')}\nCapPrm:\t0000000800000000\nCapEff:\t0000000800000000\n`);
+  await fs.writeFile(path.join(p, 'cmdline'), '/usr/lib/systemd/systemd\0--user\0');
+  return p;
+}
 
 describe.skipIf(!capable)('Update process checks and stop identity', { timeout: 120000 }, () => {
   it.each(['04', '06', '09', '0A'])('ignores orphaned inode zero in TCP state %s', async state => {
@@ -473,7 +480,7 @@ os.readlink=unreadable`);
   });
   it.each(['usr-lib', 'lib', 'different-parent', 'extra-arg', 'joined-args', 'wrong-comm', 'padded-comm', 'other-uid', 'unreadable-parent', 'unreadable-stat', 'missing-parent'])('allows only the systemd user manager PAM helper (%s)', async mode => {
     const f = await fixture(), proc = await fakeProc(f);
-    const parent = await procProcess(proc, 90002, f.live);
+    const parent = await systemdUser(proc, 90002, f.live);
     const p = await procProcess(proc, 90001, f.live, '', 90002);
     await fs.writeFile(path.join(p, 'comm'), mode === 'wrong-comm' ? 'helper\n' : mode === 'padded-comm' ? ' (sd-pam)\n' : '(sd-pam)\n');
     const command = mode === 'lib' ? '/lib/systemd/systemd\0--user\0' : mode === 'different-parent' ? '/usr/bin/sleep\0forever\0' : mode === 'extra-arg' ? '/usr/lib/systemd/systemd\0--user\0--extra\0' : mode === 'joined-args' ? '/usr/lib/systemd/systemd --user\0' : '/usr/lib/systemd/systemd\0--user\0';
@@ -496,12 +503,65 @@ os.readlink=unreadable
 Path.stat=owner`);
     const allowed = ['usr-lib', 'lib'].includes(mode);
     result(r, allowed ? 'UPDATE_ADVANCED' : 'UPDATE_BUSY', allowed ? 0 : 10);
+    if (allowed) {
+      expect(r.stderr).toContain('reason=proc-exempt-sd-pam pid=90001');
+      expect(r.stderr).not.toContain('reason=proc-unreadable');
+    }
+  });
+  it.each(['usr-lib', 'lib', 'manager-only', 'parent-not-init', 'extra-arg', 'joined-args', 'wrong-name', 'padded-name', 'generic', 'mixed-uids', 'missing-status', 'unreadable-status', 'unreadable-command', 'cwd', 'exe', 'fd', 'maps', 'port'])('checks a capability-holding systemd user manager and PAM child (%s)', async mode => {
+    const f = await fixture(), proc = await fakeProc(f);
+    const manager = await systemdUser(proc, 90002, f.live, mode, mode === 'parent-not-init' ? 42 : 1);
+    const pam = await procProcess(proc, 90001, f.live, '', 90002);
+    await fs.writeFile(path.join(pam, 'comm'), '(sd-pam)\n');
+    if (['manager-only', 'generic'].includes(mode)) await fs.rm(pam, { recursive: true });
+    if (['wrong-name', 'padded-name', 'generic', 'mixed-uids'].includes(mode)) {
+      let status = await fs.readFile(path.join(manager, 'status'), 'utf8');
+      if (mode === 'mixed-uids') status = status.replace(/Uid:.*\n/, `Uid:\t${process.getuid!()}\t0\t${process.getuid!()}\t${process.getuid!()}\n`);
+      else status = status.replace('Name:\tsystemd\n', `Name:\t${mode === 'padded-name' ? ' systemd' : 'editor'}\n`);
+      await fs.writeFile(path.join(manager, 'status'), status);
+    }
+    if (mode === 'lib') await fs.writeFile(path.join(manager, 'cmdline'), '/lib/systemd/systemd\0--user\0');
+    if (mode === 'extra-arg') await fs.appendFile(path.join(manager, 'cmdline'), '--extra\0');
+    if (mode === 'joined-args') await fs.writeFile(path.join(manager, 'cmdline'), '/usr/lib/systemd/systemd --user\0');
+    if (mode === 'generic') await fs.writeFile(path.join(manager, 'cmdline'), 'editor\0');
+    if (mode === 'missing-status') await fs.rm(path.join(manager, 'status'));
+    const denied = [path.join(pam, 'cwd')];
+    if (mode !== 'cwd') denied.push(path.join(manager, 'cwd'));
+    if (!['fd', 'port'].includes(mode)) denied.push(path.join(manager, 'fd'));
+    if (mode !== 'maps') denied.push(path.join(manager, 'maps'));
+    if (mode === 'unreadable-status') denied.push(path.join(manager, 'status'));
+    if (mode === 'unreadable-command') denied.push(path.join(manager, 'cmdline'));
+    const before = await snapshot(f.live);
+    const r = await patched(f, `
+denied=${JSON.stringify(denied)}
+def deny(original):
+    def read(p,*a,**kw):
+        if str(p) in denied: raise PermissionError()
+        return original(p,*a,**kw)
+    return read
+os.readlink=deny(os.readlink)
+Path.iterdir=deny(Path.iterdir)
+Path.read_text=deny(Path.read_text)
+Path.read_bytes=deny(Path.read_bytes)`);
+    const allowed = ['usr-lib', 'lib', 'manager-only'].includes(mode);
+    result(r, allowed ? 'UPDATE_ADVANCED' : 'UPDATE_BUSY', allowed ? 0 : 10);
+    if (allowed) {
+      const reasons = ['proc-exempt-systemd-user pid=90002'];
+      if (mode !== 'manager-only') reasons.push('proc-exempt-sd-pam pid=90001');
+      for (const reason of reasons) {
+        expect(r.stderr.split('\n').filter(line => line.includes(`reason=${reason}`))).toHaveLength(1);
+      }
+      expect(r.stderr).not.toContain('reason=proc-unreadable');
+    } else {
+      expect(await snapshot(f.live)).toEqual(before);
+      await expect(fs.stat(f.journal)).rejects.toThrow();
+    }
   });
   it.each(['fd', 'maps'])('fails closed when readable cwd is in live and later %s is denied', async entry => {
     const f = await fixture(), proc = await fakeProc(f), p = await procProcess(proc, 90001, f.live, 'cwd', 90002);
     // Even the PAM allowlist must not override positive folder-use evidence.
     await fs.writeFile(path.join(p, 'comm'), '(sd-pam)\n');
-    const parent = await procProcess(proc, 90002, f.live);
+    const parent = await systemdUser(proc, 90002, f.live);
     await fs.writeFile(path.join(parent, 'cmdline'), '/usr/lib/systemd/systemd\0--user\0');
     const r = await patched(f, `
 original_read=Path.read_text
@@ -519,7 +579,7 @@ Path.iterdir=unlistable`);
   });
   it('fails closed when a PAM helper has an attributed socket but unreadable cmdline', async () => {
     const f = await fixture(), proc = await fakeProc(f), p = await procProcess(proc, 90001, f.live, 'port', 90002);
-    const parent = await procProcess(proc, 90002, f.live);
+    const parent = await systemdUser(proc, 90002, f.live);
     await fs.writeFile(path.join(parent, 'cmdline'), '/usr/lib/systemd/systemd\0--user\0');
     await fs.writeFile(path.join(p, 'comm'), '(sd-pam)\n');
     await fs.chmod(path.join(p, 'cmdline'), 0);
@@ -539,19 +599,31 @@ Path.iterdir=unlistable`);
     const f = await fixture();
     // Enumerate inside the updater so its own PID and current ancestors are included.
     // Keep network tables synthetic and restore real bind probes on a private port.
-    result(await patched(f, `
+    const r = await patched(f, `
 proc=Path(os.environ['CAMPAIGN_BOARD_PROC_ROOT'])
+unreadable=[]
 for entry in Path('/proc').iterdir():
     if entry.name.isdigit():
         try:
-            if entry.stat().st_uid==os.getuid(): (proc/entry.name).symlink_to(entry)
+            if entry.stat().st_uid==os.getuid():
+                (proc/entry.name).symlink_to(entry)
+                try:
+                    comm=(entry/'comm').read_text().strip()
+                except PermissionError:
+                    comm='<unreadable>'
+                _,denied=u['proc_paths'](entry)
+                if denied or comm=='<unreadable>':
+                    unreadable.append({'pid':entry.name,'comm':comm})
         except (FileNotFoundError, ProcessLookupError): pass
+(home/'unreadable-procs.json').write_text(json.dumps(unreadable))
 (proc/'self').symlink_to('/proc/self')
 reservation=socket.socket()
 reservation.bind(('127.0.0.1',0))
 private_port=reservation.getsockname()[1]
 reservation.close()
-${privatePortProbes}`), 'UPDATE_ADVANCED', 0);
+${privatePortProbes}`);
+    expect(r.code, r.stdout + r.stderr + '\nUnreadable same-uid processes: ' + await fs.readFile(path.join(f.home, 'unreadable-procs.json'), 'utf8')).toBe(0);
+    result(r, 'UPDATE_ADVANCED', 0);
   });
   it.each(['cwd', 'exe', 'fd', 'maps', 'port'])('identifies the non-board program using %s without signalling it', async use => {
     const f = await fixture(), proc = await fakeProc(f); await procProcess(proc, 90001, f.live, use);
